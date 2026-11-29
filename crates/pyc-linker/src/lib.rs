@@ -12,17 +12,61 @@ use std::sync::Arc;
 
 use pyc_ast::{Mod, Stmt};
 use pyc_codegen::{
-    AotModuleSpec, AotOptions, BundledAsset, RuntimeStartupFlags,
-    compile_main_object_with_config, compile_sub_module_object_ex, find_runtime_static_archive,
-    find_runtime_staticlib, frontend_to_ir, link_objects, link_objects_with_options,
+    AotModuleSpec, AotOptions, BundledAsset, CodegenBackend, LlvmEmitStage, LlvmFilterOptions,
+    LlvmStartupConfig, LlvmSubModuleSpec, RuntimeStartupFlags, compile_main_object_with_config,
+    compile_multi_main_object_ex, compile_sub_module_object_ex, emit_llvm_stage,
+    find_runtime_static_archive, find_runtime_staticlib, frontend_to_ir, link_objects,
+    link_objects_with_options,
 };
-use pyc_ir::{NativeStubTable, detect_native_stubs};
+use pyc_ir::{IrModule, NativeStubTable, detect_native_stubs, dump_module};
 use pyc_parser::{ParseOptions, parse_bytes};
 use pyc_sema::analyze;
 use pyc_source::Interner;
 use rustc_hash::FxHashSet;
 
 const CACHE_VERSION_TAG: &str = "pyc-aot-cache-v2";
+
+/// Compiler inspection artifacts requested via `pyc build --emit=...`.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
+pub struct EmitKinds {
+    /// Lowered & optimized `pyc-ir` SSA IR (`.ir`).
+    pub ir: bool,
+    /// Cranelift CLIF IR (`.clif`).
+    pub clif: bool,
+    /// Pre-Clang lowered textual LLVM 18 IR (`.ll`).
+    pub llvm: bool,
+    /// Post-Clang `-O3` optimized LLVM 18 IR (`.opt.ll`).
+    pub llvm_opt: bool,
+    /// Native target assembly via Clang `-O3 -S` (`.s`).
+    pub asm: bool,
+}
+
+impl EmitKinds {
+    /// Returns `true` if at least one inspection artifact is requested.
+    pub fn any(self) -> bool {
+        self.ir || self.clif || self.llvm || self.llvm_opt || self.asm
+    }
+
+    /// Parses a comma-separated `--emit` list (`ir,clif,llvm,llvm-opt,asm`) and merges into `self`.
+    pub fn parse_into(&mut self, spec: &str) -> Result<(), String> {
+        for part in spec.split(',') {
+            match part.trim() {
+                "" => {}
+                "ir" => self.ir = true,
+                "clif" => self.clif = true,
+                "llvm" => self.llvm = true,
+                "llvm-opt" => self.llvm_opt = true,
+                "asm" => self.asm = true,
+                other => {
+                    return Err(format!(
+                        "unknown --emit kind '{other}' (expected ir, clif, llvm, llvm-opt, asm)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Configuration for multi-module AOT builds and standalone `pyc bundle` executables.
 #[derive(Clone, Debug, Default)]
@@ -48,6 +92,8 @@ pub struct LinkOptions {
     /// Optional override for `__main__.__file__` (set to `Some("")` for `pyc -c` inline code so
     /// temporary file paths do not leak into `__file__` or `sys.path`).
     pub main_file_override: Option<String>,
+    /// Optional inspection artifacts to emit alongside the compiled binary (`--emit=...`).
+    pub emit: EmitKinds,
 }
 
 /// Summary returned by [`build_project_executable`].
@@ -59,6 +105,24 @@ pub struct LinkReport {
     pub cache_hits: usize,
     pub compiled_count: usize,
     pub bundled_assets: usize,
+    pub emitted_files: Vec<PathBuf>,
+}
+
+/// Lowered IR for a single reachable AOT sub-module returned by [`lower_project_ir`].
+#[derive(Clone, Debug)]
+pub struct CompiledSubModuleIr {
+    pub spec: AotModuleSpec,
+    pub ir: IrModule,
+}
+
+/// Full lowered IR graph for a single-file or multi-module Python project.
+#[derive(Clone, Debug)]
+pub struct CompiledProjectIr {
+    pub main_ir: IrModule,
+    pub main_file: PathBuf,
+    pub main_file_str: String,
+    pub encoded_pkg: String,
+    pub sub_modules: Vec<CompiledSubModuleIr>,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +295,183 @@ fn is_native_runtime_module(name: &str) -> bool {
     )
 }
 
+/// Discovers all reachable local/venv modules and lowers `__main__` plus every sub-module into
+/// verified (and optionally optimized) [`IrModule`]s without linking an executable.
+pub fn lower_project_ir(
+    entry_file: &Path,
+    options: &LinkOptions,
+) -> Result<CompiledProjectIr, String> {
+    let entry_abs = std::fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+    let entry_dir = entry_abs
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let isolated = options.startup_flags.isolated;
+    let effective_entry_dir = if options.main_file_override.as_deref() == Some("") {
+        None
+    } else {
+        Some(entry_dir.as_path())
+    };
+    let search_dirs = collect_search_paths(
+        effective_entry_dir,
+        &options.search_paths,
+        options.venv_dir.as_deref(),
+        isolated,
+        false,
+    );
+    let stdlib_dirs: Vec<PathBuf> = if options.bundle_static {
+        let p = PathBuf::from("/usr/lib/python3.14");
+        if p.is_dir() { vec![p] } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+
+    let main_bytes = std::fs::read(&entry_abs)
+        .map_err(|e| format!("failed to read entry '{}': {e}", entry_abs.display()))?;
+
+    let main_parsed = parse_bytes(&main_bytes, ParseOptions::for_version(options.aot.version));
+    if main_parsed.has_errors() {
+        let msgs: Vec<String> = main_parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| d.message.clone())
+            .collect();
+        return Err(format!(
+            "syntax error(s) in '{}':\n{}",
+            entry_abs.display(),
+            msgs.join("\n")
+        ));
+    }
+
+    let mut visited: FxHashSet<String> = FxHashSet::default();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut discovered: Vec<DiscoveredModule> = Vec::new();
+
+    let main_pkg_str = options.main_package.as_deref().unwrap_or("");
+    if !main_pkg_str.is_empty() {
+        enqueue_with_parents(main_pkg_str, &mut visited, &mut queue);
+    }
+    for extra in &options.extra_modules {
+        enqueue_with_parents(extra, &mut visited, &mut queue);
+    }
+    for dep in extract_imports(&main_parsed.module, &main_parsed.interner, main_pkg_str) {
+        enqueue_with_parents(&dep, &mut visited, &mut queue);
+    }
+
+    while let Some(mod_name) = queue.pop_front() {
+        let found = find_local_module(&mod_name, &search_dirs).or_else(|| {
+            if options.bundle_static && !is_native_runtime_module(&mod_name) {
+                find_local_module(&mod_name, &stdlib_dirs)
+            } else {
+                None
+            }
+        });
+        if let Some((path, is_pkg)) = found {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("failed to read module '{}': {e}", path.display()))?;
+            let package = if is_pkg {
+                mod_name.clone()
+            } else {
+                mod_name
+                    .rsplit_once('.')
+                    .map(|(p, _)| p.to_owned())
+                    .unwrap_or_default()
+            };
+            let parsed = parse_bytes(&bytes, ParseOptions::for_version(options.aot.version));
+            if !parsed.has_errors() {
+                for dep in extract_imports(&parsed.module, &parsed.interner, &package) {
+                    enqueue_with_parents(&dep, &mut visited, &mut queue);
+                }
+            }
+            discovered.push(DiscoveredModule {
+                module_name: mod_name,
+                file_path: path,
+                package,
+                source_bytes: bytes,
+            });
+        }
+    }
+
+    discovered.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+
+    let mut stub_table = NativeStubTable::default();
+    for dm in &discovered {
+        let parsed = parse_bytes(&dm.source_bytes, ParseOptions::for_version(options.aot.version));
+        if parsed.has_errors() {
+            continue;
+        }
+        let sema = analyze(&parsed.module, &parsed.interner);
+        stub_table.insert_module(
+            &dm.module_name,
+            detect_native_stubs(&parsed.module, &parsed.interner, &sema),
+        );
+    }
+
+    let eff_opt_level = options
+        .aot
+        .optimize_level
+        .max(options.startup_flags.optimize);
+    let mut aot_options = options.aot.clone();
+    aot_options.optimize_level = eff_opt_level;
+    aot_options.native_stubs = Arc::new(stub_table);
+
+    let mut main_aot = aot_options.clone();
+    main_aot.source_path = Some(match options.main_file_override.as_deref() {
+        Some("") => PathBuf::from("<string>"),
+        Some(custom) => PathBuf::from(custom),
+        None => entry_abs.clone(),
+    });
+    let main_ir = frontend_to_ir("__main__", &main_bytes, main_aot)?;
+    let mut next_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
+
+    let mut sub_modules = Vec::with_capacity(discovered.len());
+    for (idx, dm) in discovered.iter().enumerate() {
+        let sym_prefix = format!("pyc_m{idx}_");
+        let func_id_offset = next_func_offset;
+        next_func_offset = next_func_offset.saturating_add(4096);
+
+        let mut sub_aot = aot_options.clone();
+        sub_aot.source_path = Some(dm.file_path.clone());
+        let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
+        sub_modules.push(CompiledSubModuleIr {
+            spec: AotModuleSpec {
+                module_name: dm.module_name.clone(),
+                file_path: dm.file_path.to_string_lossy().into_owned(),
+                package: dm.package.clone(),
+                sym_prefix,
+                func_id_offset,
+            },
+            ir: sub_ir,
+        });
+    }
+
+    let main_file_str = options
+        .main_file_override
+        .clone()
+        .unwrap_or_else(|| entry_abs.to_string_lossy().into_owned());
+    let encoded_pkg = match options.main_package.as_deref() {
+        None => String::new(),
+        Some("") => "\0".to_owned(),
+        Some(p) => p.to_owned(),
+    };
+
+    Ok(CompiledProjectIr {
+        main_ir,
+        main_file: entry_abs,
+        main_file_str,
+        encoded_pkg,
+        sub_modules,
+    })
+}
+
+fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 /// Discovers all local `.py` / package `__init__.py` dependencies reachable from `entry_file`,
 /// compiles each sub-module with content-hashed `.pyc_cache/` object caching, compiles `__main__`,
 /// and links everything into a standalone native executable at `output_exe`.
@@ -362,9 +603,16 @@ pub fn build_project_executable(
         .aot
         .optimize_level
         .max(options.startup_flags.optimize);
+    let mut emit = options.emit;
+    if options.aot.emit_clif {
+        emit.clif = true;
+    }
     let mut aot_options = options.aot.clone();
     aot_options.optimize_level = eff_opt_level;
     aot_options.native_stubs = Arc::new(stub_table);
+    if emit.clif && aot_options.backend == CodegenBackend::Cranelift {
+        aot_options.emit_clif = true;
+    }
 
     let mut main_aot = aot_options.clone();
     main_aot.source_path = Some(match options.main_file_override.as_deref() {
@@ -373,19 +621,18 @@ pub fn build_project_executable(
         None => entry_abs.clone(),
     });
     let main_ir = frontend_to_ir("__main__", &main_bytes, main_aot)?;
-    // Reserve generous non-overlapping FuncId blocks per sub-module (start at 4,096; step by 4,096
-    // or actual function count rounded up to 1,024).
     let mut next_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
 
     let mut sub_specs: Vec<AotModuleSpec> = Vec::with_capacity(discovered.len());
+    let mut sub_irs_for_emit: Vec<(AotModuleSpec, IrModule, Option<String>)> = Vec::new();
     let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(discovered.len() + 1);
     let mut cache_hits = 0usize;
     let mut compiled_count = 0usize;
+    let need_sub_emit = emit.any();
 
     for (idx, dm) in discovered.iter().enumerate() {
         let sym_prefix = format!("pyc_m{idx}_");
         let func_id_offset = next_func_offset;
-        // Fixed stride of 4,096 FuncIds per module guarantees stable cache keys even when another module changes!
         next_func_offset = next_func_offset.saturating_add(4096);
 
         let key = hash_module_cache_key(
@@ -400,7 +647,15 @@ pub fn build_project_executable(
         );
         let obj_path = cache_dir.join(format!("{key}.o"));
 
-        if obj_path.is_file() {
+        let spec = AotModuleSpec {
+            module_name: dm.module_name.clone(),
+            file_path: dm.file_path.to_string_lossy().into_owned(),
+            package: dm.package.clone(),
+            sym_prefix: sym_prefix.clone(),
+            func_id_offset,
+        };
+
+        if obj_path.is_file() && !need_sub_emit {
             cache_hits += 1;
         } else {
             let mut sub_aot = aot_options.clone();
@@ -416,7 +671,7 @@ pub fn build_project_executable(
                 &sub_ir,
                 &sym_prefix,
                 func_id_offset,
-                false,
+                emit.clif,
                 aot_options.debug_info,
             )?;
             std::fs::write(&obj_path, &compiled.object_bytes).map_err(|e| {
@@ -426,15 +681,12 @@ pub fn build_project_executable(
                 )
             })?;
             compiled_count += 1;
+            if need_sub_emit {
+                sub_irs_for_emit.push((spec.clone(), sub_ir, compiled.clif_ir));
+            }
         }
 
-        sub_specs.push(AotModuleSpec {
-            module_name: dm.module_name.clone(),
-            file_path: dm.file_path.to_string_lossy().into_owned(),
-            package: dm.package.clone(),
-            sym_prefix,
-            func_id_offset,
-        });
+        sub_specs.push(spec);
         obj_paths.push(obj_path);
     }
 
@@ -468,6 +720,206 @@ pub fn build_project_executable(
         .map_err(|e| format!("failed to write main object: {e}"))?;
     compiled_count += 1;
 
+    // Emit requested compiler inspection artifacts (`--emit=ir,clif,llvm,llvm-opt,asm`).
+    let mut emitted_files: Vec<PathBuf> = Vec::new();
+    if emit.any() {
+        let multi = !sub_specs.is_empty();
+        let emit_dir = if multi {
+            let d = append_suffix(output_exe, ".emit");
+            std::fs::create_dir_all(&d)
+                .map_err(|e| format!("failed to create emit dir '{}': {e}", d.display()))?;
+            Some(d)
+        } else {
+            None
+        };
+        let path_for = |mod_stem: &str, ext: &str| -> PathBuf {
+            if let Some(ref d) = emit_dir {
+                d.join(format!("{mod_stem}.{ext}"))
+            } else {
+                append_suffix(output_exe, &format!(".{ext}"))
+            }
+        };
+
+        let llvm_specs: Vec<LlvmSubModuleSpec> = sub_specs
+            .iter()
+            .map(|s| LlvmSubModuleSpec {
+                module_name: s.module_name.clone(),
+                file_path: s.file_path.clone(),
+                package: s.package.clone(),
+                sym_prefix: s.sym_prefix.clone(),
+            })
+            .collect();
+        let llvm_cfg = LlvmStartupConfig {
+            optimize: eff_flags.optimize,
+            isolated: eff_flags.isolated,
+            unbuffered: eff_flags.unbuffered,
+            frozen: eff_flags.frozen,
+            debug_info: aot_options.debug_info,
+            assets: options
+                .assets
+                .iter()
+                .map(|a| (a.name.clone(), a.bytes.clone()))
+                .collect(),
+            target_triple: aot_options.target_triple.clone(),
+        };
+        let no_filter = LlvmFilterOptions::default();
+
+        if emit.ir {
+            let p = path_for("__main__", "ir");
+            std::fs::write(&p, dump_module(&main_ir))
+                .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+            emitted_files.push(p);
+        }
+        if emit.clif {
+            let clif_text = if aot_options.backend == CodegenBackend::Cranelift {
+                main_obj.clif_ir.clone().unwrap_or_default()
+            } else {
+                compile_multi_main_object_ex(
+                    &main_ir,
+                    &main_file_str,
+                    encoded_pkg,
+                    &sub_specs,
+                    true,
+                    aot_options.debug_info,
+                    &eff_flags,
+                    &options.assets,
+                )?
+                .clif_ir
+                .unwrap_or_default()
+            };
+            let p = path_for("__main__", "clif");
+            std::fs::write(&p, clif_text)
+                .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+            emitted_files.push(p);
+        }
+        if emit.llvm {
+            let txt = emit_llvm_stage(
+                &main_ir,
+                "pyc_main_",
+                0,
+                &main_file_str,
+                encoded_pkg,
+                &llvm_specs,
+                true,
+                &llvm_cfg,
+                LlvmEmitStage::Lowered,
+                &no_filter,
+            )?;
+            let p = path_for("__main__", "ll");
+            std::fs::write(&p, txt)
+                .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+            emitted_files.push(p);
+        }
+        if emit.llvm_opt {
+            let txt = emit_llvm_stage(
+                &main_ir,
+                "pyc_main_",
+                0,
+                &main_file_str,
+                encoded_pkg,
+                &llvm_specs,
+                true,
+                &llvm_cfg,
+                LlvmEmitStage::Optimized,
+                &no_filter,
+            )?;
+            let p = path_for("__main__", "opt.ll");
+            std::fs::write(&p, txt)
+                .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+            emitted_files.push(p);
+        }
+        if emit.asm {
+            let txt = emit_llvm_stage(
+                &main_ir,
+                "pyc_main_",
+                0,
+                &main_file_str,
+                encoded_pkg,
+                &llvm_specs,
+                true,
+                &llvm_cfg,
+                LlvmEmitStage::Assembly,
+                &no_filter,
+            )?;
+            let p = path_for("__main__", "s");
+            std::fs::write(&p, txt)
+                .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+            emitted_files.push(p);
+        }
+
+        for (spec, sub_ir, sub_clif) in &sub_irs_for_emit {
+            let stem = spec.module_name.replace('.', "_");
+            if emit.ir {
+                let p = path_for(&stem, "ir");
+                std::fs::write(&p, dump_module(sub_ir))
+                    .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+                emitted_files.push(p);
+            }
+            if emit.clif
+                && let Some(clif) = sub_clif
+            {
+                let p = path_for(&stem, "clif");
+                std::fs::write(&p, clif)
+                    .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+                emitted_files.push(p);
+            }
+            if emit.llvm {
+                let txt = emit_llvm_stage(
+                    sub_ir,
+                    &spec.sym_prefix,
+                    spec.func_id_offset,
+                    "",
+                    "",
+                    &[],
+                    false,
+                    &llvm_cfg,
+                    LlvmEmitStage::Lowered,
+                    &no_filter,
+                )?;
+                let p = path_for(&stem, "ll");
+                std::fs::write(&p, txt)
+                    .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+                emitted_files.push(p);
+            }
+            if emit.llvm_opt {
+                let txt = emit_llvm_stage(
+                    sub_ir,
+                    &spec.sym_prefix,
+                    spec.func_id_offset,
+                    "",
+                    "",
+                    &[],
+                    false,
+                    &llvm_cfg,
+                    LlvmEmitStage::Optimized,
+                    &no_filter,
+                )?;
+                let p = path_for(&stem, "opt.ll");
+                std::fs::write(&p, txt)
+                    .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+                emitted_files.push(p);
+            }
+            if emit.asm {
+                let txt = emit_llvm_stage(
+                    sub_ir,
+                    &spec.sym_prefix,
+                    spec.func_id_offset,
+                    "",
+                    "",
+                    &[],
+                    false,
+                    &llvm_cfg,
+                    LlvmEmitStage::Assembly,
+                    &no_filter,
+                )?;
+                let p = path_for(&stem, "s");
+                std::fs::write(&p, txt)
+                    .map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+                emitted_files.push(p);
+            }
+        }
+    }
+
     let mut all_objs: Vec<&Path> = Vec::with_capacity(obj_paths.len() + 1);
     all_objs.push(main_obj_path.as_path());
     for p in &obj_paths {
@@ -491,6 +943,7 @@ pub fn build_project_executable(
         cache_hits,
         compiled_count,
         bundled_assets: options.assets.len(),
+        emitted_files,
     })
 }
 

@@ -5,6 +5,7 @@
 //! - `parse`     — parse a file and report diagnostics + summary
 //! - `dump-ast`  — emit CPython-compatible `ast.dump(...)` output
 //! - `dump-ir`   — emit lowered/optimized SSA IR for a Python module
+//! - `dump-llvm` — emit LLVM 18 IR (lowered / post-`-O3` optimized) or native assembly
 //! - `build`     — compile a Python file AOT into a standalone native ELF executable
 //! - `run`       — compile AOT to a temporary native executable and execute it
 //! - `bundle`    — compile and statically bundle an app, modules, and assets into a single executable
@@ -17,6 +18,7 @@
 mod bindgen_cmd;
 mod bundle_cmd;
 mod cc_cmd;
+mod emit_cmd;
 mod python_cli;
 
 use std::env;
@@ -31,7 +33,7 @@ use pyc_codegen::{AotOptions, RuntimeStartupFlags, frontend_to_ir};
 use pyc_diagnostics::render_diagnostic;
 use pyc_ir::dump_module;
 use pyc_lexer::tokenize;
-use pyc_linker::{LinkOptions, build_project_executable};
+use pyc_linker::{EmitKinds, LinkOptions, build_project_executable};
 use pyc_parser::{ParseOptions, parse_bytes};
 use pyc_source::{ParseMode, PythonVersion, SourceText, ValidationLevel};
 
@@ -48,6 +50,7 @@ fn main() -> ExitCode {
         "parse" => cmd_parse(rest),
         "dump-ast" => cmd_dump_ast(rest),
         "dump-ir" => cmd_dump_ir(rest),
+        "dump-llvm" => emit_cmd::cmd_dump_llvm(rest),
         "build" => cmd_build(rest),
         "run" => cmd_run(rest),
         "bundle" => bundle_cmd::cmd_bundle(rest),
@@ -92,7 +95,8 @@ SUBCOMMANDS:
     parse     [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--strict] <FILE>
     dump-ast  [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--include-attributes] <FILE>
     dump-ir   [--version 3.14] [--no-opt] <FILE>
-    build     [--version 3.14] [--no-opt] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
+    dump-llvm [--stage lowered|opt|asm] [--fn <NAME>] [--no-decls] [--all-modules] [-g] [--pgo <FILE>] [--target <TRIPLE>] [-o <OUT>] <FILE>
+    build     [--version 3.14] [--no-opt] [--backend cranelift|llvm] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
     run       [--version 3.14] [--no-opt] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
     bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [-O|-OO] [-g] <FILE>
     check     [--version 3.14] [--type-comments] <FILE_OR_DIR>...
@@ -779,6 +783,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut file: Option<&str> = None;
     let mut output: Option<PathBuf> = None;
     let mut venv_dir: Option<PathBuf> = None;
+    let mut emit = EmitKinds::default();
     let mut isolated = false;
     let mut unbuffered = false;
 
@@ -816,7 +821,39 @@ fn cmd_build(args: &[String]) -> ExitCode {
             arg if arg.starts_with("--venv=") => {
                 venv_dir = Some(PathBuf::from(&arg["--venv=".len()..]));
             }
-            "--emit-clif" => opts.emit_clif = true,
+            "--emit-clif" => {
+                opts.emit_clif = true;
+                emit.clif = true;
+            }
+            "--emit-llvm" => emit.llvm = true,
+            "--emit" => {
+                i += 1;
+                let Some(spec) = args.get(i) else {
+                    eprintln!("error: --emit requires ir,clif,llvm,llvm-opt,asm");
+                    return ExitCode::from(2);
+                };
+                if let Err(e) = emit.parse_into(spec) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            arg if arg.starts_with("--emit=") => {
+                if let Err(e) = emit.parse_into(&arg["--emit=".len()..]) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            "--target" => {
+                i += 1;
+                let Some(t) = args.get(i) else {
+                    eprintln!("error: --target requires a target triple");
+                    return ExitCode::from(2);
+                };
+                opts.target_triple = Some(t.clone());
+            }
+            arg if arg.starts_with("--target=") => {
+                opts.target_triple = Some(arg["--target=".len()..].to_owned());
+            }
             "--fast-i64" => opts.fast_i64 = true,
             "--backend" => {
                 i += 1;
@@ -896,6 +933,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         aot: opts,
         startup_flags,
         venv_dir,
+        emit,
         ..LinkOptions::default()
     };
 
@@ -911,6 +949,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 report.cache_hits,
                 elapsed_ms
             );
+            for ef in &report.emitted_files {
+                eprintln!("emitted {}", ef.display());
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

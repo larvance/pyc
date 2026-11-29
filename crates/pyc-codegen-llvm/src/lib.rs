@@ -43,7 +43,7 @@ pub struct LlvmSubModuleSpec {
     pub sym_prefix: String,
 }
 
-/// Runtime startup flags, bundled assets, and debug-info option for LLVM AOT builds.
+/// Runtime startup flags, bundled assets, target triple, and debug-info option for LLVM AOT builds.
 #[derive(Clone, Default, Debug)]
 pub struct LlvmStartupConfig {
     pub optimize: u8,
@@ -52,7 +52,31 @@ pub struct LlvmStartupConfig {
     pub frozen: bool,
     pub debug_info: bool,
     pub assets: Vec<(String, Vec<u8>)>,
+    /// Optional explicit LLVM target triple (defaults to host `x86_64-unknown-linux-gnu`).
+    pub target_triple: Option<String>,
 }
+
+/// Output stage for [`emit_llvm_stage`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum LlvmEmitStage {
+    /// Raw textual LLVM 18 IR emitted directly by `pyc-codegen-llvm` before Clang optimization.
+    Lowered,
+    /// Post-`clang -O3 -S -emit-llvm` optimized LLVM IR.
+    Optimized,
+    /// Native target assembly via `clang -O3 -S`.
+    Assembly,
+}
+
+/// Filtering options for `pyc dump-llvm` inspection output.
+#[derive(Clone, Default, Debug)]
+pub struct LlvmFilterOptions {
+    /// Optional Python function name or LLVM symbol name filter (`--fn <name>`).
+    pub fn_filter: Option<String>,
+    /// Omit `declare ...` runtime extern declarations (`--no-decls`).
+    pub strip_decls: bool,
+}
+
+const DEFAULT_LLVM_TRIPLE: &str = "x86_64-unknown-linux-gnu";
 
 /// Emits complete LLVM 18 textual IR (`.ll`) for `ir_module` (with `main()` entry point).
 pub fn emit_llvm_ir(
@@ -87,7 +111,11 @@ pub fn emit_llvm_ir_ex(
         };
         ctx.init_debug_info(src_path);
     }
-    ctx.emit_header_decls(sub_modules);
+    let triple = config
+        .target_triple
+        .as_deref()
+        .unwrap_or(DEFAULT_LLVM_TRIPLE);
+    ctx.emit_header_decls(sub_modules, triple);
 
     // Emit every IR function.
     for func in &ir_module.functions {
@@ -109,9 +137,340 @@ pub fn emit_llvm_ir_ex(
 
     // Emit C `main()` startup + shutdown driver.
     let entry_sym = ctx.fn_sym(ir_module.entry);
-    ctx.emit_main(&entry_sym, &thunk_entries, main_file, main_pkg, sub_modules, config);
+    ctx.emit_main(
+        &entry_sym,
+        &thunk_entries,
+        main_file,
+        main_pkg,
+        sub_modules,
+        config,
+    );
 
     ctx.finish()
+}
+
+/// Emits complete LLVM 18 textual IR (`.ll`) for an AOT sub-module (without `main()`).
+pub fn emit_sub_module_llvm_ir(
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    func_id_offset: u32,
+    config: &LlvmStartupConfig,
+) -> String {
+    let mut ctx = ModuleEmitter::new(sym_prefix);
+    if config.debug_info {
+        ctx.init_debug_info(&ir_module.file_name);
+    }
+    let triple = config
+        .target_triple
+        .as_deref()
+        .unwrap_or(DEFAULT_LLVM_TRIPLE);
+    ctx.emit_header_decls(&[], triple);
+
+    for func in &ir_module.functions {
+        ctx.emit_function(func, ir_module, func_id_offset);
+    }
+
+    let mut thunk_entries: Vec<(u32, String)> = Vec::new();
+    for func in &ir_module.functions {
+        if !func.is_specialized
+            && func.return_type == IrType::Dyn
+            && func.param_types.iter().all(|&t| t == IrType::Dyn)
+        {
+            let thunk_sym = format!("{}thunk_{}", ctx.sym_prefix, func.id.0);
+            ctx.emit_thunk(func, &thunk_sym);
+            thunk_entries.push((func.id.0 + func_id_offset, thunk_sym));
+        }
+    }
+
+    let _ = writeln!(ctx.body, "define void @{sym_prefix}register_thunks() {{\nentry:");
+    for (fid, tsym) in &thunk_entries {
+        let _ = writeln!(
+            ctx.body,
+            "  call void @pyc_rt_register_fn(i32 {fid}, ptr @{tsym})"
+        );
+    }
+    ctx.body.push_str("  ret void\n}\n\n");
+
+    let entry_sym = ctx.fn_sym(ir_module.entry);
+    let _ = writeln!(
+        ctx.body,
+        "define i64 @{sym_prefix}entry() {{\nentry:\n  %r = call i64 @{entry_sym}()\n  ret i64 %r\n}}\n"
+    );
+
+    ctx.finish()
+}
+
+/// Emits LLVM IR (`Lowered` / `Optimized`) or native target assembly (`Assembly`) for an IR module,
+/// applying optional `--fn` function slicing and `--no-decls` filtering.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_llvm_stage(
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    func_id_offset: u32,
+    main_file: &str,
+    main_pkg: &str,
+    sub_modules: &[LlvmSubModuleSpec],
+    is_main: bool,
+    config: &LlvmStartupConfig,
+    stage: LlvmEmitStage,
+    filter: &LlvmFilterOptions,
+) -> Result<String, String> {
+    let ll_text = if is_main {
+        emit_llvm_ir_ex(ir_module, main_file, main_pkg, sub_modules, config)
+    } else {
+        emit_sub_module_llvm_ir(ir_module, sym_prefix, func_id_offset, config)
+    };
+
+    match stage {
+        LlvmEmitStage::Lowered => Ok(filter_llvm_ir(
+            &ll_text, ir_module, sym_prefix, is_main, filter,
+        )),
+        LlvmEmitStage::Optimized | LlvmEmitStage::Assembly => {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = std::env::temp_dir();
+            let ll_path = tmp_dir.join(format!("pyc_emit_{}_{seq}.ll", std::process::id()));
+            let out_ext = if stage == LlvmEmitStage::Optimized {
+                "opt.ll"
+            } else {
+                "s"
+            };
+            let out_path = tmp_dir.join(format!("pyc_emit_{}_{seq}.{out_ext}", std::process::id()));
+
+            std::fs::write(&ll_path, &ll_text)
+                .map_err(|e| format!("failed to write LLVM IR {}: {e}", ll_path.display()))?;
+
+            let clang = std::env::var("PYC_CLANG").unwrap_or_else(|_| "clang".to_owned());
+            let mut cmd = Command::new(&clang);
+            cmd.arg("-O3").arg("-S").arg("-Wno-override-module");
+            if stage == LlvmEmitStage::Optimized {
+                cmd.arg("-emit-llvm");
+            }
+            if let Some(ref triple) = config.target_triple {
+                cmd.arg(format!("--target={triple}"));
+            } else {
+                cmd.arg("-march=native");
+            }
+            if config.debug_info {
+                cmd.arg("-g");
+            }
+            let out = cmd
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&out_path)
+                .output()
+                .map_err(|e| format!("failed to invoke `{clang}` for LLVM emission: {e}"))?;
+
+            let _ = std::fs::remove_file(&ll_path);
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&out_path);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "LLVM emission (`{clang} -O3 -S`) failed (status {}):\n{stderr}",
+                    out.status
+                ));
+            }
+
+            let emitted = std::fs::read_to_string(&out_path).map_err(|e| {
+                format!("failed to read emitted LLVM output {}: {e}", out_path.display())
+            })?;
+            let _ = std::fs::remove_file(&out_path);
+
+            if stage == LlvmEmitStage::Optimized {
+                Ok(filter_llvm_ir(
+                    &emitted, ir_module, sym_prefix, is_main, filter,
+                ))
+            } else {
+                Ok(filter_assembly(
+                    &emitted, ir_module, sym_prefix, is_main, filter,
+                ))
+            }
+        }
+    }
+}
+
+fn matching_symbols(
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    is_main: bool,
+    pat: &str,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let prefix_dollar = format!("{pat}$");
+    for f in &ir_module.functions {
+        let sym = format!("{sym_prefix}fn_{}", f.id.0);
+        let is_entry = f.id == ir_module.entry;
+        let matches_name = f.name == pat
+            || f.name.starts_with(&prefix_dollar)
+            || sym == pat
+            || (is_entry && (pat == "<module>" || pat == "__main__"));
+        if matches_name {
+            out.push((sym, f.name.clone()));
+        }
+    }
+    if is_main && pat == "main" {
+        out.push(("main".to_owned(), "main".to_owned()));
+    }
+    out
+}
+
+/// Filters textual LLVM IR according to `--fn` and `--no-decls`.
+pub fn filter_llvm_ir(
+    ll_text: &str,
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    is_main: bool,
+    filter: &LlvmFilterOptions,
+) -> String {
+    if filter.fn_filter.is_none() && !filter.strip_decls {
+        return ll_text.to_owned();
+    }
+
+    if let Some(ref pat) = filter.fn_filter {
+        let targets = matching_symbols(ir_module, sym_prefix, is_main, pat);
+        if targets.is_empty() {
+            return format!(
+                "; no functions matched '--fn {pat}' in module '{}'\n",
+                ir_module.name
+            );
+        }
+        let target_map: FxHashMap<&str, &str> = targets
+            .iter()
+            .map(|(s, n)| (s.as_str(), n.as_str()))
+            .collect();
+
+        let mut out = String::new();
+        if !filter.strip_decls {
+            for line in ll_text.lines() {
+                if line.starts_with("; ") || line.starts_with("target ") {
+                    out.push_str(line);
+                    out.push('\n');
+                } else if line.starts_with("define ") {
+                    break;
+                }
+            }
+            out.push('\n');
+        }
+
+        let mut found: FxHashSet<String> = FxHashSet::default();
+        let mut lines = ll_text.lines().peekable();
+        while let Some(line) = lines.next() {
+            if line.starts_with("define ")
+                && let Some(sym) = extract_llvm_define_sym(line)
+                && let Some(&py_name) = target_map.get(sym)
+            {
+                found.insert(sym.to_owned());
+                let _ = writeln!(out, "; pyc-fn: {py_name}");
+                out.push_str(line);
+                out.push('\n');
+                for body_line in lines.by_ref() {
+                    out.push_str(body_line);
+                    out.push('\n');
+                    if body_line.trim() == "}" {
+                        break;
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        for (sym, py_name) in &targets {
+            if !found.contains(sym) {
+                let _ = writeln!(
+                    out,
+                    "; note: '{py_name}' (@{sym}) was inlined or eliminated by LLVM -O3"
+                );
+            }
+        }
+        return out;
+    }
+
+    // `--no-decls` without `--fn`: strip `declare ` lines cleanly.
+    let mut out = String::with_capacity(ll_text.len());
+    for line in ll_text.lines() {
+        if line.starts_with("declare ") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn extract_llvm_define_sym(line: &str) -> Option<&str> {
+    let at = line.find('@')?;
+    let rest = &line[at + 1..];
+    let end = rest.find('(')?;
+    let raw = &rest[..end];
+    Some(raw.trim_matches('"'))
+}
+
+/// Filters emitted target assembly according to `--fn`.
+pub fn filter_assembly(
+    asm_text: &str,
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    is_main: bool,
+    filter: &LlvmFilterOptions,
+) -> String {
+    let Some(ref pat) = filter.fn_filter else {
+        return asm_text.to_owned();
+    };
+    let targets = matching_symbols(ir_module, sym_prefix, is_main, pat);
+    if targets.is_empty() {
+        return format!(
+            "# no functions matched '--fn {pat}' in module '{}'\n",
+            ir_module.name
+        );
+    }
+    let target_map: FxHashMap<&str, &str> = targets
+        .iter()
+        .map(|(s, n)| (s.as_str(), n.as_str()))
+        .collect();
+
+    let mut out = String::new();
+    let mut found: FxHashSet<String> = FxHashSet::default();
+    let mut lines = asm_text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let code_part = line.split('#').next().unwrap_or(line).trim();
+        if let Some(label) = code_part.strip_suffix(':')
+            && !label.starts_with('.')
+            && let Some(&py_name) = target_map.get(label)
+        {
+            found.insert(label.to_owned());
+            let _ = writeln!(out, "# pyc-fn: {py_name}");
+            out.push_str(line);
+            out.push('\n');
+            while let Some(&next_line) = lines.peek() {
+                let nt = next_line.split('#').next().unwrap_or(next_line).trim();
+                if nt.starts_with(".size ") || nt.starts_with(".cfi_endproc") {
+                    if let Some(l) = lines.next() {
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                    if nt.starts_with(".size ") {
+                        break;
+                    }
+                    continue;
+                }
+                if !nt.is_empty() && !nt.starts_with('.') && nt.ends_with(':') {
+                    break;
+                }
+                if let Some(l) = lines.next() {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            out.push('\n');
+        }
+    }
+    for (sym, py_name) in &targets {
+        if !found.contains(sym) {
+            let _ = writeln!(
+                out,
+                "# note: '{py_name}' ({sym}) was inlined or eliminated by LLVM -O3"
+            );
+        }
+    }
+    out
 }
 
 /// Compiles `ir_module` via textual LLVM IR -> `clang -O3 -march=native -c` -> native ELF `.o` bytes!
@@ -152,10 +511,12 @@ pub fn compile_ir_to_llvm_object_ex(
 
     let clang = std::env::var("PYC_CLANG").unwrap_or_else(|_| "clang".to_owned());
     let mut cmd = Command::new(&clang);
-    cmd.arg("-O3")
-        .arg("-march=native")
-        .arg("-c")
-        .arg("-Wno-override-module");
+    cmd.arg("-O3").arg("-c").arg("-Wno-override-module");
+    if let Some(ref triple) = config.target_triple {
+        cmd.arg(format!("--target={triple}"));
+    } else {
+        cmd.arg("-march=native");
+    }
     if config.debug_info {
         cmd.arg("-g");
     }
@@ -348,11 +709,13 @@ impl ModuleEmitter {
         id
     }
 
-    fn emit_header_decls(&mut self, sub_modules: &[LlvmSubModuleSpec]) {
+    fn emit_header_decls(&mut self, sub_modules: &[LlvmSubModuleSpec], target_triple: &str) {
+        let _ = writeln!(
+            self.globals,
+            "; Generated by pyc-codegen-llvm (LLVM -O3 Backend)\ntarget triple = \"{target_triple}\"\n"
+        );
         self.globals.push_str(
-            "; Generated by pyc-codegen-llvm (Phase 15 LLVM -O3 Backend)\n\
-             target triple = \"x86_64-unknown-linux-gnu\"\n\n\
-             declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n\
+            "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n\
              declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n\
              declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n\
              declare double @llvm.sqrt.f64(double)\n\
@@ -602,6 +965,7 @@ impl ModuleEmitter {
         };
         let decl_line = ir_fn.source_line.max(1);
         let sp_md = self.alloc_subprogram_md(disp_name, &sym, decl_line);
+        let _ = writeln!(self.body, "; pyc-fn: {}", ir_fn.name);
         if let Some(sp) = sp_md {
             let _ = writeln!(
                 self.body,

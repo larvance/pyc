@@ -7,8 +7,9 @@ pub mod lower_clif;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pyc_codegen_llvm::{
-    LlvmStartupConfig, LlvmSubModuleSpec, compile_ir_to_llvm_object_ex,
+pub use pyc_codegen_llvm::{
+    LlvmEmitStage, LlvmFilterOptions, LlvmStartupConfig, LlvmSubModuleSpec,
+    compile_ir_to_llvm_object_ex, emit_llvm_stage, emit_sub_module_llvm_ir,
 };
 use pyc_ir::{IrModule, NativeStubTable, lower_module_with_options, verify_module};
 use pyc_opt::{optimize_module, optimize_module_with_pgo};
@@ -60,6 +61,8 @@ pub struct AotOptions {
     /// Project-wide native stub table (built by the linker) enabling cross-module direct native
     /// calls into `pyc bindgen` stub modules.
     pub native_stubs: std::sync::Arc<NativeStubTable>,
+    /// Optional explicit LLVM target triple (`--target <triple>`).
+    pub target_triple: Option<String>,
 }
 
 impl Default for AotOptions {
@@ -76,6 +79,7 @@ impl Default for AotOptions {
             pgo_instrument: None,
             pgo_use: None,
             native_stubs: std::sync::Arc::new(NativeStubTable::default()),
+            target_triple: None,
         }
     }
 }
@@ -223,6 +227,7 @@ pub fn compile_main_object_with_config(
                     .iter()
                     .map(|a| (a.name.clone(), a.bytes.clone()))
                     .collect(),
+                target_triple: options.target_triple.clone(),
             };
             let obj = compile_ir_to_llvm_object_ex(
                 main_ir,
