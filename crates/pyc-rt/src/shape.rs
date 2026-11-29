@@ -57,6 +57,23 @@ impl ShapeTable {
             .map_or(&[], |s| s.names.as_slice())
     }
 
+    /// Read-only variant of [`ShapeTable::transition`]: returns the cached `(shape, slot)` when the
+    /// attribute already exists or a transition edge was previously created, else `None`.
+    #[inline]
+    pub fn peek_transition(&self, from_shape: u32, attr: &str) -> Option<(u32, usize)> {
+        let s = self.shapes.get(from_shape as usize)?;
+        if let Some(&slot) = s.offsets.get(attr) {
+            return Some((from_shape, slot));
+        }
+        let &next_id = s.transitions.get(attr)?;
+        let slot = self
+            .shapes
+            .get(next_id as usize)
+            .and_then(|ns| ns.offsets.get(attr).copied())
+            .unwrap_or(0);
+        Some((next_id, slot))
+    }
+
     /// Transitions from `from_shape` by adding a new attribute `attr`.
     /// Returns `(new_shape_id, slot_index)`. If `attr` already exists, returns `(from_shape, slot)`.
     pub fn transition(&mut self, from_shape: u32, attr: &str) -> (u32, usize) {

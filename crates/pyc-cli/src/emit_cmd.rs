@@ -211,7 +211,10 @@ pub(crate) fn cmd_dump_llvm(args: &[String]) -> ExitCode {
     if all_modules {
         if let Some(ref dir) = out_path {
             if let Err(e) = std::fs::create_dir_all(dir) {
-                eprintln!("error: failed to create output directory '{}': {e}", dir.display());
+                eprintln!(
+                    "error: failed to create output directory '{}': {e}",
+                    dir.display()
+                );
                 return ExitCode::FAILURE;
             }
             let main_out = dir.join(format!("__main__.{stage_ext}"));

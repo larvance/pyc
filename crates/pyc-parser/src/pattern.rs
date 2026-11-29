@@ -7,9 +7,7 @@ use pyc_ast::{
     PatternMatchSingleton, PatternMatchStar, PatternMatchValue, Singleton, UnaryOp,
 };
 use pyc_diagnostics::DiagnosticCode;
-use pyc_lexer::{
-    TokenKind, parse_complex_literal, parse_float_literal, parse_int_literal,
-};
+use pyc_lexer::{TokenKind, parse_complex_literal, parse_float_literal, parse_int_literal};
 use pyc_source::{SymbolId, TextRange};
 
 use crate::parser::Parser;
@@ -188,14 +186,14 @@ impl Parser<'_> {
             TokenKind::Name => self.parse_name_attr_or_class_pattern(),
             _ => {
                 let bad = self.current();
-                self.error(
-                    DiagnosticCode::SyntaxError,
-                    "invalid pattern",
-                    bad.range,
-                );
+                self.error(DiagnosticCode::SyntaxError, "invalid pattern", bad.range);
                 if !matches!(
                     bad.kind,
-                    TokenKind::Colon | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Eof
+                    TokenKind::Colon
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::RBrace
+                        | TokenKind::Eof
                 ) {
                     self.bump();
                 }

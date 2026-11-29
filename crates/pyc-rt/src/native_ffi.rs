@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::heap::{PyObject, with_rt, with_rt_mut};
+use crate::heap::PyObject;
 use crate::hooks::acquire_buffer_view_nocopy;
 use crate::list_storage::{BUF_KIND_F64, BUF_KIND_I64, BUF_KIND_U8, pin_buffer};
 use crate::val::PyVal;
@@ -57,7 +57,7 @@ fn last_dl_error() -> String {
 }
 
 fn raise(exc: &str, msg: String) {
-    let _ = with_rt_mut(|rt| rt.raise_msg(exc, msg));
+    let _ = crate::heap::raise_msg(exc, msg);
 }
 
 /// Resolves `lib::sym` to a function address (`0` plus a pending `OSError`/`AttributeError` on failure).
@@ -110,14 +110,15 @@ pub fn native_resolve(lib: &str, sym: &str) -> u64 {
 
 /// Converts `v` (`int`/`bool`) into an `i64` register value (`TypeError` + `0` otherwise).
 pub fn native_arg_i64(v: PyVal) -> i64 {
-    if let Some(n) = with_rt(|rt| rt.as_i64(v)) {
+    if let Some(n) = crate::heap::as_i64(v) {
         return n;
     }
-    let big_u64 = with_rt(|rt| {
-        v.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::BigInt(bi)) => bi.to_string().parse::<u64>().ok(),
+    let big_u64 = v.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::BigInt(bi) => bi.to_string().parse::<u64>().ok(),
             _ => None,
-        })
+        }))
+        .flatten()
     });
     if let Some(u) = big_u64 {
         return u as i64;
@@ -134,7 +135,7 @@ pub fn native_arg_f64(v: PyVal) -> f64 {
     if let Some(f) = v.as_float() {
         return f;
     }
-    if let Some(n) = with_rt(|rt| rt.as_i64(v)) {
+    if let Some(n) = crate::heap::as_i64(v) {
         return n as f64;
     }
     raise("TypeError", "native call: a float is required".to_owned());
@@ -179,12 +180,13 @@ pub fn native_arg_ptr(v: PyVal, code: i32) -> u64 {
     }
     let ptr = match code {
         CODE_CSTR => {
-            let text: Option<Vec<u8>> = with_rt(|rt| {
-                v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.as_bytes().to_vec()),
-                    Some(PyObject::Bytes(b)) => Some(b.clone()),
+            let text: Option<Vec<u8>> = v.as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(s.as_bytes().to_vec()),
+                    PyObject::Bytes(b) => Some(b.clone()),
                     _ => None,
-                })
+                }))
+                .flatten()
             });
             text.and_then(|bytes| CString::new(bytes).ok())
                 .map(keep_cstring)
@@ -224,5 +226,5 @@ pub fn native_ret_cstr(ptr: u64) -> PyVal {
     let text = unsafe { CStr::from_ptr(ptr as usize as *const c_char) }
         .to_string_lossy()
         .into_owned();
-    with_rt_mut(|rt| rt.make_str(text))
+    crate::heap::make_str(text)
 }

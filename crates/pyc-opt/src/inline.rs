@@ -7,7 +7,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use pyc_ir::{BlockId, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, LocalId, Terminator, ValueId};
+use pyc_ir::{
+    BlockId, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, LocalId, Terminator, ValueId,
+};
 
 use crate::passes::visit_op_uses_mut_pub;
 
@@ -118,7 +120,10 @@ fn find_inline_site(
             continue;
         }
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
-            if let IrOp::CallDirect { func: target_id, args } = &inst.op
+            if let IrOp::CallDirect {
+                func: target_id,
+                args,
+            } = &inst.op
                 && let Some(callee) = module.functions.get(target_id.index())
                 && args.len() == callee.param_types.len()
                 && inst.ty == callee.return_type
@@ -199,14 +204,11 @@ pub fn inline_at_site(
 
     // Detect if the call site is immediately followed by `CheckExc; branch exc_bb, next_bb`.
     let caller_exc_target = match (&tail_insts[..], &orig_term) {
-        (
-            [only],
-            Terminator::Branch {
-                cond,
-                then_bb,
-                ..
-            },
-        ) if matches!(only.op, IrOp::CheckExc) && *cond == only.result => Some(*then_bb),
+        ([only], Terminator::Branch { cond, then_bb, .. })
+            if matches!(only.op, IrOp::CheckExc) && *cond == only.result =>
+        {
+            Some(*then_bb)
+        }
         _ => None,
     };
 
@@ -319,7 +321,11 @@ pub fn inline_at_site(
             },
             Terminator::Return(rv) => {
                 let mapped_rv = val_map.get(&rv).copied().unwrap_or(rv);
-                caller.emit(target_bb, IrType::Dyn, IrOp::StoreLocal(ret_slot, mapped_rv));
+                caller.emit(
+                    target_bb,
+                    IrType::Dyn,
+                    IrOp::StoreLocal(ret_slot, mapped_rv),
+                );
                 Terminator::Jump(cont_bb)
             }
             Terminator::Unreachable => Terminator::Unreachable,

@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use crate::heap::{PyObject, with_rt, with_rt_mut};
+use crate::heap::{PyObject, with_rt};
 use crate::ops;
 use crate::val::PyVal;
 
@@ -12,7 +12,7 @@ pub fn py_str(val: PyVal) -> String {
     // Check user class instance or NativeObj `__str__` / `__repr__` first (re-entrancy safe!).
     let dunder = with_rt(|rt| {
         let id = val.as_obj()?;
-        match rt.get(id) {
+        match &crate::arena::snap(id) {
             Some(PyObject::Instance(inst)) => rt
                 .class_lookup(inst.class, "__str__")
                 .or_else(|| rt.class_lookup(inst.class, "__repr__")),
@@ -25,9 +25,8 @@ pub fn py_str(val: PyVal) -> String {
         }
     });
     if let Some(method) = dunder {
-        let is_native_obj = with_rt(|rt| {
-            val.as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::NativeObj { .. })))
+        let is_native_obj = val.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::NativeObj { .. })).unwrap_or(false)
         });
         let res = if is_native_obj {
             ops::call_value(method, &[], &[])
@@ -35,11 +34,12 @@ pub fn py_str(val: PyVal) -> String {
             ops::call_value(method, &[val], &[])
         };
         if !ops::has_exc()
-            && let Some(s) = with_rt(|rt| {
-                res.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+            && let Some(s) = res.as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(s.to_owned_string()),
                     _ => None,
-                })
+                }))
+                .flatten()
             })
         {
             return s;
@@ -47,23 +47,23 @@ pub fn py_str(val: PyVal) -> String {
     }
 
     // Fast path for Str: return unquoted contents directly.
-    if let Some(s) = with_rt(|rt| {
-        val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+    if let Some(s) = val.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::Str(s) => Some(s.to_owned_string()),
             _ => None,
-        })
+        }))
+        .flatten()
     }) {
         return s;
     }
 
     // Exception `str(e)`: mirrors CPython `BaseException.__str__` and `BaseExceptionGroup.__str__`.
-    if let Some((args, exc_count)) = with_rt(|rt| {
-        val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Exception(e)) => {
-                Some((e.args.clone(), e.exceptions.as_ref().map(Vec::len)))
-            }
+    if let Some((args, exc_count)) = val.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::Exception(e) => Some((e.args.clone(), e.exceptions.as_ref().map(Vec::len))),
             _ => None,
-        })
+        }))
+        .flatten()
     }) {
         if let Some(n) = exc_count {
             let msg = args.first().map_or_else(String::new, |&a| py_str(a));
@@ -74,7 +74,7 @@ pub fn py_str(val: PyVal) -> String {
             0 => String::new(),
             1 => py_str(args[0]),
             _ => {
-                let tup = with_rt_mut(|rt| rt.alloc(PyObject::Tuple(args)));
+                let tup = crate::heap::alloc(PyObject::Tuple(args));
                 py_repr(tup)
             }
         };
@@ -85,20 +85,21 @@ pub fn py_str(val: PyVal) -> String {
 
 /// Formats any Python value via Python `repr(val)` (calling `__repr__` on instances).
 pub fn py_repr(val: PyVal) -> String {
-    let dunder = with_rt(|rt| {
+    let dunder = (|| {
         let id = val.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt.class_lookup(inst.class, "__repr__"),
+        match &crate::arena::snap(id) {
+            Some(PyObject::Instance(inst)) => {
+                crate::heap::class_lookup_arena(inst.class, "__repr__")
+            }
             Some(PyObject::NativeObj { attrs, .. }) => {
                 attrs.iter().find(|(k, _)| k == "__repr__").map(|(_, v)| *v)
             }
             _ => None,
         }
-    });
+    })();
     if let Some(method) = dunder {
-        let is_native_obj = with_rt(|rt| {
-            val.as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::NativeObj { .. })))
+        let is_native_obj = val.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::NativeObj { .. })).unwrap_or(false)
         });
         let res = if is_native_obj {
             ops::call_value(method, &[], &[])
@@ -106,11 +107,12 @@ pub fn py_repr(val: PyVal) -> String {
             ops::call_value(method, &[val], &[])
         };
         if !ops::has_exc()
-            && let Some(s) = with_rt(|rt| {
-                res.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+            && let Some(s) = res.as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(s.to_owned_string()),
                     _ => None,
-                })
+                }))
+                .flatten()
             })
         {
             return s;
@@ -121,7 +123,11 @@ pub fn py_repr(val: PyVal) -> String {
         return "None".to_owned();
     }
     if let Some(b) = val.as_bool() {
-        return if b { "True".to_owned() } else { "False".to_owned() };
+        return if b {
+            "True".to_owned()
+        } else {
+            "False".to_owned()
+        };
     }
     if let Some(n) = val.as_inline_int() {
         return n.to_string();
@@ -153,11 +159,11 @@ pub fn py_repr(val: PyVal) -> String {
         Other,
     }
 
-    let snap = with_rt(|rt| {
+    let snap = (|| {
         let Some(id) = val.as_obj() else {
             return Snapshot::Other;
         };
-        match rt.get(id) {
+        match &crate::arena::snap(id) {
             Some(PyObject::BigInt(bi)) => Snapshot::BigInt(bi.to_string()),
             Some(PyObject::Complex(r, i)) => Snapshot::Complex(*r, *i),
             Some(PyObject::Str(s)) => Snapshot::Str(s.clone()),
@@ -171,7 +177,7 @@ pub fn py_repr(val: PyVal) -> String {
             Some(PyObject::Set(s)) => Snapshot::Set(s.items_vec()),
             Some(PyObject::DictView { dict_id, kind }) => {
                 let kname = kind.type_name();
-                match (kind, rt.get(*dict_id)) {
+                match (kind, &crate::arena::snap(*dict_id)) {
                     (crate::dict_storage::DictViewKind::Keys, Some(PyObject::Dict(d))) => {
                         Snapshot::DictView(kname, d.keys_vec(), Vec::new())
                     }
@@ -194,19 +200,21 @@ pub fn py_repr(val: PyVal) -> String {
                 let cname = inst
                     .class
                     .as_obj()
-                    .and_then(|cid| match rt.get(cid) {
+                    .and_then(|cid| match &crate::arena::snap(cid) {
                         Some(PyObject::Class(c)) => Some(c.name.clone()),
                         _ => None,
                     })
                     .unwrap_or_else(|| "object".to_owned());
                 Snapshot::Instance(cname)
             }
-            Some(PyObject::Exception(e)) => Snapshot::Exception(e.type_name.clone(), e.args.clone()),
+            Some(PyObject::Exception(e)) => {
+                Snapshot::Exception(e.type_name.clone(), e.args.clone())
+            }
             Some(PyObject::Module { name, .. }) => Snapshot::Module(name.clone()),
             Some(PyObject::NotImplemented) => Snapshot::NotImplemented,
             _ => Snapshot::Other,
         }
-    });
+    })();
 
     match snap {
         Snapshot::BigInt(s) => s,
@@ -358,15 +366,15 @@ pub fn py_format_value(val: PyVal, conversion: i8, spec: &str) -> String {
     let converted = match conversion {
         115 => {
             let s = py_str(val);
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         114 => {
             let s = py_repr(val);
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         97 => {
             let s = py_ascii(val);
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         _ => val,
     };
@@ -376,16 +384,16 @@ pub fn py_format_value(val: PyVal, conversion: i8, spec: &str) -> String {
 /// Applies PEP 3101 mini-language `[[fill]align][sign][#][0][width][,|_][.precision][type]`.
 pub fn apply_format_spec(val: PyVal, spec: &str) -> String {
     // Check user-defined `__format__(self, spec)` first!
-    let custom_fmt = with_rt(|rt| {
+    let custom_fmt = (|| {
         if let Some(id) = val.as_obj()
-            && let Some(PyObject::Instance(inst)) = rt.get(id)
+            && let Some(PyObject::Instance(inst)) = &crate::arena::snap(id)
         {
-            return rt.class_lookup(inst.class, "__format__");
+            return crate::heap::class_lookup_arena(inst.class, "__format__");
         }
         None
-    });
+    })();
     if let Some(fmt_fn) = custom_fmt {
-        let spec_v = with_rt_mut(|rt| rt.make_str(spec));
+        let spec_v = crate::heap::make_str(spec);
         let res = ops::call_value(fmt_fn, &[val, spec_v], &[]);
         if !ops::has_exc() {
             return py_str(res);
@@ -469,34 +477,33 @@ pub fn apply_format_spec(val: PyVal, spec: &str) -> String {
     let is_numeric = val.as_inline_int().is_some()
         || val.is_float()
         || val.as_bool().is_some()
-        || with_rt(|rt| {
-            val.as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::BigInt(_))))
+        || val.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::BigInt(_))).unwrap_or(false)
         });
 
     let mut body = match ty {
         Some('d') => {
-            let n = with_rt(|rt| rt.as_i64(val)).unwrap_or(0);
+            let n = crate::heap::as_i64(val).unwrap_or(0);
             format_signed_int(n, 10, false, false, sign, grouping)
         }
         Some('x') => {
-            let n = with_rt(|rt| rt.as_i64(val)).unwrap_or(0);
+            let n = crate::heap::as_i64(val).unwrap_or(0);
             format_signed_int(n, 16, false, alt, sign, grouping)
         }
         Some('X') => {
-            let n = with_rt(|rt| rt.as_i64(val)).unwrap_or(0);
+            let n = crate::heap::as_i64(val).unwrap_or(0);
             format_signed_int(n, 16, true, alt, sign, grouping)
         }
         Some('o') => {
-            let n = with_rt(|rt| rt.as_i64(val)).unwrap_or(0);
+            let n = crate::heap::as_i64(val).unwrap_or(0);
             format_signed_int(n, 8, false, alt, sign, grouping)
         }
         Some('b') => {
-            let n = with_rt(|rt| rt.as_i64(val)).unwrap_or(0);
+            let n = crate::heap::as_i64(val).unwrap_or(0);
             format_signed_int(n, 2, false, alt, sign, grouping)
         }
         Some('f' | 'F') => {
-            let f = with_rt(|rt| rt.as_f64(val)).unwrap_or(0.0);
+            let f = crate::heap::as_f64(val).unwrap_or(0.0);
             let prec = precision.unwrap_or(6);
             let neg = f.is_sign_negative();
             let abs = f.abs();
@@ -509,7 +516,7 @@ pub fn apply_format_spec(val: PyVal, spec: &str) -> String {
             apply_sign(neg, sign, &raw)
         }
         Some('e' | 'E') => {
-            let f = with_rt(|rt| rt.as_f64(val)).unwrap_or(0.0);
+            let f = crate::heap::as_f64(val).unwrap_or(0.0);
             let prec = precision.unwrap_or(6);
             let neg = f.is_sign_negative();
             let abs = f.abs();
@@ -518,7 +525,7 @@ pub fn apply_format_spec(val: PyVal, spec: &str) -> String {
             apply_sign(neg, sign, &s)
         }
         Some('%') => {
-            let f = with_rt(|rt| rt.as_f64(val)).unwrap_or(0.0) * 100.0;
+            let f = crate::heap::as_f64(val).unwrap_or(0.0) * 100.0;
             let prec = precision.unwrap_or(6);
             let neg = f.is_sign_negative();
             let abs = f.abs();
@@ -527,12 +534,12 @@ pub fn apply_format_spec(val: PyVal, spec: &str) -> String {
         }
         Some('s') | None => {
             if is_numeric && (precision.is_some() || sign.is_some() || grouping.is_some()) {
-                if let Some(n) = with_rt(|rt| rt.as_i64(val))
+                if let Some(n) = crate::heap::as_i64(val)
                     && !val.is_float()
                 {
                     format_signed_int(n, 10, false, false, sign, grouping)
                 } else {
-                    let f = with_rt(|rt| rt.as_f64(val)).unwrap_or(0.0);
+                    let f = crate::heap::as_f64(val).unwrap_or(0.0);
                     let s = if let Some(p) = precision {
                         format!("{:.p$}", f.abs())
                     } else {
@@ -725,7 +732,11 @@ fn format_py_real(value: f64, require_decimal: bool) -> String {
     let neg = value.is_sign_negative();
     let abs = value.abs();
     if abs.is_infinite() {
-        return if neg { "-inf".to_owned() } else { "inf".to_owned() };
+        return if neg {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
     }
     if abs == 0.0 {
         let base = if require_decimal { "0.0" } else { "0" };
@@ -822,7 +833,11 @@ pub fn format_py_str_repr(s: &str) -> String {
 pub fn format_py_bytes_repr(bytes: &[u8]) -> String {
     let has_single = bytes.contains(&b'\'');
     let has_double = bytes.contains(&b'"');
-    let quote = if has_single && !has_double { b'"' } else { b'\'' };
+    let quote = if has_single && !has_double {
+        b'"'
+    } else {
+        b'\''
+    };
     let mut out = String::with_capacity(bytes.len() + 3);
     out.push('b');
     out.push(quote as char);
@@ -848,25 +863,27 @@ pub fn format_py_bytes_repr(bytes: &[u8]) -> String {
 
 /// CPython-compatible printf `%` string formatting (`fmt % arg` / `fmt % (a, b)` / `fmt % {'k': v}`).
 pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
-    let tmpl = with_rt(|rt| {
-        fmt_val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-            _ => None,
+    let tmpl = fmt_val
+        .as_obj()
+        .and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Str(s) => Some(s.to_owned_string()),
+                _ => None,
+            }))
+            .flatten()
         })
-    })
-    .unwrap_or_default();
+        .unwrap_or_default();
 
-    let (is_tuple, tuple_args, is_mapping) = with_rt(|rt| {
-        if let Some(id) = rhs.as_obj() {
-            match rt.get(id) {
-                Some(PyObject::Tuple(xs)) => (true, xs.clone(), false),
-                Some(PyObject::Dict(_)) => (false, Vec::new(), true),
-                _ => (false, vec![rhs], false),
-            }
-        } else {
-            (false, vec![rhs], false)
-        }
-    });
+    let (is_tuple, tuple_args, is_mapping) = if let Some(id) = rhs.as_obj() {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::Tuple(xs) => (true, xs.clone(), false),
+            PyObject::Dict(_) => (false, Vec::new(), true),
+            _ => (false, vec![rhs], false),
+        }))
+        .unwrap_or((false, vec![rhs], false))
+    } else {
+        (false, vec![rhs], false)
+    };
 
     let bytes = tmpl.as_bytes();
     let mut i = 0usize;
@@ -889,7 +906,7 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
         }
         i += 1;
         if i >= bytes.len() {
-            return with_rt_mut(|rt| rt.raise_msg("ValueError", "incomplete format"));
+            return crate::heap::raise_msg("ValueError", "incomplete format");
         }
         if bytes[i] == b'%' {
             out.push('%');
@@ -914,7 +931,7 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
                 j += 1;
             }
             if depth != 0 {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "incomplete format key"));
+                return crate::heap::raise_msg("ValueError", "incomplete format key");
             }
             let key = tmpl[start..j].to_owned();
             i = j + 1;
@@ -947,11 +964,12 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
         if i < bytes.len() && bytes[i] == b'*' {
             i += 1;
             let Some(wv) = next_pos_arg(&mut arg_idx) else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "not enough arguments for format string")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "not enough arguments for format string",
+                );
             };
-            let w = with_rt(|rt| rt.as_i64(wv)).unwrap_or(0);
+            let w = crate::heap::as_i64(wv).unwrap_or(0);
             if w < 0 {
                 left_align = true;
                 width = Some((-w) as usize);
@@ -975,11 +993,12 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
             if i < bytes.len() && bytes[i] == b'*' {
                 i += 1;
                 let Some(pv) = next_pos_arg(&mut arg_idx) else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "not enough arguments for format string")
-                    });
+                    return crate::heap::raise_msg(
+                        "TypeError",
+                        "not enough arguments for format string",
+                    );
                 };
-                let p = with_rt(|rt| rt.as_i64(pv)).unwrap_or(0);
+                let p = crate::heap::as_i64(pv).unwrap_or(0);
                 prec = Some(p.max(0) as usize);
             } else {
                 let pstart = i;
@@ -999,16 +1018,16 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
             i += 1;
         }
         if i >= bytes.len() {
-            return with_rt_mut(|rt| rt.raise_msg("ValueError", "incomplete format"));
+            return crate::heap::raise_msg("ValueError", "incomplete format");
         }
         let conv = bytes[i] as char;
         i += 1;
 
         let val = if let Some(ref k) = map_key {
             if !is_mapping {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "format requires a mapping"));
+                return crate::heap::raise_msg("TypeError", "format requires a mapping");
             }
-            let kv = with_rt_mut(|rt| rt.make_str(k.clone()));
+            let kv = crate::heap::make_str(k.clone());
             let fetched = ops::py_getitem(rhs, kv);
             if ops::has_exc() {
                 return PyVal::NONE;
@@ -1018,9 +1037,10 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
             match next_pos_arg(&mut arg_idx) {
                 Some(v) => v,
                 None => {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "not enough arguments for format string")
-                    });
+                    return crate::heap::raise_msg(
+                        "TypeError",
+                        "not enough arguments for format string",
+                    );
                 }
             }
         };
@@ -1056,14 +1076,12 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
                 }
             }
             'c' => {
-                let ch = if let Some(n) = with_rt(|rt| rt.as_i64(val)) {
+                let ch = if let Some(n) = crate::heap::as_i64(val) {
                     char::from_u32(n as u32).unwrap_or('\u{FFFD}').to_string()
                 } else {
                     let s = py_str(val);
                     if s.chars().count() != 1 {
-                        return with_rt_mut(|rt| {
-                            rt.raise_msg("TypeError", "%c requires int or char")
-                        });
+                        return crate::heap::raise_msg("TypeError", "%c requires int or char");
                     }
                     s
                 };
@@ -1110,13 +1128,11 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
                 spec.push(mapped_ty);
                 let target = if is_int_conv {
                     // CPython `%d` truncates floats to int.
-                    with_rt_mut(|rt| {
-                        if let Some(f) = val.as_float() {
-                            rt.make_int(f.trunc() as i64)
-                        } else {
-                            val
-                        }
-                    })
+                    if let Some(f) = val.as_float() {
+                        crate::heap::make_int(f.trunc() as i64)
+                    } else {
+                        val
+                    }
                 } else {
                     val
                 };
@@ -1127,24 +1143,20 @@ pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
                 formatted
             }
             other => {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg(
-                        "ValueError",
-                        format!("unsupported format character '{other}'"),
-                    )
-                });
+                return crate::heap::raise_msg(
+                    "ValueError",
+                    format!("unsupported format character '{other}'"),
+                );
             }
         };
         out.push_str(&piece);
     }
 
     if !used_mapping && is_tuple && arg_idx < tuple_args.len() {
-        return with_rt_mut(|rt| {
-            rt.raise_msg(
-                "TypeError",
-                "not all arguments converted during string formatting",
-            )
-        });
+        return crate::heap::raise_msg(
+            "TypeError",
+            "not all arguments converted during string formatting",
+        );
     }
-    with_rt_mut(|rt| rt.make_str(out))
+    crate::heap::make_str(out)
 }

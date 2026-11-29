@@ -102,15 +102,19 @@ print("comp_fused:", round(acc, 3))
         .unwrap_or_else(|e| panic!("IR build failed: {e}"));
     let has_alloc = ir.functions.iter().any(|f| {
         (f.name.starts_with("fused_axpbypcz") || f.name.starts_with("__comp_"))
-            && f.blocks
-                .iter()
-                .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::BufAllocF64(_))))
+            && f.blocks.iter().any(|bb| {
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i.op, IrOp::BufAllocF64(_)))
+            })
     });
     let has_buf_store = ir.functions.iter().any(|f| {
         (f.name.starts_with("fused_axpbypcz") || f.name.starts_with("__comp_"))
-            && f.blocks
-                .iter()
-                .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::BufStoreF64(_, _, _))))
+            && f.blocks.iter().any(|bb| {
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i.op, IrOp::BufStoreF64(_, _, _)))
+            })
     });
     assert!(
         has_alloc && has_buf_store,
@@ -119,8 +123,7 @@ print("comp_fused:", round(acc, 3))
 
     let dir = fresh_dir("comp_fusion");
     let (expected, cpy_secs) = run_cpython_timed(src, &dir);
-    let (clif_out, clif_secs) =
-        run_aot_with_opts("comp_clif", src, &dir, AotOptions::default());
+    let (clif_out, clif_secs) = run_aot_with_opts("comp_clif", src, &dir, AotOptions::default());
     assert_eq!(clif_out, expected, "Cranelift comp fusion parity mismatch");
 
     let (llvm_out, llvm_secs) = run_aot_with_opts(
@@ -297,7 +300,10 @@ PyMODINIT_FUNC PyInit_vecbuf(void) {
     //    against `pyc_capi` headers for zero-libpython `pyc` execution!
     let cpy_so = dir.join("vecbuf.cpython-314-x86_64-linux-gnu.so");
     let py_inc = Command::new("/usr/bin/python3.14")
-        .args(["-c", "import sysconfig; print(sysconfig.get_path('include'))"])
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('include'))",
+        ])
         .output()
         .unwrap_or_else(|e| panic!("python include: {e}"));
     let py_inc_dir = String::from_utf8_lossy(&py_inc.stdout).trim().to_owned();
@@ -362,9 +368,11 @@ print("dag_fused:", round(ans, 3), eval_poly(10, 4))
         .unwrap_or_else(|e| panic!("IR build failed: {e}"));
     let has_fused_eval = ir.functions.iter().any(|f| {
         f.name == "eval_expr"
-            && f.blocks
-                .iter()
-                .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::FusedBufEval { .. })))
+            && f.blocks.iter().any(|bb| {
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i.op, IrOp::FusedBufEval { .. }))
+            })
     });
     assert!(
         has_fused_eval,
@@ -374,7 +382,10 @@ print("dag_fused:", round(ans, 3), eval_poly(10, 4))
     let (expected, cpy_secs) = run_cpython_timed(src, &dir);
     let (pyc_out, pyc_secs) = run_aot_with_opts("dag_aot", src, &dir, AotOptions::default());
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(pyc_out, expected, "Phase 16 Py_buffer DAG fusion parity mismatch");
+    assert_eq!(
+        pyc_out, expected,
+        "Phase 16 Py_buffer DAG fusion parity mismatch"
+    );
 
     let speedup = cpy_secs / pyc_secs.max(1e-6);
     eprintln!(
@@ -452,6 +463,12 @@ print(chain([1], [2], [3]) if False else "skip")
         },
     );
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(clif_out, expected, "Cranelift soundness fallback parity mismatch");
-    assert_eq!(llvm_out, expected, "LLVM soundness fallback parity mismatch");
+    assert_eq!(
+        clif_out, expected,
+        "Cranelift soundness fallback parity mismatch"
+    );
+    assert_eq!(
+        llvm_out, expected,
+        "LLVM soundness fallback parity mismatch"
+    );
 }

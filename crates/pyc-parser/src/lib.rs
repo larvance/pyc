@@ -138,21 +138,40 @@ mod tests {
     #[test]
     fn soft_keyword_disambiguation() {
         // `match` as variable, call, subscript, and compound statement
-        assert!(dump("match = 1\nmatch(x)\nmatch[0]: int = 2\n", PythonVersion::Py314).contains("Assign("));
-        assert!(dump("match x:\n case [a, *b]:\n  pass\n", PythonVersion::Py314).contains("Match("));
+        assert!(
+            dump(
+                "match = 1\nmatch(x)\nmatch[0]: int = 2\n",
+                PythonVersion::Py314
+            )
+            .contains("Assign(")
+        );
+        assert!(
+            dump("match x:\n case [a, *b]:\n  pass\n", PythonVersion::Py314).contains("Match(")
+        );
         // `type` as variable, call, subscript, and alias
-        assert!(dump("type = 1\ntype(x)\ntype[int] = 2\n", PythonVersion::Py314).contains("Subscript("));
+        assert!(
+            dump("type = 1\ntype(x)\ntype[int] = 2\n", PythonVersion::Py314).contains("Subscript(")
+        );
         assert!(dump("type A = int; type B = str\n", PythonVersion::Py314).contains("TypeAlias("));
     }
 
     #[test]
     fn with_version_break_38_vs_310_and_barry_as_flufl() {
         let d38 = dump("with (a, b):\n pass\n", PythonVersion::Py38);
-        assert!(d38.contains("Tuple("), "3.8 should parse `with (a, b):` as 1 Tuple item, got {d38}");
+        assert!(
+            d38.contains("Tuple("),
+            "3.8 should parse `with (a, b):` as 1 Tuple item, got {d38}"
+        );
         let d310 = dump("with (a, b):\n pass\n", PythonVersion::Py310);
-        assert!(!d310.contains("Tuple("), "3.10 should parse `with (a, b):` as 2 items, got {d310}");
+        assert!(
+            !d310.contains("Tuple("),
+            "3.10 should parse `with (a, b):` as 2 items, got {d310}"
+        );
 
-        let flufl = dump("from __future__ import barry_as_FLUFL\nx <> y\n", PythonVersion::Py314);
+        let flufl = dump(
+            "from __future__ import barry_as_FLUFL\nx <> y\n",
+            PythonVersion::Py314,
+        );
         assert!(flufl.contains("NotEq()"));
         let bad_neq = parse_str(
             "from __future__ import barry_as_FLUFL\nx != y\n",

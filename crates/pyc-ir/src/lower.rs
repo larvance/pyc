@@ -11,11 +11,11 @@ use pyc_ast::{
 use pyc_sema::{ScopeId, ScopeKind, SemanticModel, VarClassification};
 use pyc_source::{Interner, SymbolId, TextRange};
 
-use crate::native_stub::{NativeStubTable, parse_native_signature};
 use crate::ir::{
-    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrModule, IrOp, IrType, LocalId, NativeTy, Terminator,
-    UnaryOpKind, ValueId,
+    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrModule, IrOp, IrType, LocalId, NativeTy,
+    Terminator, UnaryOpKind, ValueId,
 };
+use crate::native_stub::{NativeStubTable, parse_native_signature};
 
 /// Lowers a parsed Python module and its semantic model into a complete [`IrModule`].
 pub fn lower_module(
@@ -60,7 +60,16 @@ pub fn lower_module_with_stubs(
     sema: &SemanticModel,
     stubs: &Arc<NativeStubTable>,
 ) -> IrModule {
-    lower_module_with_options(name, file_name, source_text, module, interner, sema, stubs, 0)
+    lower_module_with_options(
+        name,
+        file_name,
+        source_text,
+        module,
+        interner,
+        sema,
+        stubs,
+        0,
+    )
 }
 
 /// Lowers a module with explicit [`NativeStubTable`] and Python optimization level
@@ -76,7 +85,8 @@ pub fn lower_module_with_options(
     stubs: &Arc<NativeStubTable>,
     optimize_level: u8,
 ) -> IrModule {
-    let mut lowerer = ModuleLowerer::new(name.into(), file_name.into(), source_text, interner, sema);
+    let mut lowerer =
+        ModuleLowerer::new(name.into(), file_name.into(), source_text, interner, sema);
     lowerer.stubs = Arc::clone(stubs);
     lowerer.optimize_level = optimize_level.min(2);
     lowerer.lower_root(module);
@@ -535,7 +545,9 @@ fn stmt_contains_yield(stmt: &Stmt) -> bool {
         }
         Stmt::Try(t) => {
             stmt_slice_contains_yield(&t.body)
-                || t.handlers.iter().any(|h| stmt_slice_contains_yield(&h.body))
+                || t.handlers
+                    .iter()
+                    .any(|h| stmt_slice_contains_yield(&h.body))
                 || stmt_slice_contains_yield(&t.orelse)
                 || stmt_slice_contains_yield(&t.finalbody)
         }
@@ -790,7 +802,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let is_cell = cell_set.contains(sym);
             self.func.param_types.push(IrType::Dyn);
             self.func.param_names.push(name.clone());
-            let loc = self.func.new_local(name, IrType::Dyn, *ann_ty, true, is_cell);
+            let loc = self
+                .func
+                .new_local(name, IrType::Dyn, *ann_ty, true, is_cell);
             let pval = self.emit(
                 IrType::Dyn,
                 IrOp::Param(u32::try_from(idx).unwrap_or(u32::MAX)),
@@ -841,9 +855,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.func.free_var_count = u32::try_from(scope.free_vars.len()).unwrap_or(0);
             for (idx, &sym) in scope.free_vars.iter().enumerate() {
                 let name = self.mod_lowerer.interner.resolve(sym).to_owned();
-                let loc = self
-                    .func
-                    .new_local(format!("__free_{name}"), IrType::Dyn, None, false, true);
+                let loc =
+                    self.func
+                        .new_local(format!("__free_{name}"), IrType::Dyn, None, false, true);
                 let cell = self.emit(
                     IrType::Dyn,
                     IrOp::LoadClosureEnv(u32::try_from(idx).unwrap_or(u32::MAX)),
@@ -1060,8 +1074,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         (plain_seq(&a.targets[0]), plain_seq(&a.value))
                     && lhs_elts.len() == rhs_elts.len()
                 {
-                    let vals: Vec<ValueId> =
-                        rhs_elts.iter().map(|e| self.lower_expr(e)).collect();
+                    let vals: Vec<ValueId> = rhs_elts.iter().map(|e| self.lower_expr(e)).collect();
                     for (target, val) in lhs_elts.iter().zip(vals) {
                         self.lower_assign_target(target, val);
                     }
@@ -1093,7 +1106,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     let field_name = self.mod_lowerer.interner.resolve(n.id).to_owned();
                     let ann_val = self.lower_expr(&a.annotation);
                     let cls_dict = self.emit(IrType::Dyn, IrOp::LoadLocal(dict_loc));
-                    let k_ann = self.emit(IrType::Dyn, IrOp::ConstStr("__annotations__".to_owned()));
+                    let k_ann =
+                        self.emit(IrType::Dyn, IrOp::ConstStr("__annotations__".to_owned()));
                     let ann_dict = self.emit(IrType::Dyn, IrOp::GetItem(cls_dict, k_ann));
                     self.check_exc();
                     let k_field = self.emit(IrType::Dyn, IrOp::ConstStr(field_name));
@@ -1279,10 +1293,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Stmt::Expr(e) => {
                 let _ = self.lower_expr(&e.value);
             }
-            Stmt::Global(_)
-            | Stmt::Nonlocal(_)
-            | Stmt::Pass(_)
-            | Stmt::Error(_) => {}
+            Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) | Stmt::Error(_) => {}
         }
     }
 
@@ -1453,8 +1464,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let def_line = self.mod_lowerer.line_of(f.range);
             let is_top_direct = self.mod_lowerer.preallocated_defs.contains_key(&f.range);
             let compiled_fn = {
-                let mut sub =
-                    FnBuilder::new(self.mod_lowerer, fn_id, fn_name.clone(), fn_scope_id);
+                let mut sub = FnBuilder::new(self.mod_lowerer, fn_id, fn_name.clone(), fn_scope_id);
                 sub.qualname_prefix = child_prefix;
                 sub.func.annotated_return = ret_hint;
                 sub.func.source_line = def_line;
@@ -1490,7 +1500,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         );
         if qualname != fn_name {
             let qv = self.emit(IrType::Dyn, IrOp::ConstStr(qualname));
-            self.emit(IrType::Dyn, IrOp::SetAttr(fn_val, "__qualname__".to_owned(), qv));
+            self.emit(
+                IrType::Dyn,
+                IrOp::SetAttr(fn_val, "__qualname__".to_owned(), qv),
+            );
             self.check_exc();
         }
         if let Some(doc) = fn_doc {
@@ -1555,7 +1568,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             extract_docstring(&c.body)
         };
-        let body_fn_name = self.mod_lowerer.next_anon_name(&format!("class_{cls_name}"));
+        let body_fn_name = self
+            .mod_lowerer
+            .next_anon_name(&format!("class_{cls_name}"));
         let body_fn_id = self.mod_lowerer.alloc_func_slot(body_fn_name.clone());
 
         let compiled_body = {
@@ -2094,7 +2109,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
                     let cur_unhandled = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
                     let none_v = self.emit_none();
-                    let is_none_v = self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Is, cur_unhandled, none_v));
+                    let is_none_v = self.emit(
+                        IrType::Dyn,
+                        IrOp::DynCmp(CmpKind::Is, cur_unhandled, none_v),
+                    );
                     let is_none = self.emit(IrType::Bool, IrOp::DynTruthy(is_none_v));
                     self.terminate(Terminator::Branch {
                         cond: is_none,
@@ -2115,7 +2133,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.emit(IrType::Dyn, IrOp::StoreLocal(matched_loc, matched));
 
                         let n2 = self.emit_none();
-                        let m_is_none_v = self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Is, matched, n2));
+                        let m_is_none_v =
+                            self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Is, matched, n2));
                         let m_is_none = self.emit(IrType::Bool, IrOp::DynTruthy(m_is_none_v));
                         self.terminate(Terminator::Branch {
                             cond: m_is_none,
@@ -2214,10 +2233,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.terminate(Terminator::Jump(target));
 
                 self.cur_bb = raise_group_bb;
-                let eg_cls = self.emit(
-                    IrType::Dyn,
-                    IrOp::LoadGlobal("ExceptionGroup".to_owned()),
-                );
+                let eg_cls = self.emit(IrType::Dyn, IrOp::LoadGlobal("ExceptionGroup".to_owned()));
                 let empty_msg = self.emit(IrType::Dyn, IrOp::ConstStr(String::new()));
                 let rl6 = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
                 let eg_obj = self.emit(
@@ -2309,7 +2325,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     fn lower_with(&mut self, w: &'a StmtWith) {
-        let enter_attr = if w.is_async { "__aenter__" } else { "__enter__" };
+        let enter_attr = if w.is_async {
+            "__aenter__"
+        } else {
+            "__enter__"
+        };
         let exit_attr = if w.is_async { "__aexit__" } else { "__exit__" };
 
         let mut mgr_locs = Vec::with_capacity(w.items.len());
@@ -2636,7 +2656,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             Pattern::MatchClass(mc) => {
                 let cls_v = self.lower_expr(&mc.cls);
-                let isinstance_fn = self.emit(IrType::Dyn, IrOp::LoadGlobal("isinstance".to_owned()));
+                let isinstance_fn =
+                    self.emit(IrType::Dyn, IrOp::LoadGlobal("isinstance".to_owned()));
                 self.check_exc();
                 let is_inst = self.emit(
                     IrType::Dyn,
@@ -2660,7 +2681,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 // Positional sub-patterns via `__match_args__` (when present) or builtin self-match.
                 if !mc.patterns.is_empty() {
                     let has_ma_fn = self.emit(IrType::Dyn, IrOp::LoadGlobal("hasattr".to_owned()));
-                    let ma_key = self.emit(IrType::Dyn, IrOp::ConstStr("__match_args__".to_owned()));
+                    let ma_key =
+                        self.emit(IrType::Dyn, IrOp::ConstStr("__match_args__".to_owned()));
                     let has_ma = self.emit(
                         IrType::Dyn,
                         IrOp::CallDyn {
@@ -2681,11 +2703,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     });
 
                     self.cur_bb = with_ma_bb;
-                    let ma = self.emit(IrType::Dyn, IrOp::GetAttr(cls_v, "__match_args__".to_owned()));
+                    let ma = self.emit(
+                        IrType::Dyn,
+                        IrOp::GetAttr(cls_v, "__match_args__".to_owned()),
+                    );
                     self.check_exc();
                     let ma_len = self.emit(IrType::Int64, IrOp::SeqLen(ma));
-                    let need_len = self.emit(IrType::Int64, IrOp::ConstInt(mc.patterns.len() as i64));
-                    let enough = self.emit(IrType::Bool, IrOp::IntCmp(CmpKind::GtE, ma_len, need_len));
+                    let need_len =
+                        self.emit(IrType::Int64, IrOp::ConstInt(mc.patterns.len() as i64));
+                    let enough =
+                        self.emit(IrType::Bool, IrOp::IntCmp(CmpKind::GtE, ma_len, need_len));
                     let pos_ok_bb = self.new_block();
                     self.terminate(Terminator::Branch {
                         cond: enough,
@@ -2695,7 +2722,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     self.cur_bb = pos_ok_bb;
                     for (i, p) in mc.patterns.iter().enumerate() {
                         let attr_name = self.emit(IrType::Dyn, IrOp::UnpackGet(ma, i as i64));
-                        let getattr_fn = self.emit(IrType::Dyn, IrOp::LoadGlobal("getattr".to_owned()));
+                        let getattr_fn =
+                            self.emit(IrType::Dyn, IrOp::LoadGlobal("getattr".to_owned()));
                         let val = self.emit(
                             IrType::Dyn,
                             IrOp::CallDyn {
@@ -3779,8 +3807,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         // Evaluate outermost iterable in the enclosing scope (exact Python 3 semantics!).
         let outer_iter_src = self.lower_expr(&generators[0].iter);
         let outer_iter = if generators[0].is_async {
-            let aiter_fn =
-                self.emit(IrType::Dyn, IrOp::GetAttr(outer_iter_src, "__aiter__".to_owned()));
+            let aiter_fn = self.emit(
+                IrType::Dyn,
+                IrOp::GetAttr(outer_iter_src, "__aiter__".to_owned()),
+            );
             self.check_exc();
             let it = self.emit(
                 IrType::Dyn,
@@ -4073,7 +4103,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             // normalizes `bool` to `int` for the counted loop.
             let zero_v = sub.emit_boxed_int(0);
             let norm_arg = sub.emit(IrType::Dyn, IrOp::LoadLocal(iter0_loc));
-            let n_val = sub.emit(IrType::Dyn, IrOp::DynBinOp(BinOpKind::Add, norm_arg, zero_v));
+            let n_val = sub.emit(
+                IrType::Dyn,
+                IrOp::DynBinOp(BinOpKind::Add, norm_arg, zero_v),
+            );
             sub.check_exc();
             sub.emit(IrType::Dyn, IrOp::StoreLocal(raw_loc, n_val));
             sub.terminate(Terminator::Jump(join_bb));
@@ -4217,8 +4250,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         } else {
             let src = self.lower_expr(&comp.iter);
             let it = if comp.is_async {
-                let aiter_fn =
-                    self.emit(IrType::Dyn, IrOp::GetAttr(src, "__aiter__".to_owned()));
+                let aiter_fn = self.emit(IrType::Dyn, IrOp::GetAttr(src, "__aiter__".to_owned()));
                 self.check_exc();
                 let a = self.emit(
                     IrType::Dyn,

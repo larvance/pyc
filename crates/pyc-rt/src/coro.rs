@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::fmt;
 use crate::heap::{
     PyAsyncTask, PyException, PyGenKind, PyGenState, PyObject, dec_ref, inc_ref, set_thread_exc,
-    with_rt, with_rt_mut, with_thread, with_thread_mut,
+    with_rt, with_thread, with_thread_mut,
 };
 use crate::ops;
 use crate::val::{ObjId, PyVal};
@@ -37,71 +37,72 @@ pub fn make_generator(
         slots[i] = v;
     }
     let module_globals = crate::hooks::current_globals_frame();
-    with_rt_mut(|rt| {
-        rt.alloc(PyObject::Generator(PyGenState {
-            kind: gen_kind,
-            resume_func_id,
-            name,
-            state: 0,
-            running: false,
-            slots,
-            return_val: PyVal::NONE,
-            module_globals,
-        }))
-    })
+    crate::heap::alloc(PyObject::Generator(PyGenState {
+        kind: gen_kind,
+        resume_func_id,
+        name,
+        state: 0,
+        running: false,
+        slots,
+        return_val: PyVal::NONE,
+        module_globals,
+    }))
 }
 
 /// Reads the current dispatch state of generator `gen_val`.
 pub fn gen_get_state(gen_val: PyVal) -> i64 {
-    with_rt(|rt| {
-        gen_val
-            .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Generator(g)) => Some(g.state),
+    gen_val
+        .as_obj()
+        .and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Generator(g) => Some(g.state),
                 _ => None,
-            })
-            .unwrap_or(-1)
-    })
+            }))
+            .flatten()
+        })
+        .unwrap_or(-1)
 }
 
 /// Updates the dispatch state of generator `gen_val`.
 pub fn gen_set_state(gen_val: PyVal, state: i64) {
-    with_rt_mut(|rt| {
-        if let Some(id) = gen_val.as_obj()
-            && let Some(PyObject::Generator(g)) = rt.get_mut(id)
-        {
-            g.state = state;
-        }
-    });
+    if let Some(id) = gen_val.as_obj() {
+        let _ = crate::arena::with_obj_mut(id, |o| {
+            if let PyObject::Generator(g) = o {
+                g.state = state;
+            }
+        });
+    }
 }
 
 /// Loads saved state slot `idx` from generator `gen_val`.
 pub fn gen_load_slot(gen_val: PyVal, idx: u32) -> PyVal {
-    with_rt(|rt| {
-        gen_val
-            .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Generator(g)) => g.slots.get(idx as usize).copied(),
+    gen_val
+        .as_obj()
+        .and_then(|id| {
+            crate::arena::with_obj(id, |o| match o {
+                PyObject::Generator(g) => g.slots.get(idx as usize).copied(),
                 _ => None,
             })
-            .unwrap_or(PyVal::NONE)
-    })
+            .flatten()
+        })
+        .unwrap_or(PyVal::NONE)
 }
 
 /// Stores `val` into generator state slot `idx` with balanced reference counting.
 pub fn gen_store_slot(gen_val: PyVal, idx: u32, val: PyVal) {
-    let old = with_rt_mut(|rt| {
-        rt.inc_ref_val(val);
-        if let Some(id) = gen_val.as_obj()
-            && let Some(PyObject::Generator(g)) = rt.get_mut(id)
-        {
-            let i = idx as usize;
-            if i >= g.slots.len() {
-                g.slots.resize(i + 1, PyVal::NONE);
+    crate::arena::inc_ref_val(val);
+    let old = gen_val.as_obj().and_then(|id| {
+        crate::arena::with_obj_mut(id, |o| {
+            if let PyObject::Generator(g) = o {
+                let i = idx as usize;
+                if i >= g.slots.len() {
+                    g.slots.resize(i + 1, PyVal::NONE);
+                }
+                return Some(std::mem::replace(&mut g.slots[i], val));
             }
-            return Some(std::mem::replace(&mut g.slots[i], val));
-        }
-        None
+            None
+        })
+        .flatten()
     });
     if let Some(o) = old {
         dec_ref(o);
@@ -110,15 +111,16 @@ pub fn gen_store_slot(gen_val: PyVal, idx: u32, val: PyVal) {
 
 /// Marks generator `gen_val` exhausted (`state = -1`), saves `ret_val`, and returns `STOP_ITER`.
 pub fn gen_finish(gen_val: PyVal, ret_val: PyVal) -> PyVal {
-    let old = with_rt_mut(|rt| {
-        rt.inc_ref_val(ret_val);
-        if let Some(id) = gen_val.as_obj()
-            && let Some(PyObject::Generator(g)) = rt.get_mut(id)
-        {
-            g.state = -1;
-            return Some(std::mem::replace(&mut g.return_val, ret_val));
-        }
-        None
+    crate::arena::inc_ref_val(ret_val);
+    let old = gen_val.as_obj().and_then(|id| {
+        crate::arena::with_obj_mut(id, |o| {
+            if let PyObject::Generator(g) = o {
+                g.state = -1;
+                return Some(std::mem::replace(&mut g.return_val, ret_val));
+            }
+            None
+        })
+        .flatten()
     });
     if let Some(o) = old {
         dec_ref(o);
@@ -140,9 +142,9 @@ pub enum GenStep {
 /// Executes one step of `gen_val`, optionally injecting `injected_exc` at the current suspend point.
 pub fn gen_step_raw(gen_val: PyVal, sent: PyVal, injected_exc: Option<PyVal>) -> GenStep {
     let Some(gid) = gen_val.as_obj() else {
-        with_rt_mut(|rt| {
-            rt.raise_msg("TypeError", "object is not a generator");
-        });
+        {
+            crate::heap::raise_msg("TypeError", "object is not a generator");
+        };
         return GenStep::Raised;
     };
 
@@ -153,23 +155,26 @@ pub fn gen_step_raw(gen_val: PyVal, sent: PyVal, injected_exc: Option<PyVal>) ->
         Err,
     }
 
-    let prep = with_rt_mut(|rt| {
-        let (state, running, resume_fn_id, mod_globals) = match rt.get(gid) {
-            Some(PyObject::Generator(g)) => {
-                (g.state, g.running, g.resume_func_id, g.module_globals)
-            }
-            _ => {
-                rt.raise_msg("TypeError", "object is not a generator");
-                return Prep::Err;
-            }
+    let prep = (|| {
+        let Some((state, running, resume_fn_id, mod_globals)) =
+            crate::arena::with_obj(gid, |o| match o {
+                PyObject::Generator(g) => {
+                    Some((g.state, g.running, g.resume_func_id, g.module_globals))
+                }
+                _ => None,
+            })
+            .flatten()
+        else {
+            crate::heap::raise_msg("TypeError", "object is not a generator");
+            return Prep::Err;
         };
         if running {
-            rt.raise_msg("ValueError", "generator already executing");
+            crate::heap::raise_msg("ValueError", "generator already executing");
             return Prep::Err;
         }
         if state < 0 {
             if let Some(exc) = injected_exc {
-                rt.inc_ref_val(exc);
+                crate::arena::inc_ref_val(exc);
                 set_thread_exc(Some(exc));
                 return Prep::Err;
             }
@@ -177,28 +182,32 @@ pub fn gen_step_raw(gen_val: PyVal, sent: PyVal, injected_exc: Option<PyVal>) ->
         }
         if state == 0 {
             if let Some(exc) = injected_exc {
-                if let Some(PyObject::Generator(g)) = rt.get_mut(gid) {
-                    g.state = -1;
-                }
+                let _ = crate::arena::with_obj_mut(gid, |o| {
+                    if let PyObject::Generator(g) = o {
+                        g.state = -1;
+                    }
+                });
                 return Prep::RaiseUnstarted(exc);
             }
             if !sent.is_none() {
-                rt.raise_msg(
+                crate::heap::raise_msg(
                     "TypeError",
                     "can't send non-None value to a just-started generator",
                 );
                 return Prep::Err;
             }
         }
-        let Some(thunk) = rt.thunks.get(&resume_fn_id).copied() else {
-            rt.raise_msg("RuntimeError", "missing compiled generator resume thunk");
+        let Some(thunk) = with_rt(|rt| rt.thunks.get(&resume_fn_id).copied()) else {
+            crate::heap::raise_msg("RuntimeError", "missing compiled generator resume thunk");
             return Prep::Err;
         };
-        if let Some(PyObject::Generator(g)) = rt.get_mut(gid) {
-            g.running = true;
-        }
+        let _ = crate::arena::with_obj_mut(gid, |o| {
+            if let PyObject::Generator(g) = o {
+                g.running = true;
+            }
+        });
         Prep::Run(thunk, mod_globals)
-    });
+    })();
 
     match prep {
         Prep::Err => GenStep::Raised,
@@ -219,8 +228,8 @@ pub fn gen_step_raw(gen_val: PyVal, sent: PyVal, injected_exc: Option<PyVal>) ->
             crate::hooks::pop_globals_frame();
             let res = PyVal::from_bits(raw);
             let raised = ops::has_exc();
-            let (new_state, ret_val) = with_rt_mut(|rt| {
-                if let Some(PyObject::Generator(g)) = rt.get_mut(gid) {
+            let (new_state, ret_val) = crate::arena::with_obj_mut(gid, |o| {
+                if let PyObject::Generator(g) = o {
                     g.running = false;
                     if raised {
                         g.state = -1;
@@ -228,7 +237,8 @@ pub fn gen_step_raw(gen_val: PyVal, sent: PyVal, injected_exc: Option<PyVal>) ->
                     return (g.state, g.return_val);
                 }
                 (-1, PyVal::NONE)
-            });
+            })
+            .unwrap_or((-1, PyVal::NONE));
 
             if raised {
                 GenStep::Raised
@@ -243,7 +253,7 @@ pub fn gen_step_raw(gen_val: PyVal, sent: PyVal, injected_exc: Option<PyVal>) ->
 
 /// Raises a `StopIteration` carrying `ret_val` as `.value` (and `.args`).
 pub fn raise_stop_iteration(ret_val: PyVal) -> PyVal {
-    with_rt_mut(|rt| {
+    with_rt(|rt| {
         let cls = rt
             .exc_classes
             .get("StopIteration")
@@ -293,7 +303,7 @@ pub fn gen_send(gen_val: PyVal, sent: PyVal) -> PyVal {
 /// Implements `gen.throw(typ[, val[, tb]])`.
 pub fn gen_throw(gen_val: PyVal, args: &[PyVal]) -> PyVal {
     let Some(&first) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "throw() takes at least 1 argument"));
+        return crate::heap::raise_msg("TypeError", "throw() takes at least 1 argument");
     };
     let exc_inst = materialize_exception(first, args.get(1).copied());
     if ops::has_exc() {
@@ -316,7 +326,7 @@ pub fn gen_close(gen_val: PyVal) -> PyVal {
         gen_set_state(gen_val, -1);
         return PyVal::NONE;
     }
-    let gen_exit = with_rt_mut(|rt| {
+    let gen_exit = with_rt(|rt| {
         let cls = rt
             .exc_classes
             .get("GeneratorExit")
@@ -331,7 +341,7 @@ pub fn gen_close(gen_val: PyVal) -> PyVal {
     });
     match gen_step_raw(gen_val, PyVal::NONE, Some(gen_exit)) {
         GenStep::Yielded(_, _) => {
-            with_rt_mut(|rt| rt.raise_msg("RuntimeError", "generator ignored GeneratorExit"))
+            crate::heap::raise_msg("RuntimeError", "generator ignored GeneratorExit")
         }
         GenStep::Finished(_) => PyVal::NONE,
         GenStep::Raised => {
@@ -353,26 +363,21 @@ pub fn gen_close(gen_val: PyVal) -> PyVal {
 }
 
 fn materialize_exception(typ_or_inst: PyVal, val: Option<PyVal>) -> PyVal {
-    let is_exc_inst = with_rt(|rt| {
-        typ_or_inst
-            .as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Exception(_))))
+    let is_exc_inst = typ_or_inst.as_obj().is_some_and(|id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::Exception(_))).unwrap_or(false)
     });
     if is_exc_inst {
         return typ_or_inst;
     }
-    let is_cls = with_rt(|rt| {
-        typ_or_inst
-            .as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Class(_))))
+    let is_cls = typ_or_inst.as_obj().is_some_and(|id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::Class(_))).unwrap_or(false)
     });
     if is_cls {
         if let Some(v) = val
             && !v.is_none()
         {
-            let v_is_exc = with_rt(|rt| {
-                v.as_obj()
-                    .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Exception(_))))
+            let v_is_exc = v.as_obj().is_some_and(|id| {
+                crate::arena::with_obj(id, |o| matches!(o, PyObject::Exception(_))).unwrap_or(false)
             });
             if v_is_exc {
                 return v;
@@ -381,12 +386,10 @@ fn materialize_exception(typ_or_inst: PyVal, val: Option<PyVal>) -> PyVal {
         }
         return ops::call_value(typ_or_inst, &[], &[]);
     }
-    with_rt_mut(|rt| {
-        rt.raise_msg(
-            "TypeError",
-            "exceptions must be classes or instances deriving from BaseException",
-        )
-    })
+    crate::heap::raise_msg(
+        "TypeError",
+        "exceptions must be classes or instances deriving from BaseException",
+    )
 }
 
 /// Stores the `StopIteration.value` from the most recently exhausted sub-generator/awaitable.
@@ -410,25 +413,25 @@ pub fn get_awaitable(val: PyVal) -> PyVal {
         CustomAwait(PyVal),
         NotAwaitable,
     }
-    let kind = with_rt(|rt| {
+    let kind = (|| {
         let Some(id) = val.as_obj() else {
             return AwaitKind::NotAwaitable;
         };
-        match rt.get(id) {
+        match &crate::arena::snap(id) {
             Some(PyObject::Generator(g)) if g.kind == PyGenKind::Coroutine => AwaitKind::Direct,
-            Some(
-                PyObject::AsyncGenANext(_)
-                | PyObject::AsyncSleep { .. }
-                | PyObject::AsyncTask(_)
-                | PyObject::AsyncGather(_),
-            ) => AwaitKind::Direct,
-            Some(PyObject::Instance(inst)) => match rt.class_lookup(inst.class, "__await__") {
-                Some(m) => AwaitKind::CustomAwait(m),
-                None => AwaitKind::NotAwaitable,
-            },
+            Some(PyObject::AsyncGenANext(_))
+            | Some(PyObject::AsyncSleep { .. })
+            | Some(PyObject::AsyncTask(_))
+            | Some(PyObject::AsyncGather(_)) => AwaitKind::Direct,
+            Some(PyObject::Instance(inst)) => {
+                match crate::heap::class_lookup_arena(inst.class, "__await__") {
+                    Some(m) => AwaitKind::CustomAwait(m),
+                    None => AwaitKind::NotAwaitable,
+                }
+            }
             _ => AwaitKind::NotAwaitable,
         }
-    });
+    })();
 
     match kind {
         AwaitKind::Direct => val,
@@ -440,7 +443,7 @@ pub fn get_awaitable(val: PyVal) -> PyVal {
             ops::py_get_iter(res)
         }
         AwaitKind::NotAwaitable => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", "object can't be used in 'await' expression"))
+            crate::heap::raise_msg("TypeError", "object can't be used in 'await' expression")
         }
     }
 }
@@ -453,9 +456,8 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
         inc_ref(exc);
         ops::clear_exc();
 
-        let sub_is_gen = with_rt(|rt| {
-            sub.as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Generator(_))))
+        let sub_is_gen = sub.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::Generator(_))).unwrap_or(false)
         });
         if sub_is_gen {
             let ge_cls = with_rt(|rt| rt.exc_classes.get("GeneratorExit").copied());
@@ -496,25 +498,26 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
         Other,
     }
 
-    let kind = with_rt_mut(|rt| {
+    let kind = (|| {
         let Some(id) = sub.as_obj() else {
             return SubKind::Other;
         };
-        match rt.get_mut(id) {
-            Some(PyObject::Generator(_)) => SubKind::Gen,
-            Some(PyObject::AsyncGenANext(agen)) => SubKind::AsyncGenANext(*agen),
-            Some(PyObject::AsyncSleep { done, .. }) => {
+        crate::arena::with_obj_mut(id, |o| match o {
+            PyObject::Generator(_) => SubKind::Gen,
+            PyObject::AsyncGenANext(agen) => SubKind::AsyncGenANext(*agen),
+            PyObject::AsyncSleep { done, .. } => {
                 let was_done = *done;
                 if !was_done {
                     *done = true;
                 }
                 SubKind::Sleep { done: was_done }
             }
-            Some(PyObject::AsyncTask(_)) => SubKind::Task(id),
-            Some(PyObject::AsyncGather(ids)) => SubKind::Gather(ids.clone()),
+            PyObject::AsyncTask(_) => SubKind::Task(id),
+            PyObject::AsyncGather(ids) => SubKind::Gather(ids.clone()),
             _ => SubKind::Other,
-        }
-    });
+        })
+        .unwrap_or(SubKind::Other)
+    })();
 
     match kind {
         SubKind::Gen => match gen_step_raw(sub, sent, None) {
@@ -537,9 +540,9 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
                 }
             }
             GenStep::Finished(_) => {
-                with_rt_mut(|rt| {
-                    rt.raise_msg("StopAsyncIteration", "");
-                });
+                {
+                    crate::heap::raise_msg("StopAsyncIteration", "");
+                };
                 PyVal::NONE
             }
             GenStep::Raised => PyVal::NONE,
@@ -553,10 +556,11 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
             }
         }
         SubKind::Task(tid) => {
-            let (done, result, exc) = with_rt(|rt| match rt.get(tid) {
-                Some(PyObject::AsyncTask(t)) => (t.done, t.result, t.exc),
+            let (done, result, exc) = (crate::arena::with_obj(tid, |__o| match __o {
+                PyObject::AsyncTask(t) => (t.done, t.result, t.exc),
                 _ => (true, PyVal::NONE, None),
-            });
+            }))
+            .unwrap_or((true, PyVal::NONE, None));
             if !done {
                 return sub;
             }
@@ -571,10 +575,11 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
         SubKind::Gather(task_ids) => {
             let mut results = Vec::with_capacity(task_ids.len());
             for &tid in &task_ids {
-                let (done, result, exc) = with_rt(|rt| match rt.get(tid) {
-                    Some(PyObject::AsyncTask(t)) => (t.done, t.result, t.exc),
+                let (done, result, exc) = (crate::arena::with_obj(tid, |__o| match __o {
+                    PyObject::AsyncTask(t) => (t.done, t.result, t.exc),
                     _ => (true, PyVal::NONE, None),
-                });
+                }))
+                .unwrap_or((true, PyVal::NONE, None));
                 if let Some(e) = exc {
                     inc_ref(e);
                     set_thread_exc(Some(e));
@@ -585,7 +590,7 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
                 }
                 results.push(result);
             }
-            let list = with_rt_mut(|rt| rt.make_list(results));
+            let list = crate::heap::make_list(results);
             set_last_stop_value(list);
             PyVal::STOP_ITER
         }
@@ -598,7 +603,7 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
 
 /// Creates the `__anext__()` awaitable for an async generator object.
 pub fn async_gen_anext(agen: PyVal) -> PyVal {
-    with_rt_mut(|rt| rt.alloc(PyObject::AsyncGenANext(agen)))
+    crate::heap::alloc(PyObject::AsyncGenANext(agen))
 }
 
 // =========================================================================
@@ -607,17 +612,15 @@ pub fn async_gen_anext(agen: PyVal) -> PyVal {
 
 fn spawn_task_internal(coro: PyVal) -> ObjId {
     let ctx_snap = with_thread(|ts| ts.context_vars.clone());
-    let task_val = with_rt_mut(|rt| {
-        rt.alloc(PyObject::AsyncTask(Box::new(PyAsyncTask {
-            coro,
-            done: false,
-            result: PyVal::NONE,
-            exc: None,
-            wake_at: None,
-            waiting_on: None,
-            context: ctx_snap,
-        })))
-    });
+    let task_val = crate::heap::alloc(PyObject::AsyncTask(Box::new(PyAsyncTask {
+        coro,
+        done: false,
+        result: PyVal::NONE,
+        exc: None,
+        wake_at: None,
+        waiting_on: None,
+        context: ctx_snap,
+    })));
     let tid = task_val.as_obj().unwrap_or(ObjId(0));
     inc_ref(task_val);
     with_thread_mut(|ts| {
@@ -630,22 +633,20 @@ fn spawn_task_internal(coro: PyVal) -> ObjId {
 pub fn asyncio_sleep(args: &[PyVal]) -> PyVal {
     let delay = args
         .first()
-        .and_then(|&v| with_rt(|rt| rt.as_f64(v)))
+        .and_then(|&v| crate::heap::as_f64(v))
         .unwrap_or(0.0)
         .max(0.0);
     let wake_at = Instant::now() + Duration::from_secs_f64(delay);
-    with_rt_mut(|rt| {
-        rt.alloc(PyObject::AsyncSleep {
-            wake_at,
-            done: false,
-        })
+    crate::heap::alloc(PyObject::AsyncSleep {
+        wake_at,
+        done: false,
     })
 }
 
 /// Implements `asyncio.create_task(coro)`.
 pub fn asyncio_create_task(args: &[PyVal]) -> PyVal {
     let Some(&coro) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "create_task() missing 1 required argument"));
+        return crate::heap::raise_msg("TypeError", "create_task() missing 1 required argument");
     };
     let tid = spawn_task_internal(coro);
     PyVal::from_obj(tid)
@@ -655,9 +656,8 @@ pub fn asyncio_create_task(args: &[PyVal]) -> PyVal {
 pub fn asyncio_gather(args: &[PyVal]) -> PyVal {
     let mut task_ids = Vec::with_capacity(args.len());
     for &aw in args {
-        let existing_task = with_rt(|rt| {
-            aw.as_obj()
-                .filter(|&id| matches!(rt.get(id), Some(PyObject::AsyncTask(_))))
+        let existing_task = aw.as_obj().filter(|&id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::AsyncTask(_))).unwrap_or(false)
         });
         if let Some(tid) = existing_task {
             task_ids.push(tid);
@@ -665,26 +665,28 @@ pub fn asyncio_gather(args: &[PyVal]) -> PyVal {
             task_ids.push(spawn_task_internal(aw));
         }
     }
-    with_rt_mut(|rt| rt.alloc(PyObject::AsyncGather(task_ids)))
+    crate::heap::alloc(PyObject::AsyncGather(task_ids))
 }
 
 /// Implements `asyncio.run(main_coro)`: drives the cooperative round-robin event loop to completion.
 pub fn asyncio_run(args: &[PyVal]) -> PyVal {
     let Some(&main_coro) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "run() missing 1 required argument"));
+        return crate::heap::raise_msg("TypeError", "run() missing 1 required argument");
     };
 
     let saved_tasks = with_thread_mut(|ts| std::mem::take(&mut ts.event_loop_tasks));
     let root_tid = spawn_task_internal(main_coro);
 
     loop {
-        let (root_done, root_res, root_exc) = with_rt(|rt| match rt.get(root_tid) {
-            Some(PyObject::AsyncTask(t)) => (t.done, t.result, t.exc),
+        let (root_done, root_res, root_exc) = (crate::arena::with_obj(root_tid, |__o| match __o {
+            PyObject::AsyncTask(t) => (t.done, t.result, t.exc),
             _ => (true, PyVal::NONE, None),
-        });
+        }))
+        .unwrap_or((true, PyVal::NONE, None));
         if root_done {
             // Release loop references to tasks before returning.
-            let cleanup = with_thread_mut(|ts| std::mem::replace(&mut ts.event_loop_tasks, saved_tasks));
+            let cleanup =
+                with_thread_mut(|ts| std::mem::replace(&mut ts.event_loop_tasks, saved_tasks));
             for tid in cleanup {
                 dec_ref(PyVal::from_obj(tid));
             }
@@ -703,18 +705,19 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
         let mut earliest_wake: Option<Instant> = None;
 
         for (idx, &tid) in queue.iter().enumerate() {
-            let status = with_rt(|rt| {
-                let Some(PyObject::AsyncTask(t)) = rt.get(tid) else {
+            let status = (|| {
+                let Some(PyObject::AsyncTask(t)) = &crate::arena::snap(tid) else {
                     return (true, None, false);
                 };
                 if t.done {
                     return (true, None, false);
                 }
                 let dep_done = match t.waiting_on {
-                    Some(dep) => match rt.get(dep) {
-                        Some(PyObject::AsyncTask(dt)) => dt.done,
+                    Some(dep) => crate::arena::with_obj(dep, |__o| match __o {
+                        PyObject::AsyncTask(dt) => dt.done,
                         _ => true,
-                    },
+                    })
+                    .unwrap_or(true),
                     None => true,
                 };
                 if !dep_done {
@@ -726,7 +729,7 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
                     return (false, Some(w), false);
                 }
                 (false, None, true)
-            });
+            })();
             if status.2 {
                 chosen = Some((idx, tid));
                 break;
@@ -748,11 +751,12 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
                 continue;
             }
             // No runnable or sleeping tasks left -> prevent infinite spin.
-            let cleanup = with_thread_mut(|ts| std::mem::replace(&mut ts.event_loop_tasks, saved_tasks));
+            let cleanup =
+                with_thread_mut(|ts| std::mem::replace(&mut ts.event_loop_tasks, saved_tasks));
             for t in cleanup {
                 dec_ref(PyVal::from_obj(t));
             }
-            return with_rt_mut(|rt| rt.raise_msg("RuntimeError", "asyncio deadlock: no runnable tasks"));
+            return crate::heap::raise_msg("RuntimeError", "asyncio deadlock: no runnable tasks");
         };
 
         // Rotate chosen task to back of ready queue for fair round-robin scheduling!
@@ -764,14 +768,15 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
         });
 
         // Swap task's PEP 567 ContextVar snapshot into the thread while stepping this task.
-        let (coro, task_ctx) = with_rt_mut(|rt| match rt.get_mut(tid) {
-            Some(PyObject::AsyncTask(t)) => {
+        let (coro, task_ctx) = crate::arena::with_obj_mut(tid, |o| match o {
+            PyObject::AsyncTask(t) => {
                 t.wake_at = None;
                 t.waiting_on = None;
                 (t.coro, std::mem::take(&mut t.context))
             }
             _ => (PyVal::NONE, Vec::new()),
-        });
+        })
+        .unwrap_or((PyVal::NONE, Vec::new()));
 
         let saved_ctx = with_thread_mut(|ts| std::mem::replace(&mut ts.context_vars, task_ctx));
         let step = step_task_coro(coro);
@@ -779,18 +784,19 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
 
         match step {
             GenStep::Yielded(tok, _) => {
-                let (wake, dep) = with_rt(|rt| {
+                let (wake, dep) = (|| {
                     let Some(id) = tok.as_obj() else {
                         return (None, None);
                     };
-                    match rt.get(id) {
-                        Some(PyObject::AsyncSleep { wake_at, .. }) => (Some(*wake_at), None),
-                        Some(PyObject::AsyncTask(_)) => (None, Some(id)),
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::AsyncSleep { wake_at, .. } => (Some(*wake_at), None),
+                        PyObject::AsyncTask(_) => (None, Some(id)),
                         _ => (None, None),
-                    }
-                });
-                with_rt_mut(|rt| {
-                    if let Some(PyObject::AsyncTask(t)) = rt.get_mut(tid) {
+                    }))
+                    .unwrap_or((None, None))
+                })();
+                let _ = crate::arena::with_obj_mut(tid, |o| {
+                    if let PyObject::AsyncTask(t) = o {
                         t.context = updated_ctx;
                         t.wake_at = wake;
                         t.waiting_on = dep;
@@ -798,9 +804,9 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
                 });
             }
             GenStep::Finished(ret) => {
-                with_rt_mut(|rt| {
-                    rt.inc_ref_val(ret);
-                    if let Some(PyObject::AsyncTask(t)) = rt.get_mut(tid) {
+                crate::arena::inc_ref_val(ret);
+                let _ = crate::arena::with_obj_mut(tid, |o| {
+                    if let PyObject::AsyncTask(t) = o {
                         t.context = updated_ctx;
                         t.done = true;
                         t.result = ret;
@@ -810,9 +816,9 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
             GenStep::Raised => {
                 let exc = ops::get_exc();
                 ops::clear_exc();
-                with_rt_mut(|rt| {
-                    rt.inc_ref_val(exc);
-                    if let Some(PyObject::AsyncTask(t)) = rt.get_mut(tid) {
+                crate::arena::inc_ref_val(exc);
+                let _ = crate::arena::with_obj_mut(tid, |o| {
+                    if let PyObject::AsyncTask(t) = o {
                         t.context = updated_ctx;
                         t.done = true;
                         t.exc = Some(exc);
@@ -824,9 +830,8 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
 }
 
 fn step_task_coro(coro: PyVal) -> GenStep {
-    let is_gen = with_rt(|rt| {
-        coro.as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Generator(_))))
+    let is_gen = coro.as_obj().is_some_and(|id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::Generator(_))).unwrap_or(false)
     });
     if is_gen {
         return gen_step_raw(coro, PyVal::NONE, None);
@@ -843,20 +848,22 @@ fn step_task_coro(coro: PyVal) -> GenStep {
 
 /// Implements `Task.done()` and `Task.result()`.
 pub fn task_done(tid: ObjId) -> PyVal {
-    let d = with_rt(|rt| match rt.get(tid) {
-        Some(PyObject::AsyncTask(t)) => t.done,
+    let d = crate::arena::with_obj(tid, |__o| match __o {
+        PyObject::AsyncTask(t) => t.done,
         _ => true,
-    });
+    })
+    .unwrap_or(true);
     PyVal::from_bool(d)
 }
 
 pub fn task_result(tid: ObjId) -> PyVal {
-    let (done, res, exc) = with_rt(|rt| match rt.get(tid) {
-        Some(PyObject::AsyncTask(t)) => (t.done, t.result, t.exc),
+    let (done, res, exc) = (crate::arena::with_obj(tid, |__o| match __o {
+        PyObject::AsyncTask(t) => (t.done, t.result, t.exc),
         _ => (true, PyVal::NONE, None),
-    });
+    }))
+    .unwrap_or((true, PyVal::NONE, None));
     if !done {
-        return with_rt_mut(|rt| rt.raise_msg("RuntimeError", "Result is not set."));
+        return crate::heap::raise_msg("RuntimeError", "Result is not set.");
     }
     if let Some(e) = exc {
         inc_ref(e);
@@ -873,12 +880,13 @@ pub fn task_result(tid: ObjId) -> PyVal {
 /// Constructs an `ExceptionGroup(message, exceptions)` or `BaseExceptionGroup(message, exceptions)`.
 pub fn construct_exception_group(cls: PyVal, type_name: &str, pos_args: &[PyVal]) -> PyVal {
     if pos_args.len() != 2 {
-        return with_rt_mut(|rt| {
-            rt.raise_msg(
-                "TypeError",
-                format!("{type_name}() takes exactly 2 arguments ({} given)", pos_args.len()),
-            )
-        });
+        return crate::heap::raise_msg(
+            "TypeError",
+            format!(
+                "{type_name}() takes exactly 2 arguments ({} given)",
+                pos_args.len()
+            ),
+        );
     }
     let msg = pos_args[0];
     let excs = ops::collect_iterable(pos_args[1]);
@@ -886,22 +894,20 @@ pub fn construct_exception_group(cls: PyVal, type_name: &str, pos_args: &[PyVal]
         return PyVal::NONE;
     }
     if excs.is_empty() {
-        return with_rt_mut(|rt| {
-            rt.raise_msg(
-                "ValueError",
-                "second argument (exceptions) must be a non-empty sequence",
-            )
-        });
+        return crate::heap::raise_msg(
+            "ValueError",
+            "second argument (exceptions) must be a non-empty sequence",
+        );
     }
-    with_rt_mut(|rt| {
-        let tup = rt.alloc(PyObject::Tuple(excs.clone()));
-        rt.alloc(PyObject::Exception(PyException {
+    {
+        let tup = crate::heap::alloc(PyObject::Tuple(excs.clone()));
+        crate::heap::alloc(PyObject::Exception(PyException {
             class: cls,
             type_name: type_name.to_owned(),
             args: vec![msg, tup],
             exceptions: Some(excs),
         }))
-    })
+    }
 }
 
 /// Recursively splits an `ExceptionGroup` or plain exception against `condition` (type or tuple of types),
@@ -911,25 +917,25 @@ pub fn exc_group_split(exc: PyVal, cond: PyVal) -> PyVal {
     if ops::has_exc() {
         return PyVal::NONE;
     }
-    with_rt_mut(|rt| rt.alloc(PyObject::Tuple(vec![matched, rest])))
+    crate::heap::alloc(PyObject::Tuple(vec![matched, rest]))
 }
 
 /// Implements `eg.split(condition)` method directly on an `ExceptionGroup`.
 pub fn exc_group_method_split(eg: PyVal, args: &[PyVal]) -> PyVal {
     let Some(&cond) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "split() takes exactly 1 argument"));
+        return crate::heap::raise_msg("TypeError", "split() takes exactly 1 argument");
     };
     let (matched, rest) = split_recursive(eg, cond, false);
     if ops::has_exc() {
         return PyVal::NONE;
     }
-    with_rt_mut(|rt| rt.alloc(PyObject::Tuple(vec![matched, rest])))
+    crate::heap::alloc(PyObject::Tuple(vec![matched, rest]))
 }
 
 /// Implements `eg.subgroup(condition)` method directly on an `ExceptionGroup`.
 pub fn exc_group_method_subgroup(eg: PyVal, args: &[PyVal]) -> PyVal {
     let Some(&cond) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "subgroup() takes exactly 1 argument"));
+        return crate::heap::raise_msg("TypeError", "subgroup() takes exactly 1 argument");
     };
     let (matched, _) = split_recursive(eg, cond, false);
     if ops::has_exc() {
@@ -939,16 +945,17 @@ pub fn exc_group_method_subgroup(eg: PyVal, args: &[PyVal]) -> PyVal {
 }
 
 fn split_recursive(exc: PyVal, cond: PyVal, wrap_plain: bool) -> (PyVal, PyVal) {
-    let info = with_rt(|rt| {
-        exc.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Exception(e)) => Some((
+    let info = exc.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::Exception(e) => Some((
                 e.class,
                 e.type_name.clone(),
                 e.args.first().copied().unwrap_or(PyVal::NONE),
                 e.exceptions.clone(),
             )),
             _ => None,
-        })
+        }))
+        .flatten()
     });
 
     let Some((cls, tname, msg, maybe_excs)) = info else {
@@ -959,12 +966,8 @@ fn split_recursive(exc: PyVal, cond: PyVal, wrap_plain: bool) -> (PyVal, PyVal) 
     let Some(sub_excs) = maybe_excs else {
         if ops::exc_matches(exc, cond) {
             if wrap_plain {
-                let eg = with_rt_mut(|rt| {
-                    let eg_cls = rt
-                        .exc_classes
-                        .get("ExceptionGroup")
-                        .copied()
-                        .unwrap_or(cls);
+                let eg = with_rt(|rt| {
+                    let eg_cls = rt.exc_classes.get("ExceptionGroup").copied().unwrap_or(cls);
                     let empty_msg = rt.make_str("");
                     let tup = rt.alloc(PyObject::Tuple(vec![exc]));
                     rt.alloc(PyObject::Exception(PyException {
@@ -1005,15 +1008,15 @@ fn split_recursive(exc: PyVal, cond: PyVal, wrap_plain: bool) -> (PyVal, PyVal) 
         if items.is_empty() {
             return PyVal::NONE;
         }
-        with_rt_mut(|rt| {
-            let tup = rt.alloc(PyObject::Tuple(items.clone()));
-            rt.alloc(PyObject::Exception(PyException {
+        {
+            let tup = crate::heap::alloc(PyObject::Tuple(items.clone()));
+            crate::heap::alloc(PyObject::Exception(PyException {
                 class: cls,
                 type_name: tname.clone(),
                 args: vec![msg, tup],
                 exceptions: Some(items),
             }))
-        })
+        }
     };
 
     (make_derived(matched_list), make_derived(rest_list))
@@ -1026,26 +1029,24 @@ fn split_recursive(exc: PyVal, cond: PyVal, wrap_plain: bool) -> (PyVal, PyVal) 
 /// Implements `contextvars.ContextVar(name, *, default=...)`.
 pub fn contextvar_new(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let Some(&name_val) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "ContextVar() missing required 'name' argument"));
+        return crate::heap::raise_msg(
+            "TypeError",
+            "ContextVar() missing required 'name' argument",
+        );
     };
     let name = fmt::py_str(name_val);
     let default = kw.iter().find(|(k, _)| k == "default").map(|(_, v)| *v);
     let id = NEXT_CTXVAR_ID.fetch_add(1, Ordering::Relaxed);
-    with_rt_mut(|rt| {
-        rt.alloc(PyObject::ContextVar {
-            id,
-            name,
-            default,
-        })
-    })
+    crate::heap::alloc(PyObject::ContextVar { id, name, default })
 }
 
 /// Implements `var.get([default])`.
 pub fn contextvar_get(vid: ObjId, args: &[PyVal]) -> PyVal {
-    let (var_id, name, var_default) = with_rt(|rt| match rt.get(vid) {
-        Some(PyObject::ContextVar { id, name, default }) => (*id, name.clone(), *default),
+    let (var_id, name, var_default) = (crate::arena::with_obj(vid, |__o| match __o {
+        PyObject::ContextVar { id, name, default } => (*id, name.clone(), *default),
         _ => (0, String::new(), None),
-    });
+    }))
+    .unwrap_or((0, String::new(), None));
     if let Some(found) = with_thread(|ts| {
         ts.context_vars
             .iter()
@@ -1060,18 +1061,19 @@ pub fn contextvar_get(vid: ObjId, args: &[PyVal]) -> PyVal {
     if let Some(d) = var_default {
         return d;
     }
-    with_rt_mut(|rt| rt.raise_msg("LookupError", format!("<ContextVar name='{name}'>")))
+    crate::heap::raise_msg("LookupError", format!("<ContextVar name='{name}'>"))
 }
 
 /// Implements `var.set(value) -> Token`.
 pub fn contextvar_set(vid: ObjId, args: &[PyVal]) -> PyVal {
     let Some(&new_val) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "set() takes exactly 1 argument"));
+        return crate::heap::raise_msg("TypeError", "set() takes exactly 1 argument");
     };
-    let var_id = with_rt(|rt| match rt.get(vid) {
-        Some(PyObject::ContextVar { id, .. }) => *id,
+    let var_id = (crate::arena::with_obj(vid, |__o| match __o {
+        PyObject::ContextVar { id, .. } => *id,
         _ => 0,
-    });
+    }))
+    .unwrap_or(0);
     inc_ref(new_val);
     let old_val = with_thread_mut(|ts| {
         if let Some((_, slot)) = ts.context_vars.iter_mut().find(|(k, _)| *k == var_id) {
@@ -1081,48 +1083,50 @@ pub fn contextvar_set(vid: ObjId, args: &[PyVal]) -> PyVal {
             None
         }
     });
-    with_rt_mut(|rt| {
-        rt.alloc(PyObject::ContextToken {
-            var_id,
-            old_val,
-            used: false,
-        })
+    crate::heap::alloc(PyObject::ContextToken {
+        var_id,
+        old_val,
+        used: false,
     })
 }
 
 /// Implements `var.reset(token)`.
 pub fn contextvar_reset(vid: ObjId, args: &[PyVal]) -> PyVal {
     let Some(&tok_val) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "reset() takes exactly 1 argument"));
+        return crate::heap::raise_msg("TypeError", "reset() takes exactly 1 argument");
     };
-    let var_id = with_rt(|rt| match rt.get(vid) {
-        Some(PyObject::ContextVar { id, .. }) => *id,
+    let var_id = (crate::arena::with_obj(vid, |__o| match __o {
+        PyObject::ContextVar { id, .. } => *id,
         _ => 0,
-    });
-    let tok_info = with_rt_mut(|rt| {
+    }))
+    .unwrap_or(0);
+    let tok_info = (|| {
         let Some(tid) = tok_val.as_obj() else {
             return Err("expected a Token instance");
         };
-        let Some(PyObject::ContextToken {
-            var_id: t_var,
-            old_val,
-            used,
-        }) = rt.get_mut(tid)
-        else {
-            return Err("expected a Token instance");
-        };
-        if *t_var != var_id {
-            return Err("Token was created by a different ContextVar");
-        }
-        if *used {
-            return Err("Token has already been used once");
-        }
-        *used = true;
-        Ok(*old_val)
-    });
+        crate::arena::with_obj_mut(tid, |o| {
+            let PyObject::ContextToken {
+                var_id: t_var,
+                old_val,
+                used,
+            } = o
+            else {
+                return Err("expected a Token instance");
+            };
+            if *t_var != var_id {
+                return Err("Token was created by a different ContextVar");
+            }
+            if *used {
+                return Err("Token has already been used once");
+            }
+            *used = true;
+            Ok(*old_val)
+        })
+        .unwrap_or(Err("expected a Token instance"))
+    })();
     let old_val = match tok_info {
         Ok(v) => v,
-        Err(msg) => return with_rt_mut(|rt| rt.raise_msg("ValueError", msg)),
+        Err(msg) => return crate::heap::raise_msg("ValueError", msg),
     };
     if let Some(ov) = old_val {
         inc_ref(ov);
@@ -1149,39 +1153,41 @@ pub fn contextvar_reset(vid: ObjId, args: &[PyVal]) -> PyVal {
 
 /// Implements `contextvars.Context()`.
 pub fn context_new() -> PyVal {
-    with_rt_mut(|rt| rt.alloc(PyObject::Context(Vec::new())))
+    crate::heap::alloc(PyObject::Context(Vec::new()))
 }
 
 /// Implements `contextvars.copy_context()`.
 pub fn copy_context() -> PyVal {
     let snap = with_thread(|ts| ts.context_vars.clone());
-    with_rt_mut(|rt| rt.alloc(PyObject::Context(snap)))
+    crate::heap::alloc(PyObject::Context(snap))
 }
 
 /// Implements `ctx.run(callable, *args, **kwargs)`.
 pub fn context_run(cid: ObjId, args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let Some(&callee) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "run() missing required 'callable' argument"));
+        return crate::heap::raise_msg("TypeError", "run() missing required 'callable' argument");
     };
-    let ctx_map = with_rt(|rt| match rt.get(cid) {
-        Some(PyObject::Context(m)) => m.clone(),
+    let ctx_map = (crate::arena::with_obj(cid, |__o| match __o {
+        PyObject::Context(m) => m.clone(),
         _ => Vec::new(),
-    });
+    }))
+    .unwrap_or(Vec::new());
     let prev = with_thread_mut(|ts| std::mem::replace(&mut ts.context_vars, ctx_map));
     let res = ops::call_value(callee, &args[1..], kw);
     let updated = with_thread_mut(|ts| std::mem::replace(&mut ts.context_vars, prev));
 
     // Persist any mutations made during `ctx.run(...)` back into `ctx` with balanced RC.
-    let old_entries = with_rt_mut(|rt| {
-        for &(_, v) in &updated {
-            rt.inc_ref_val(v);
-        }
-        if let Some(PyObject::Context(m)) = rt.get_mut(cid) {
+    for &(_, v) in &updated {
+        crate::arena::inc_ref_val(v);
+    }
+    let old_entries = crate::arena::with_obj_mut(cid, |o| {
+        if let PyObject::Context(m) = o {
             std::mem::replace(m, updated)
         } else {
             Vec::new()
         }
-    });
+    })
+    .unwrap_or_default();
     for (_, v) in old_entries {
         dec_ref(v);
     }
@@ -1190,30 +1196,34 @@ pub fn context_run(cid: ObjId, args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal 
 
 /// Implements `ctx.copy()`.
 pub fn context_copy(cid: ObjId) -> PyVal {
-    let entries = with_rt(|rt| match rt.get(cid) {
-        Some(PyObject::Context(m)) => m.clone(),
+    let entries = (crate::arena::with_obj(cid, |__o| match __o {
+        PyObject::Context(m) => m.clone(),
         _ => Vec::new(),
-    });
-    with_rt_mut(|rt| rt.alloc(PyObject::Context(entries)))
+    }))
+    .unwrap_or(Vec::new());
+    crate::heap::alloc(PyObject::Context(entries))
 }
 
 /// Implements `ctx.get(var[, default])`.
 pub fn context_get(cid: ObjId, args: &[PyVal]) -> PyVal {
     let Some(&var_val) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "get() takes at least 1 argument"));
+        return crate::heap::raise_msg("TypeError", "get() takes at least 1 argument");
     };
     let default = args.get(1).copied().unwrap_or(PyVal::NONE);
-    with_rt(|rt| {
-        let var_id = var_val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::ContextVar { id: vid, .. }) => Some(*vid),
-            _ => None,
+    (|| {
+        let var_id = var_val.as_obj().and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::ContextVar { id: vid, .. } => Some(*vid),
+                _ => None,
+            }))
+            .flatten()
         });
         if let Some(vid) = var_id
-            && let Some(PyObject::Context(m)) = rt.get(cid)
+            && let Some(PyObject::Context(m)) = &crate::arena::snap(cid)
             && let Some(&(_, v)) = m.iter().find(|&&(k, _)| k == vid)
         {
             return v;
         }
         default
-    })
+    })()
 }

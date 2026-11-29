@@ -209,11 +209,7 @@ impl Parser<'_> {
 
         if is_tstring {
             if !self.options.version.supports_t_strings() {
-                self.version_error(
-                    "t-string literals",
-                    PythonVersion::Py314,
-                    start_tok.range,
-                );
+                self.version_error("t-string literals", PythonVersion::Py314, start_tok.range);
             }
         } else if !self.options.version.supports_f_strings() {
             self.version_error("f-string literals", PythonVersion::Py36, start_tok.range);
@@ -458,10 +454,7 @@ impl Parser<'_> {
         let mut spec_values: Vec<Expr> = Vec::new();
         while !matches!(
             self.current_kind(),
-            TokenKind::RBrace
-                | TokenKind::FStringEnd
-                | TokenKind::TStringEnd
-                | TokenKind::Eof
+            TokenKind::RBrace | TokenKind::FStringEnd | TokenKind::TStringEnd | TokenKind::Eof
         ) {
             if self.current_kind() == middle_kind {
                 let tok = self.bump();

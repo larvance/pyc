@@ -103,8 +103,7 @@ pub fn compile_extension(req: &CompileRequest) -> Result<CompileOutput, String> 
     let module = req.module.clone().unwrap_or(detected);
     fs::create_dir_all(&req.out_dir)
         .map_err(|e| format!("cannot create {}: {e}", req.out_dir.display()))?;
-    let inc = capi_include_dir()
-        .ok_or("cannot locate include/pyc_capi (set PYC_CAPI_INCLUDE)")?;
+    let inc = capi_include_dir().ok_or("cannot locate include/pyc_capi (set PYC_CAPI_INCLUDE)")?;
     let mut include_dirs = vec![inc];
     include_dirs.extend(req.include_dirs.iter().cloned());
 

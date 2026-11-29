@@ -164,10 +164,7 @@ fn build_jit_module() -> Result<JITModule, String> {
         ("pyc_rt_getattr", ffi::pyc_rt_getattr as *const u8),
         ("pyc_rt_setattr", ffi::pyc_rt_setattr as *const u8),
         ("pyc_rt_delattr", ffi::pyc_rt_delattr as *const u8),
-        (
-            "pyc_rt_format_value",
-            ffi::pyc_rt_format_value as *const u8,
-        ),
+        ("pyc_rt_format_value", ffi::pyc_rt_format_value as *const u8),
         ("pyc_rt_str_concat", ffi::pyc_rt_str_concat as *const u8),
         ("pyc_rt_check_exc", ffi::pyc_rt_check_exc as *const u8),
         ("pyc_rt_get_exc", ffi::pyc_rt_get_exc as *const u8),
@@ -209,10 +206,7 @@ fn build_jit_module() -> Result<JITModule, String> {
             "pyc_rt_get_awaitable",
             ffi::pyc_rt_get_awaitable as *const u8,
         ),
-        (
-            "pyc_rt_signal_deopt",
-            ffi::pyc_rt_signal_deopt as *const u8,
-        ),
+        ("pyc_rt_signal_deopt", ffi::pyc_rt_signal_deopt as *const u8),
         ("pyc_rt_take_deopt", ffi::pyc_rt_take_deopt as *const u8),
         (
             "pyc_rt_global_fn_epoch",
@@ -222,10 +216,7 @@ fn build_jit_module() -> Result<JITModule, String> {
         ("pyc_rt_tb_push", ffi::pyc_rt_tb_push as *const u8),
         ("pyc_rt_tb_set_line", ffi::pyc_rt_tb_set_line as *const u8),
         ("pyc_rt_tb_pop", ffi::pyc_rt_tb_pop as *const u8),
-        (
-            "pyc_rt_pin_buffer",
-            ffi::pyc_rt_pin_buffer as *const u8,
-        ),
+        ("pyc_rt_pin_buffer", ffi::pyc_rt_pin_buffer as *const u8),
         (
             "pyc_rt_i64_add_bigint",
             ffi::pyc_rt_i64_add_bigint as *const u8,
@@ -341,7 +332,7 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
         EvalMode::Eval => {
             let trimmed = source.trim();
             if trimmed.is_empty() {
-                return with_rt_mut(|rt| rt.raise_msg("SyntaxError", "unexpected EOF while parsing"));
+                return pyc_rt::heap::raise_msg("SyntaxError", "unexpected EOF while parsing");
             }
             format!("{eval_key} = ({trimmed})\n")
         }
@@ -350,7 +341,7 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
 
     let entry = match compile_python_jit("<eval>", compiled_src.as_bytes()) {
         Ok(f) => f,
-        Err(msg) => return with_rt_mut(|rt| rt.raise_msg("SyntaxError", msg)),
+        Err(msg) => return pyc_rt::heap::raise_msg("SyntaxError", msg),
     };
 
     let implicit_globals = globals.is_none();
@@ -364,7 +355,7 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
     // copy newly written keys back into `locals` so both globals and locals are visible.
     let separate_locals = !locals.is_none() && locals != eff_globals;
     let exec_ns = if separate_locals {
-        let merged = with_rt_mut(|rt| rt.make_dict_empty());
+        let merged = pyc_rt::heap::make_dict_empty();
         ops::py_dict_update(merged, eff_globals);
         ops::py_dict_update(merged, locals);
         merged
@@ -382,12 +373,15 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
 
     if separate_locals {
         // Propagate mutations into `locals` (excluding our internal eval temp key).
-        let pairs = with_rt(|rt| {
+        let pairs = with_rt(|_rt| {
             exec_ns
                 .as_obj()
-                .and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                    _ => None,
+                .and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Dict(d) => Some(d.pairs_vec()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
                 .unwrap_or_default()
         });
@@ -401,7 +395,7 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
 
     if mode == EvalMode::Eval {
         if let Some(id) = exec_ns.as_obj() {
-            let key_v = with_rt_mut(|rt| rt.make_str(eval_key));
+            let key_v = pyc_rt::heap::make_str(eval_key);
             if let Ok(Some(v)) = pyc_rt::dict_storage::dict_remove(id, key_v) {
                 if let Some(vid) = v.as_obj()
                     && pyc_rt::heap::has_active_temp_frame()
@@ -427,7 +421,7 @@ fn jit_import_hook(mod_name: &str) -> Option<PyVal> {
     let live_sys_path: Option<Vec<PyVal>> = with_rt_mut(|rt| {
         let sys_mod = rt.modules.get("sys").copied()?;
         let sid = sys_mod.as_obj()?;
-        let path_val = match rt.get(sid) {
+        let path_val = match &pyc_rt::arena::snap(sid) {
             Some(PyObject::Module { attrs, .. }) => attrs.get("path")?,
             _ => return None,
         };

@@ -36,9 +36,12 @@ fn compile_and_run_pyc(name: &str, src: &str, optimize: bool) -> (i32, String, S
     let report = build_executable_from_bytes(name, src.as_bytes(), &exe_path, opts)
         .unwrap_or_else(|e| panic!("AOT build failed for '{name}' (opt={optimize}): {e}"));
 
-    let out = Command::new(&report.exe_path)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run native binary '{}': {e}", report.exe_path.display()));
+    let out = Command::new(&report.exe_path).output().unwrap_or_else(|e| {
+        panic!(
+            "failed to run native binary '{}': {e}",
+            report.exe_path.display()
+        )
+    });
     let _ = std::fs::remove_file(&report.exe_path);
 
     let code = out.status.code().unwrap_or(-1);

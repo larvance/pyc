@@ -2,9 +2,10 @@
 
 use pyc_ast::{
     Alias, ExceptHandler, Expr, ExprContext, ExprName, FutureFeatureLookup, HasRange, MatchCase,
-    Operator, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtDelete, StmtExpr, StmtFor, StmtFunctionDef, StmtGlobal, StmtIf, StmtImport, StmtImportFrom,
-    StmtMatch, StmtNonlocal, StmtRaise, StmtReturn, StmtTry, StmtTypeAlias, StmtWhile, StmtWith,
-    WithItem, lookup_future_feature,
+    Operator, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtDelete,
+    StmtExpr, StmtFor, StmtFunctionDef, StmtGlobal, StmtIf, StmtImport, StmtImportFrom, StmtMatch,
+    StmtNonlocal, StmtRaise, StmtReturn, StmtTry, StmtTypeAlias, StmtWhile, StmtWith, WithItem,
+    lookup_future_feature,
 };
 use pyc_diagnostics::DiagnosticCode;
 use pyc_lexer::TokenKind;
@@ -51,7 +52,11 @@ impl Parser<'_> {
                             async_tok.range,
                         );
                     }
-                    Some(self.parse_function_def_with_start(Vec::new(), true, async_tok.range.start()))
+                    Some(self.parse_function_def_with_start(
+                        Vec::new(),
+                        true,
+                        async_tok.range.start(),
+                    ))
                 }
                 TokenKind::For => {
                     let async_tok = self.bump();
@@ -510,9 +515,9 @@ impl Parser<'_> {
         }
 
         let module = if self.at(TokenKind::Name) {
-            let (first_sym, _) = self.parse_name_token().unwrap_or_else(|| {
-                (self.interner.intern(""), self.current_range())
-            });
+            let (first_sym, _) = self
+                .parse_name_token()
+                .unwrap_or_else(|| (self.interner.intern(""), self.current_range()));
             let mut dotted = String::from(self.interner.resolve(first_sym));
             while self.eat(TokenKind::Dot).is_some() {
                 if let Some((next_sym, _)) = self.parse_name_token() {
@@ -578,9 +583,7 @@ impl Parser<'_> {
 
         // Track `from __future__ import ...` flags immediately during parse (needed for `barry_as_FLUFL`
         // AND Python 3.14 parse-time unknown future feature checking!).
-        if level == 0
-            && module.is_some_and(|m| self.interner.resolve(m) == "__future__")
-        {
+        if level == 0 && module.is_some_and(|m| self.interner.resolve(m) == "__future__") {
             for alias in &names {
                 let feat_name = self.interner.resolve(alias.name);
                 match lookup_future_feature(feat_name) {
@@ -599,11 +602,7 @@ impl Parser<'_> {
                     }
                     FutureFeatureLookup::BracesEasterEgg => {
                         if self.options.version.checks_future_import_at_parse_time() {
-                            self.error(
-                                DiagnosticCode::SyntaxError,
-                                "not a chance",
-                                alias.range,
-                            );
+                            self.error(DiagnosticCode::SyntaxError, "not a chance", alias.range);
                         }
                     }
                     FutureFeatureLookup::Unknown => {
@@ -1375,7 +1374,9 @@ impl Parser<'_> {
                 }
                 let before = self.pos;
                 self.parse_statement(&mut stmts);
-                if self.pos == before && !matches!(self.current_kind(), TokenKind::Dedent | TokenKind::Eof) {
+                if self.pos == before
+                    && !matches!(self.current_kind(), TokenKind::Dedent | TokenKind::Eof)
+                {
                     let bad = self.bump();
                     self.error(DiagnosticCode::SyntaxError, "invalid syntax", bad.range);
                     stmts.push(Stmt::Error(bad.range));
@@ -1421,7 +1422,9 @@ impl Parser<'_> {
                 }
                 let before = self.pos;
                 self.parse_statement(&mut stmts);
-                if self.pos == before && !matches!(self.current_kind(), TokenKind::Dedent | TokenKind::Eof) {
+                if self.pos == before
+                    && !matches!(self.current_kind(), TokenKind::Dedent | TokenKind::Eof)
+                {
                     let bad = self.bump();
                     self.error(DiagnosticCode::SyntaxError, "invalid syntax", bad.range);
                     stmts.push(Stmt::Error(bad.range));

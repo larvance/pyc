@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use pyc_rt::fmt;
 use pyc_rt::heap::{PyObject, with_rt, with_rt_mut};
 use pyc_rt::ops::{
-    self, BINOP_ADD, BINOP_DIV, BINOP_FLOORDIV, BINOP_MOD, BINOP_MUL, BINOP_POW, BINOP_SUB,
-    CMP_EQ, CMP_GT, CMP_GTE, CMP_LT, CMP_LTE, CMP_NOTEQ, UNARY_NEG, UNARY_POS,
+    self, BINOP_ADD, BINOP_DIV, BINOP_FLOORDIV, BINOP_MOD, BINOP_MUL, BINOP_POW, BINOP_SUB, CMP_EQ,
+    CMP_GT, CMP_GTE, CMP_LT, CMP_LTE, CMP_NOTEQ, UNARY_NEG, UNARY_POS,
 };
 use pyc_rt::val::PyVal;
 
@@ -131,12 +131,20 @@ pub(crate) fn build_itertools_module(name: &str) -> PyVal {
             ),
             3 => (
                 as_i64(args[1]).unwrap_or(0).max(0) as usize,
-                if args[2].is_none() { None } else { as_i64(args[2]).map(|n| n.max(0) as usize) },
+                if args[2].is_none() {
+                    None
+                } else {
+                    as_i64(args[2]).map(|n| n.max(0) as usize)
+                },
                 1usize,
             ),
             4.. => (
                 as_i64(args[1]).unwrap_or(0).max(0) as usize,
-                if args[2].is_none() { None } else { as_i64(args[2]).map(|n| n.max(0) as usize) },
+                if args[2].is_none() {
+                    None
+                } else {
+                    as_i64(args[2]).map(|n| n.max(0) as usize)
+                },
                 as_i64(args[3]).unwrap_or(1).max(1) as usize,
             ),
             _ => return raise_exc("TypeError", "islice expected 2 to 4 arguments"),
@@ -356,10 +364,7 @@ pub(crate) fn build_itertools_module(name: &str) -> PyVal {
     });
 
     let product_fn = make_fn("product", |args, kw| {
-        let repeat = kw_get(kw, "repeat")
-            .and_then(as_i64)
-            .unwrap_or(1)
-            .max(0) as usize;
+        let repeat = kw_get(kw, "repeat").and_then(as_i64).unwrap_or(1).max(0) as usize;
         let base_pools: Vec<Vec<PyVal>> = args.iter().map(|&a| collect_seq(a)).collect();
         let mut pools = Vec::with_capacity(base_pools.len() * repeat);
         for _ in 0..repeat {
@@ -454,7 +459,10 @@ pub(crate) fn build_itertools_module(name: &str) -> PyVal {
 
     let combinations_wr_fn = make_fn("combinations_with_replacement", |args, _| {
         if args.len() < 2 {
-            return raise_exc("TypeError", "combinations_with_replacement() requires iterable and r");
+            return raise_exc(
+                "TypeError",
+                "combinations_with_replacement() requires iterable and r",
+            );
         }
         let pool = collect_seq(args[0]);
         let r = as_i64(args[1]).unwrap_or(0).max(0) as usize;
@@ -527,7 +535,10 @@ pub(crate) fn build_itertools_module(name: &str) -> PyVal {
             ("product".to_owned(), product_fn),
             ("permutations".to_owned(), permutations_fn),
             ("combinations".to_owned(), combinations_fn),
-            ("combinations_with_replacement".to_owned(), combinations_wr_fn),
+            (
+                "combinations_with_replacement".to_owned(),
+                combinations_wr_fn,
+            ),
             ("pairwise".to_owned(), pairwise_fn),
             ("batched".to_owned(), batched_fn),
         ],
@@ -547,7 +558,10 @@ fn wrap_memoized_fn(target: PyVal, maxsize: Option<usize>) -> PyVal {
         for (k_args, k_kw, cached_val) in snap {
             if k_args.len() == args.len()
                 && k_kw.len() == kw.len()
-                && k_args.iter().zip(args.iter()).all(|(&a, &b)| ops::py_eq(a, b))
+                && k_args
+                    .iter()
+                    .zip(args.iter())
+                    .all(|(&a, &b)| ops::py_eq(a, b))
                 && k_kw
                     .iter()
                     .zip(kw.iter())
@@ -666,12 +680,15 @@ pub(crate) fn build_functools_module(name: &str) -> PyVal {
     let lru_cache_fn = make_fn("lru_cache", |args, kw| {
         // Supports BOTH `@lru_cache` directly on a function AND `@lru_cache(maxsize=128)`!
         if let Some(&first) = args.first() {
-            let is_callable = with_rt(|rt| {
+            let is_callable = with_rt(|_rt| {
                 first.as_obj().is_some_and(|id| {
-                    matches!(
-                        rt.get(id),
-                        Some(PyObject::Func(_) | PyObject::NativeFn { .. } | PyObject::BuiltinFn(_))
-                    )
+                    pyc_rt::arena::with_obj(id, |o| {
+                        matches!(
+                            o,
+                            PyObject::Func(_) | PyObject::NativeFn { .. } | PyObject::BuiltinFn(_)
+                        )
+                    })
+                    .unwrap_or(false)
                 })
             });
             if is_callable {
@@ -742,12 +759,16 @@ pub(crate) fn build_functools_module(name: &str) -> PyVal {
         make_fn("K", move |kargs, _| {
             let val = kargs.first().copied().unwrap_or(PyVal::NONE);
             let lt = make_fn("__lt__", move |a, _| {
-                let other = a.first().map_or(PyVal::NONE, |&o| ops::py_getattr(o, "obj"));
+                let other = a
+                    .first()
+                    .map_or(PyVal::NONE, |&o| ops::py_getattr(o, "obj"));
                 let r = ops::call_value(cmp, &[val, other], &[]);
                 PyVal::from_bool(as_i64(r).is_some_and(|n| n < 0))
             });
             let eq = make_fn("__eq__", move |a, _| {
-                let other = a.first().map_or(PyVal::NONE, |&o| ops::py_getattr(o, "obj"));
+                let other = a
+                    .first()
+                    .map_or(PyVal::NONE, |&o| ops::py_getattr(o, "obj"));
                 let r = ops::call_value(cmp, &[val, other], &[]);
                 PyVal::from_bool(as_i64(r).is_some_and(|n| n == 0))
             });
@@ -867,19 +888,27 @@ pub(crate) fn build_operator_module(name: &str) -> PyVal {
             ("ge".to_owned(), cmp("ge", CMP_GTE)),
             (
                 "neg".to_owned(),
-                make_fn("neg", |a, _| ops::py_unaryop(UNARY_NEG, a.first().copied().unwrap_or(PyVal::NONE))),
+                make_fn("neg", |a, _| {
+                    ops::py_unaryop(UNARY_NEG, a.first().copied().unwrap_or(PyVal::NONE))
+                }),
             ),
             (
                 "pos".to_owned(),
-                make_fn("pos", |a, _| ops::py_unaryop(UNARY_POS, a.first().copied().unwrap_or(PyVal::NONE))),
+                make_fn("pos", |a, _| {
+                    ops::py_unaryop(UNARY_POS, a.first().copied().unwrap_or(PyVal::NONE))
+                }),
             ),
             (
                 "not_".to_owned(),
-                make_fn("not_", |a, _| PyVal::from_bool(!ops::py_truthy(a.first().copied().unwrap_or(PyVal::NONE)))),
+                make_fn("not_", |a, _| {
+                    PyVal::from_bool(!ops::py_truthy(a.first().copied().unwrap_or(PyVal::NONE)))
+                }),
             ),
             (
                 "truth".to_owned(),
-                make_fn("truth", |a, _| PyVal::from_bool(ops::py_truthy(a.first().copied().unwrap_or(PyVal::NONE)))),
+                make_fn("truth", |a, _| {
+                    PyVal::from_bool(ops::py_truthy(a.first().copied().unwrap_or(PyVal::NONE)))
+                }),
             ),
             (
                 "getitem".to_owned(),
@@ -940,18 +969,22 @@ fn bisect_impl(args: &[PyVal], kw: &[(String, PyVal)], right: bool) -> usize {
 }
 
 pub(crate) fn build_bisect_module(name: &str) -> PyVal {
-    let bisect_left = make_fn("bisect_left", |a, kw| py_int_val(bisect_impl(a, kw, false) as i64));
-    let bisect_right = make_fn("bisect_right", |a, kw| py_int_val(bisect_impl(a, kw, true) as i64));
+    let bisect_left = make_fn("bisect_left", |a, kw| {
+        py_int_val(bisect_impl(a, kw, false) as i64)
+    });
+    let bisect_right = make_fn("bisect_right", |a, kw| {
+        py_int_val(bisect_impl(a, kw, true) as i64)
+    });
     let insort_left = make_fn("insort_left", |a, kw| {
         if a.len() < 2 {
             return raise_exc("TypeError", "insort_left() requires list and x");
         }
         let pos = bisect_impl(a, kw, false);
         if let Some(id) = a[0].as_obj() {
-            with_rt_mut(|rt| {
-                rt.list_widen_dyn(id);
-                rt.inc_ref_val(a[1]);
-                if let Some(PyObject::List(pl)) = rt.get_mut(id)
+            pyc_rt::heap::list_widen_dyn(id);
+            pyc_rt::arena::inc_ref_val(a[1]);
+            let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+                if let PyObject::List(pl) = o
                     && let pyc_rt::ListStorage::Dyn(xs) = &mut pl.storage
                 {
                     xs.insert(pos.min(xs.len()), a[1]);
@@ -966,10 +999,10 @@ pub(crate) fn build_bisect_module(name: &str) -> PyVal {
         }
         let pos = bisect_impl(a, kw, true);
         if let Some(id) = a[0].as_obj() {
-            with_rt_mut(|rt| {
-                rt.list_widen_dyn(id);
-                rt.inc_ref_val(a[1]);
-                if let Some(PyObject::List(pl)) = rt.get_mut(id)
+            pyc_rt::heap::list_widen_dyn(id);
+            pyc_rt::arena::inc_ref_val(a[1]);
+            let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+                if let PyObject::List(pl) = o
                     && let pyc_rt::ListStorage::Dyn(xs) = &mut pl.storage
                 {
                     xs.insert(pos.min(xs.len()), a[1]);
@@ -1044,14 +1077,14 @@ fn read_list(v: PyVal) -> Option<Vec<PyVal>> {
 
 fn write_list(v: PyVal, new_xs: Vec<PyVal>) {
     if let Some(id) = v.as_obj() {
-        with_rt_mut(|rt| {
-            let pl = pyc_rt::PyList::from_vals(new_xs);
-            if let pyc_rt::ListStorage::Dyn(ref vs) = pl.storage {
-                for &x in vs {
-                    rt.inc_ref_val(x);
-                }
+        let pl = pyc_rt::PyList::from_vals(new_xs);
+        if let pyc_rt::ListStorage::Dyn(ref vs) = pl.storage {
+            for &x in vs {
+                pyc_rt::arena::inc_ref_val(x);
             }
-            if let Some(PyObject::List(xs)) = rt.get_mut(id) {
+        }
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PyObject::List(xs) = o {
                 *xs = pl;
             }
         });
@@ -1131,7 +1164,11 @@ pub(crate) fn build_heapq_module(name: &str) -> PyVal {
             return raise_exc("TypeError", "nlargest() requires n and iterable");
         }
         let n = as_i64(args[0]).unwrap_or(0).max(0) as usize;
-        let key_fn = args.get(2).copied().or_else(|| kw_get(kw, "key")).filter(|v| !v.is_none());
+        let key_fn = args
+            .get(2)
+            .copied()
+            .or_else(|| kw_get(kw, "key"))
+            .filter(|v| !v.is_none());
         let mut items: Vec<(PyVal, PyVal)> = collect_seq(args[1])
             .into_iter()
             .map(|x| {
@@ -1152,7 +1189,11 @@ pub(crate) fn build_heapq_module(name: &str) -> PyVal {
             return raise_exc("TypeError", "nsmallest() requires n and iterable");
         }
         let n = as_i64(args[0]).unwrap_or(0).max(0) as usize;
-        let key_fn = args.get(2).copied().or_else(|| kw_get(kw, "key")).filter(|v| !v.is_none());
+        let key_fn = args
+            .get(2)
+            .copied()
+            .or_else(|| kw_get(kw, "key"))
+            .filter(|v| !v.is_none());
         let mut items: Vec<(PyVal, PyVal)> = collect_seq(args[1])
             .into_iter()
             .map(|x| {

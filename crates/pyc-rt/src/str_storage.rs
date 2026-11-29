@@ -63,10 +63,7 @@ pub enum StrBuf {
     },
     /// Surrogate-preserving code-point buffer (`0x0000..=0x10FFFF`, including lone surrogates
     /// `0xD800..=0xDFFF` used by `surrogateescape` and `surrogatepass`).
-    Wtf8 {
-        units: Box<[u32]>,
-        lossy: Box<str>,
-    },
+    Wtf8 { units: Box<[u32]>, lossy: Box<str> },
 }
 
 /// High-performance immutable Python string with lazily cached 64-bit hash and interning metadata.

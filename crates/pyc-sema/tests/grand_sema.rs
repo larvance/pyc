@@ -32,7 +32,11 @@ def outer(a):
     let parsed = parse_str(code, ParseOptions::for_version(PythonVersion::Py314));
     assert!(!parsed.has_errors());
     let sema = analyze(&parsed.module, &parsed.interner);
-    assert!(!sema.has_errors(), "unexpected sema errors: {:?}", sema.diagnostics);
+    assert!(
+        !sema.has_errors(),
+        "unexpected sema errors: {:?}",
+        sema.diagnostics
+    );
 
     let sym_a = parsed.interner.get("a").unwrap();
     let sym_b = parsed.interner.get("b").unwrap();
@@ -61,11 +65,17 @@ def outer(a):
     assert_eq!(sema.classify(outer.id, sym_a), VarClassification::Cell);
     assert_eq!(sema.classify(outer.id, sym_b), VarClassification::Cell);
     assert_eq!(sema.classify(outer.id, sym_c), VarClassification::Cell);
-    assert_eq!(sema.classify(inner_cls.id, sym_b), VarClassification::ClassAttr);
+    assert_eq!(
+        sema.classify(inner_cls.id, sym_b),
+        VarClassification::ClassAttr
+    );
     assert_eq!(sema.classify(method.id, sym_a), VarClassification::Free);
     assert_eq!(sema.classify(method.id, sym_b), VarClassification::Free);
     assert_eq!(sema.classify(method.id, sym_c), VarClassification::Nonlocal);
-    assert_eq!(sema.classify(method.id, sym_x), VarClassification::GlobalImplicit);
+    assert_eq!(
+        sema.classify(method.id, sym_x),
+        VarClassification::GlobalImplicit
+    );
 }
 
 #[test]
@@ -94,22 +104,38 @@ def f(items):
 
     // `last` binds in `f` and is captured by the comprehension -> Cell in `f`, Free in comprehension!
     assert_eq!(sema.classify(f_scope.id, sym_last), VarClassification::Cell);
-    assert_eq!(sema.classify(comp_scope.id, sym_last), VarClassification::Free);
+    assert_eq!(
+        sema.classify(comp_scope.id, sym_last),
+        VarClassification::Free
+    );
 }
 
 #[test]
 fn symtable_semantic_error_diagnostics() {
     let bad_cases = [
         ("missing nonlocal", "def f():\n    nonlocal x\n    x = 1\n"),
-        ("nonlocal skips class", "class C:\n    x = 1\n    def m(self):\n        nonlocal x\n"),
-        ("assigned before global", "def f():\n    x = 1\n    global x\n"),
+        (
+            "nonlocal skips class",
+            "class C:\n    x = 1\n    def m(self):\n        nonlocal x\n",
+        ),
+        (
+            "assigned before global",
+            "def f():\n    x = 1\n    global x\n",
+        ),
         ("used before global", "def f():\n    y = x\n    global x\n"),
-        ("assigned before nonlocal", "def outer():\n    x = 1\n    def inner():\n        x = 2\n        nonlocal x\n"),
+        (
+            "assigned before nonlocal",
+            "def outer():\n    x = 1\n    def inner():\n        x = 2\n        nonlocal x\n",
+        ),
     ];
 
     for (label, code) in bad_cases {
         let parsed = parse_str(code, ParseOptions::for_version(PythonVersion::Py314));
-        assert!(!parsed.has_errors(), "[{label}] unexpected parse error: {:?}", parsed.diagnostics);
+        assert!(
+            !parsed.has_errors(),
+            "[{label}] unexpected parse error: {:?}",
+            parsed.diagnostics
+        );
         let sema = analyze(&parsed.module, &parsed.interner);
         assert!(
             sema.has_errors(),
@@ -159,7 +185,12 @@ dump(st)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(code.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(code.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let cpy_out = String::from_utf8(out.stdout).unwrap();
@@ -175,7 +206,10 @@ dump(st)
         let scope = sema
             .scopes
             .iter()
-            .find(|s| s.kind == ScopeKind::Function && s.name.map(|id| parsed.interner.resolve(id)) == Some(fn_name))
+            .find(|s| {
+                s.kind == ScopeKind::Function
+                    && s.name.map(|id| parsed.interner.resolve(id)) == Some(fn_name)
+            })
             .unwrap();
         let mut pyc_frees: Vec<&str> = scope
             .free_vars
@@ -184,7 +218,10 @@ dump(st)
             .collect();
         pyc_frees.sort();
         let expected_frees = format!("frees={pyc_frees:?}").replace('"', "'");
-        assert_eq!(parts[2], expected_frees, "free_vars mismatch for function {fn_name}");
+        assert_eq!(
+            parts[2], expected_frees,
+            "free_vars mismatch for function {fn_name}"
+        );
     }
 }
 
@@ -248,7 +285,12 @@ fn analyze_all_2442_local_cpython_stdlibs_zero_false_errors() {
         "pyc-sema false errors in {} of {} stdlib files ({total_scopes} scopes):\n{}",
         failures.len(),
         total,
-        failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(total >= 500);
     assert!(total_scopes > 10_000);

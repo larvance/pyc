@@ -280,10 +280,7 @@ except ZeroDivisionError as e:
     let expected = run_cpython(py_src, Some(&ext_dir));
     let actual = run_aot("custom_cext", py_src, Some(&ext_dir));
     let _ = fs::remove_dir_all(&ext_dir);
-    assert_eq!(
-        actual, expected,
-        "custom CPython 3.14 C-extension mismatch"
-    );
+    assert_eq!(actual, expected, "custom CPython 3.14 C-extension mismatch");
 }
 
 #[test]

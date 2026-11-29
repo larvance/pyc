@@ -103,9 +103,15 @@ pub(crate) fn cmd_bindgen(args: &[String]) -> ExitCode {
         }
     }
     let outputs = [
-        (pyc_dir.join(format!("{module}.py")), &generated.pyc_module_src),
+        (
+            pyc_dir.join(format!("{module}.py")),
+            &generated.pyc_module_src,
+        ),
         (pyc_dir.join(format!("{module}.pyi")), &generated.pyi_src),
-        (ctypes_dir.join(format!("{module}.py")), &generated.ctypes_module_src),
+        (
+            ctypes_dir.join(format!("{module}.py")),
+            &generated.ctypes_module_src,
+        ),
     ];
     for (path, text) in outputs {
         if let Err(e) = fs::write(&path, text) {

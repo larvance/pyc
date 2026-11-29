@@ -37,7 +37,8 @@ impl AstDumpOptions {
 
     #[inline]
     fn show_empty(self) -> bool {
-        self.show_empty.unwrap_or(self.version < PythonVersion::Py313)
+        self.show_empty
+            .unwrap_or(self.version < PythonVersion::Py313)
     }
 
     #[inline]
@@ -112,7 +113,13 @@ impl Dumper<'_> {
         );
     }
 
-    fn write_list<T>(&mut self, name: &str, items: &[T], first: &mut bool, mut f: impl FnMut(&mut Self, &T)) {
+    fn write_list<T>(
+        &mut self,
+        name: &str,
+        items: &[T],
+        first: &mut bool,
+        mut f: impl FnMut(&mut Self, &T),
+    ) {
         if items.is_empty() && !self.options.show_empty() {
             return;
         }
@@ -134,7 +141,12 @@ impl Dumper<'_> {
                 self.out.push_str("Module(");
                 let mut first = true;
                 self.write_list("body", &m.body, &mut first, Self::write_stmt);
-                self.write_list("type_ignores", &m.type_ignores, &mut first, Self::write_type_ignore);
+                self.write_list(
+                    "type_ignores",
+                    &m.type_ignores,
+                    &mut first,
+                    Self::write_type_ignore,
+                );
                 self.out.push(')');
             }
             Mod::Interactive(m) => {
@@ -186,7 +198,12 @@ impl Dumper<'_> {
                 self.out.push_str("args=");
                 self.write_arguments(&s.args);
                 self.write_list("body", &s.body, &mut first, Self::write_stmt);
-                self.write_list("decorator_list", &s.decorator_list, &mut first, Self::write_expr);
+                self.write_list(
+                    "decorator_list",
+                    &s.decorator_list,
+                    &mut first,
+                    Self::write_expr,
+                );
                 if let Some(ret) = &s.returns {
                     self.sep(&mut first);
                     self.out.push_str("returns=");
@@ -198,7 +215,12 @@ impl Dumper<'_> {
                     self.write_py_str(tc);
                 }
                 if self.options.has_type_params_field() {
-                    self.write_list("type_params", &s.type_params, &mut first, Self::write_type_param);
+                    self.write_list(
+                        "type_params",
+                        &s.type_params,
+                        &mut first,
+                        Self::write_type_param,
+                    );
                 }
                 self.write_attrs(s.range, &mut first);
                 self.out.push(')');
@@ -211,9 +233,19 @@ impl Dumper<'_> {
                 self.write_list("bases", &s.bases, &mut first, Self::write_expr);
                 self.write_list("keywords", &s.keywords, &mut first, Self::write_keyword);
                 self.write_list("body", &s.body, &mut first, Self::write_stmt);
-                self.write_list("decorator_list", &s.decorator_list, &mut first, Self::write_expr);
+                self.write_list(
+                    "decorator_list",
+                    &s.decorator_list,
+                    &mut first,
+                    Self::write_expr,
+                );
                 if self.options.has_type_params_field() {
-                    self.write_list("type_params", &s.type_params, &mut first, Self::write_type_param);
+                    self.write_list(
+                        "type_params",
+                        &s.type_params,
+                        &mut first,
+                        Self::write_type_param,
+                    );
                 }
                 self.write_attrs(s.range, &mut first);
                 self.out.push(')');
@@ -253,7 +285,12 @@ impl Dumper<'_> {
                 self.sep(&mut first);
                 self.out.push_str("name=");
                 self.write_expr(&s.name);
-                self.write_list("type_params", &s.type_params, &mut first, Self::write_type_param);
+                self.write_list(
+                    "type_params",
+                    &s.type_params,
+                    &mut first,
+                    Self::write_type_param,
+                );
                 self.sep(&mut first);
                 self.out.push_str("value=");
                 self.write_expr(&s.value);
@@ -293,7 +330,8 @@ impl Dumper<'_> {
                 self.out.push(')');
             }
             Stmt::For(s) => {
-                self.out.push_str(if s.is_async { "AsyncFor(" } else { "For(" });
+                self.out
+                    .push_str(if s.is_async { "AsyncFor(" } else { "For(" });
                 self.sep(&mut first);
                 self.out.push_str("target=");
                 self.write_expr(&s.target);
@@ -331,7 +369,8 @@ impl Dumper<'_> {
                 self.out.push(')');
             }
             Stmt::With(s) => {
-                self.out.push_str(if s.is_async { "AsyncWith(" } else { "With(" });
+                self.out
+                    .push_str(if s.is_async { "AsyncWith(" } else { "With(" });
                 self.write_list("items", &s.items, &mut first, Self::write_with_item);
                 self.write_list("body", &s.body, &mut first, Self::write_stmt);
                 if let Some(tc) = &s.type_comment {
@@ -367,9 +406,15 @@ impl Dumper<'_> {
                 self.out.push(')');
             }
             Stmt::Try(s) => {
-                self.out.push_str(if s.is_star { "TryStar(" } else { "Try(" });
+                self.out
+                    .push_str(if s.is_star { "TryStar(" } else { "Try(" });
                 self.write_list("body", &s.body, &mut first, Self::write_stmt);
-                self.write_list("handlers", &s.handlers, &mut first, Self::write_except_handler);
+                self.write_list(
+                    "handlers",
+                    &s.handlers,
+                    &mut first,
+                    Self::write_except_handler,
+                );
                 self.write_list("orelse", &s.orelse, &mut first, Self::write_stmt);
                 self.write_list("finalbody", &s.finalbody, &mut first, Self::write_stmt);
                 self.write_attrs(s.range, &mut first);
@@ -552,7 +597,12 @@ impl Dumper<'_> {
                 self.sep(&mut first);
                 self.out.push_str("elt=");
                 self.write_expr(&e.elt);
-                self.write_list("generators", &e.generators, &mut first, Self::write_comprehension);
+                self.write_list(
+                    "generators",
+                    &e.generators,
+                    &mut first,
+                    Self::write_comprehension,
+                );
                 self.write_attrs(e.range, &mut first);
                 self.out.push(')');
             }
@@ -561,7 +611,12 @@ impl Dumper<'_> {
                 self.sep(&mut first);
                 self.out.push_str("elt=");
                 self.write_expr(&e.elt);
-                self.write_list("generators", &e.generators, &mut first, Self::write_comprehension);
+                self.write_list(
+                    "generators",
+                    &e.generators,
+                    &mut first,
+                    Self::write_comprehension,
+                );
                 self.write_attrs(e.range, &mut first);
                 self.out.push(')');
             }
@@ -573,7 +628,12 @@ impl Dumper<'_> {
                 self.sep(&mut first);
                 self.out.push_str("value=");
                 self.write_expr(&e.value);
-                self.write_list("generators", &e.generators, &mut first, Self::write_comprehension);
+                self.write_list(
+                    "generators",
+                    &e.generators,
+                    &mut first,
+                    Self::write_comprehension,
+                );
                 self.write_attrs(e.range, &mut first);
                 self.out.push(')');
             }
@@ -582,7 +642,12 @@ impl Dumper<'_> {
                 self.sep(&mut first);
                 self.out.push_str("elt=");
                 self.write_expr(&e.elt);
-                self.write_list("generators", &e.generators, &mut first, Self::write_comprehension);
+                self.write_list(
+                    "generators",
+                    &e.generators,
+                    &mut first,
+                    Self::write_comprehension,
+                );
                 self.write_attrs(e.range, &mut first);
                 self.out.push(')');
             }
@@ -680,7 +745,8 @@ impl Dumper<'_> {
             Expr::BoolLiteral(e) => {
                 self.out.push_str("Constant(");
                 self.sep(&mut first);
-                self.out.push_str(if e.value { "value=True" } else { "value=False" });
+                self.out
+                    .push_str(if e.value { "value=True" } else { "value=False" });
                 self.write_attrs(e.range, &mut first);
                 self.out.push(')');
             }
@@ -840,7 +906,12 @@ impl Dumper<'_> {
     fn write_arguments(&mut self, args: &Arguments) {
         self.out.push_str("arguments(");
         let mut first = true;
-        self.write_list("posonlyargs", &args.posonlyargs, &mut first, Self::write_arg);
+        self.write_list(
+            "posonlyargs",
+            &args.posonlyargs,
+            &mut first,
+            Self::write_arg,
+        );
         self.write_list("args", &args.args, &mut first, Self::write_arg);
         if let Some(vararg) = &args.vararg {
             self.sep(&mut first);
@@ -848,10 +919,15 @@ impl Dumper<'_> {
             self.write_arg(vararg);
         }
         self.write_list("kwonlyargs", &args.kwonlyargs, &mut first, Self::write_arg);
-        self.write_list("kw_defaults", &args.kw_defaults, &mut first, |d, opt| match opt {
-            Some(e) => d.write_expr(e),
-            None => d.out.push_str("None"),
-        });
+        self.write_list(
+            "kw_defaults",
+            &args.kw_defaults,
+            &mut first,
+            |d, opt| match opt {
+                Some(e) => d.write_expr(e),
+                None => d.out.push_str("None"),
+            },
+        );
         if let Some(kwarg) = &args.kwarg {
             self.sep(&mut first);
             self.out.push_str("kwarg=");
@@ -1017,8 +1093,15 @@ impl Dumper<'_> {
                 self.out.push_str("cls=");
                 self.write_expr(&p.cls);
                 self.write_list("patterns", &p.patterns, &mut first, Self::write_pattern);
-                self.write_list("kwd_attrs", &p.kwd_attrs, &mut first, |d, &sym| d.write_sym(sym));
-                self.write_list("kwd_patterns", &p.kwd_patterns, &mut first, Self::write_pattern);
+                self.write_list("kwd_attrs", &p.kwd_attrs, &mut first, |d, &sym| {
+                    d.write_sym(sym)
+                });
+                self.write_list(
+                    "kwd_patterns",
+                    &p.kwd_patterns,
+                    &mut first,
+                    Self::write_pattern,
+                );
                 self.write_attrs(p.range, &mut first);
                 self.out.push(')');
             }

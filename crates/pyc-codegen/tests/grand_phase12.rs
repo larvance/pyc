@@ -110,7 +110,10 @@ print("sum50m:", s50m)
         "n = 50_000_000; s50m = (n - 1) * n * (2 * n - 1) // 6",
     );
     let expected = run_cpython(&cpy_fast_check);
-    assert_eq!(actual, expected, "Phase 12 overflow deopt / sum50m mismatch");
+    assert_eq!(
+        actual, expected,
+        "Phase 12 overflow deopt / sum50m mismatch"
+    );
 }
 
 #[test]
@@ -148,7 +151,10 @@ print("cls_after:", svc.fetch(9))
 
     let expected = run_cpython(src);
     let actual = run_aot("epoch_patch", src);
-    assert_eq!(actual, expected, "Phase 12 PEP 509 monkey-patching mismatch");
+    assert_eq!(
+        actual, expected,
+        "Phase 12 PEP 509 monkey-patching mismatch"
+    );
 }
 
 #[test]
@@ -169,8 +175,9 @@ level1(2)
 ";
     let dir = fresh_dir("tracebacks");
     let exe = dir.join("tb_prog");
-    let rep = build_executable_from_bytes("tb_test.py", src.as_bytes(), &exe, AotOptions::default())
-        .unwrap_or_else(|e| panic!("build tb_prog failed: {e}"));
+    let rep =
+        build_executable_from_bytes("tb_test.py", src.as_bytes(), &exe, AotOptions::default())
+            .unwrap_or_else(|e| panic!("build tb_prog failed: {e}"));
     let out = Command::new(&rep.exe_path)
         .output()
         .unwrap_or_else(|e| panic!("run tb_prog failed: {e}"));

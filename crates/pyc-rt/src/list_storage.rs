@@ -7,7 +7,7 @@
 
 use num_bigint::BigInt;
 
-use crate::heap::{PyObject, with_rt, with_rt_mut};
+use crate::heap::PyObject;
 use crate::hooks::acquire_buffer_view_nocopy;
 use crate::val::PyVal;
 
@@ -167,9 +167,7 @@ impl PyList {
             ListStorage::Empty => None,
             ListStorage::Bool(v) => v.get(idx).map(|&b| Ok(PyVal::from_bool(b != 0))),
             ListStorage::Float64(v) => v.get(idx).map(|&f| Ok(PyVal::from_float(f))),
-            ListStorage::Int64(v) => v
-                .get(idx)
-                .map(|&i| PyVal::try_from_inline_int(i).ok_or(i)),
+            ListStorage::Int64(v) => v.get(idx).map(|&i| PyVal::try_from_inline_int(i).ok_or(i)),
             ListStorage::Dyn(v) => v.get(idx).copied().map(Ok),
         }
     }
@@ -182,7 +180,9 @@ impl PyList {
             ListStorage::Float64(v) => v.iter().map(|&f| PyVal::from_float(f)).collect(),
             ListStorage::Int64(v) => v
                 .iter()
-                .map(|&i| PyVal::try_from_inline_int(i).unwrap_or_else(|| alloc_bigint(BigInt::from(i))))
+                .map(|&i| {
+                    PyVal::try_from_inline_int(i).unwrap_or_else(|| alloc_bigint(BigInt::from(i)))
+                })
                 .collect(),
             ListStorage::Dyn(v) => v.clone(),
         }
@@ -226,11 +226,7 @@ impl PyList {
     }
 
     /// Appends `val`, preserving homogeneous storage when compatible and widening on mismatch.
-    pub fn push_val_with(
-        &mut self,
-        val: PyVal,
-        alloc_bigint: impl FnMut(BigInt) -> PyVal,
-    ) {
+    pub fn push_val_with(&mut self, val: PyVal, alloc_bigint: impl FnMut(BigInt) -> PyVal) {
         match &mut self.storage {
             ListStorage::Empty => {
                 if let Some(b) = val.as_bool() {
@@ -409,11 +405,7 @@ impl PyList {
     }
 
     /// Concatenates two `PyList`s while preserving homogeneous storage when compatible.
-    pub fn concat_with(
-        &self,
-        other: &Self,
-        mut alloc_bigint: impl FnMut(BigInt) -> PyVal,
-    ) -> Self {
+    pub fn concat_with(&self, other: &Self, mut alloc_bigint: impl FnMut(BigInt) -> PyVal) -> Self {
         match (&self.storage, &other.storage) {
             (ListStorage::Empty, _) => other.clone(),
             (_, ListStorage::Empty) => self.clone(),
@@ -492,13 +484,24 @@ pub fn pin_buffer(container: PyVal, kind: u8, writable: bool) -> Option<(usize, 
     let oid = container.as_obj()?;
 
     // 1. Fast path: `PyObject::List` or `PyObject::Bytes` directly on our pinned slab heap!
-    let direct = with_rt_mut(|rt| match rt.get_mut(oid) {
-        Some(PyObject::List(pl)) => Some(pl.pin_raw(kind)),
-        Some(PyObject::Bytes(bs)) if kind == BUF_KIND_U8 && !writable => {
-            let ptr = if bs.is_empty() { 8 } else { bs.as_ptr() as usize };
-            Some(Some((ptr, bs.len())))
-        }
+    let direct = crate::arena::with_obj_mut(oid, |o| match o {
+        PyObject::List(pl) => Some(pl.pin_raw(kind)),
         _ => None,
+    })
+    .flatten()
+    .or_else(|| {
+        crate::arena::with_obj(oid, |o| match o {
+            PyObject::Bytes(bs) if kind == BUF_KIND_U8 && !writable => {
+                let ptr = if bs.is_empty() {
+                    8
+                } else {
+                    bs.as_ptr() as usize
+                };
+                Some(Some((ptr, bs.len())))
+            }
+            _ => None,
+        })
+        .flatten()
     });
     if let Some(res) = direct {
         return res;
@@ -538,24 +541,15 @@ pub fn pin_buffer(container: PyVal, kind: u8, writable: bool) -> Option<(usize, 
 }
 
 /// Converts a `PyList` inside `RuntimeState` to boxed `Vec<PyVal>` without mutex re-entrancy.
-pub fn list_to_vals_in_rt(
-    oid: crate::val::ObjId,
-) -> Option<Vec<PyVal>> {
+pub fn list_to_vals_in_rt(oid: crate::val::ObjId) -> Option<Vec<PyVal>> {
     // Fast inline read path (zero heap allocation when all ints fit 48-bit).
-    let fast = with_rt(|rt| {
-        if let Some(PyObject::List(pl)) = rt.get(oid) {
-            Some(pl.try_to_vals_inline())
-        } else {
-            None
-        }
+    let fast = (if let Some(PyObject::List(pl)) = &crate::arena::snap(oid) {
+        Some(pl.try_to_vals_inline())
+    } else {
+        None
     })?;
     match fast {
         Ok(vals) => Some(vals),
-        Err(raw_i64s) => Some(with_rt_mut(|rt| {
-            raw_i64s
-                .into_iter()
-                .map(|i| rt.make_int(i))
-                .collect()
-        })),
+        Err(raw_i64s) => Some(raw_i64s.into_iter().map(crate::heap::make_int).collect()),
     }
 }

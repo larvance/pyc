@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rustc_hash::FxHashMap;
 
-use crate::heap::{PyObject, with_rt};
+use crate::heap::PyObject;
 use crate::val::PyVal;
 
 #[derive(Default)]
@@ -46,7 +46,8 @@ pub fn record_param(fn_name: &str, param_idx: u32, val: PyVal) {
     } else if val.as_bool().is_some() {
         2
     } else if let Some(id) = val.as_obj() {
-        let is_big = with_rt(|rt| matches!(rt.get(id), Some(PyObject::BigInt(_))));
+        let is_big =
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::BigInt(_))).unwrap_or(false);
         if is_big { 0 } else { 3 }
     } else {
         4
@@ -78,15 +79,16 @@ pub fn record_branch(fn_name: &str, site_id: u32, taken: bool) {
 
 /// Records the runtime callee target name at an indirect `CallDyn` site `(fn_name, site_id)`.
 pub fn record_call(fn_name: &str, site_id: u32, callee: PyVal) {
-    let target_name = with_rt(|rt| {
+    let target_name = (|| {
         let id = callee.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Func(f)) => Some(f.name.clone()),
-            Some(PyObject::BuiltinFn(b)) => Some(format!("{b:?}")),
-            Some(PyObject::Class(c)) => Some(c.name.clone()),
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::Func(f) => Some(f.name.clone()),
+            PyObject::BuiltinFn(b) => Some(format!("{b:?}")),
+            PyObject::Class(c) => Some(c.name.clone()),
             _ => None,
-        }
-    });
+        }))
+        .flatten()
+    })();
     let Some(tname) = target_name else {
         return;
     };

@@ -191,8 +191,8 @@ fn collect_asset(spec: &str, out: &mut Vec<BundledAsset>) -> Result<(), String> 
     };
     let src = Path::new(src_str);
     if src.is_file() {
-        let bytes = fs::read(src)
-            .map_err(|e| format!("failed to read asset '{}': {e}", src.display()))?;
+        let bytes =
+            fs::read(src).map_err(|e| format!("failed to read asset '{}': {e}", src.display()))?;
         let name = dest_override
             .map(str::to_owned)
             .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -210,11 +210,7 @@ fn collect_asset(spec: &str, out: &mut Vec<BundledAsset>) -> Result<(), String> 
     }
 }
 
-fn collect_dir_assets(
-    dir: &Path,
-    prefix: &str,
-    out: &mut Vec<BundledAsset>,
-) -> Result<(), String> {
+fn collect_dir_assets(dir: &Path, prefix: &str, out: &mut Vec<BundledAsset>) -> Result<(), String> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("failed to read asset dir '{}': {e}", dir.display()))?
         .flatten()
@@ -234,8 +230,8 @@ fn collect_dir_assets(
         if p.is_dir() {
             collect_dir_assets(&p, &rel, out)?;
         } else if p.is_file() {
-            let bytes = fs::read(&p)
-                .map_err(|e| format!("failed to read asset '{}': {e}", p.display()))?;
+            let bytes =
+                fs::read(&p).map_err(|e| format!("failed to read asset '{}': {e}", p.display()))?;
             out.push(BundledAsset { name: rel, bytes });
         }
     }

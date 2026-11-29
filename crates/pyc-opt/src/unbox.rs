@@ -237,7 +237,11 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
         if decl.is_cell || decl.ty != IrType::Dyn {
             continue;
         }
-        let inferred = info.local_types.get(idx).copied().unwrap_or(LatticeType::Dyn);
+        let inferred = info
+            .local_types
+            .get(idx)
+            .copied()
+            .unwrap_or(LatticeType::Dyn);
         if inferred.is_unboxed() {
             let ty = inferred.to_ir();
             let is_safe_bounded_i64 = is_bounded_range_local(&decl.name)
@@ -688,9 +692,11 @@ fn try_unbox_binop(
             });
             Some((r, IrType::Int64))
         }
-        (BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div, IrType::Float64 | IrType::Int64, IrType::Float64 | IrType::Int64)
-            if kind == BinOpKind::Div || ta == IrType::Float64 || tb == IrType::Float64 =>
-        {
+        (
+            BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div,
+            IrType::Float64 | IrType::Int64,
+            IrType::Float64 | IrType::Int64,
+        ) if kind == BinOpKind::Div || ta == IrType::Float64 || tb == IrType::Float64 => {
             let fa = ensure_float(na, ta, next_val, out);
             let fb = ensure_float(nb, tb, next_val, out);
             let r = alloc_val(next_val);
@@ -1077,9 +1083,7 @@ fn op_may_raise(
         | IrOp::FusedDotF64(_, _)
         | IrOp::FusedBufEval { .. } => false,
 
-        IrOp::IntFloorDiv(_, b) | IrOp::IntMod(_, b) => {
-            !const_ints.get(b).is_some_and(|&k| k != 0)
-        }
+        IrOp::IntFloorDiv(_, b) | IrOp::IntMod(_, b) => !const_ints.get(b).is_some_and(|&k| k != 0),
         IrOp::FloatDiv(_, b) => !const_floats.get(b).is_some_and(|&f| f != 0.0),
 
         IrOp::DynBinOp(_, _, _)

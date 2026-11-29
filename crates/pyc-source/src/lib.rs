@@ -65,8 +65,9 @@ mod tests {
         assert_eq!(ok.encoding(), &SourceEncoding::Utf8Bom);
 
         // Line 2 coding cookie after shebang
-        let latin = SourceText::from_bytes(b"#!/usr/bin/env python3\n# coding=latin-1\nx = '\x80\xe9'\n")
-            .unwrap();
+        let latin =
+            SourceText::from_bytes(b"#!/usr/bin/env python3\n# coding=latin-1\nx = '\x80\xe9'\n")
+                .unwrap();
         // Verify exact Python ISO-8859-1 mapping: 0x80 -> U+0080 (NOT U+20AC euro sign!)
         assert!(latin.as_str().contains('\u{0080}'));
         assert!(latin.as_str().contains('\u{00e9}'));
@@ -96,8 +97,14 @@ mod tests {
     #[test]
     fn python_version_parsing_and_capabilities() {
         assert_eq!("3.0".parse::<PythonVersion>().unwrap(), PythonVersion::Py30);
-        assert_eq!("3.14".parse::<PythonVersion>().unwrap(), PythonVersion::Py314);
-        assert_eq!("py312".parse::<PythonVersion>().unwrap(), PythonVersion::Py312);
+        assert_eq!(
+            "3.14".parse::<PythonVersion>().unwrap(),
+            PythonVersion::Py314
+        );
+        assert_eq!(
+            "py312".parse::<PythonVersion>().unwrap(),
+            PythonVersion::Py312
+        );
         assert!("2.7".parse::<PythonVersion>().is_err());
         assert!("3.15".parse::<PythonVersion>().is_err());
 

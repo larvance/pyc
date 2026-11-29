@@ -198,7 +198,10 @@ fn identifiers(code: &str) -> Vec<String> {
 
 fn touches_python(code: &str) -> Option<String> {
     identifiers(code).into_iter().find(|id| {
-        id.starts_with("Py") || id.starts_with("_Py") || id.starts_with("HPy") || id.starts_with("pyc_")
+        id.starts_with("Py")
+            || id.starts_with("_Py")
+            || id.starts_with("HPy")
+            || id.starts_with("pyc_")
             || id.starts_with("ctx_")
             || FORBIDDEN_IDENTS.contains(&id.as_str())
     })
@@ -350,13 +353,13 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
         let last = i + 1 == count;
         match st.kind.as_str() {
             "DeclStmt" => {
-                let vars: Vec<&AstNode> = st.children.iter().filter(|c| c.kind == "VarDecl").collect();
+                let vars: Vec<&AstNode> =
+                    st.children.iter().filter(|c| c.kind == "VarDecl").collect();
                 let mut marshal_count = 0usize;
                 let mut names = Vec::new();
                 for v in &vars {
-                    let info = var_info(v).ok_or_else(|| {
-                        format!("declaration `{}` is not a scalar", v.spelling)
-                    })?;
+                    let info = var_info(v)
+                        .ok_or_else(|| format!("declaration `{}` is not a scalar", v.spelling))?;
                     names.push(info.name.clone());
                     if let Some(call) = find_call(v, as_table) {
                         let tok = info
@@ -413,7 +416,9 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                             if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                                 || name.is_empty()
                             {
-                                return Err(format!("output argument `{out}` is not a plain variable"));
+                                return Err(format!(
+                                    "output argument `{out}` is not a plain variable"
+                                ));
                             }
                             parse_targets.push(name.to_owned());
                         }
@@ -432,7 +437,9 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                     .ok_or("unsupported boxing call")?;
                 let call_arguments = call_args(src, call);
                 let arg_slot = usize::from(abi == Abi::Hpy);
-                let arg = call_arguments.get(arg_slot).ok_or("missing boxed expression")?;
+                let arg = call_arguments
+                    .get(arg_slot)
+                    .ok_or("missing boxed expression")?;
                 let tok = match c_type.as_str() {
                     "double" => NativeToken::F64,
                     _ => NativeToken::I64,
@@ -492,7 +499,10 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
     for item in &items {
         match item {
             Item::Decl { names, text } => {
-                let hits = names.iter().filter(|n| param_names.contains(&n.as_str())).count();
+                let hits = names
+                    .iter()
+                    .filter(|n| param_names.contains(&n.as_str()))
+                    .count();
                 if hits == names.len() {
                     continue;
                 }
@@ -551,7 +561,8 @@ fn python_name(src: &str, c_name: &str) -> String {
     while let Some(pos) = src[from..].find(c_name) {
         let at = from + pos;
         from = at + c_name.len();
-        let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let before_ok =
+            at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
         let after_ok = bytes
             .get(at + c_name.len())
             .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
@@ -581,8 +592,8 @@ fn python_name(src: &str, c_name: &str) -> String {
 
 /// Splits every scalar-kernel extension entry point of `source` into boxed and unboxed entries.
 pub fn extract_kernels(source: &Path, opts: &ExtractOptions) -> Result<Extraction, String> {
-    let text = fs::read_to_string(source)
-        .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    let text =
+        fs::read_to_string(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
     let mut args: Vec<String> = vec!["-x".into(), "c".into()];
     for dir in &opts.include_dirs {
         args.push(format!("-I{}", dir.display()));

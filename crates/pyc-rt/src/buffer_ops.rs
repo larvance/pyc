@@ -8,7 +8,7 @@
 
 use std::slice;
 
-use crate::heap::{PyObject, with_rt, with_rt_mut};
+use crate::heap::PyObject;
 use crate::list_storage::{BUF_KIND_F64, PyList, pin_buffer};
 use crate::ops::{self, call_value, has_exc};
 use crate::val::PyVal;
@@ -22,10 +22,10 @@ pub const FUSED_OP_MUL_SUB: u8 = 4;
 /// Allocates a homogeneous `PyList` backed directly by `ListStorage::Float64(vec![0.0; len])`.
 pub fn buf_alloc_f64(len: i64) -> PyVal {
     if len <= 0 {
-        return with_rt_mut(|rt| rt.alloc_pylist(PyList::new()));
+        return crate::heap::alloc_pylist(PyList::new());
     }
     let n = usize::try_from(len).unwrap_or(0);
-    with_rt_mut(|rt| rt.alloc_pylist(PyList::from_f64_vec(vec![0.0f64; n])))
+    crate::heap::alloc_pylist(PyList::from_f64_vec(vec![0.0f64; n]))
 }
 
 /// Single-pass 4-accumulator unrolled SIMD dot product over any two equal-length contiguous `f64`
@@ -70,13 +70,14 @@ pub fn fused_dot_f64(a: PyVal, b: PyVal) -> PyVal {
 /// Checks if `v` is an external `Py_buffer`-backed array object (NOT a plain Python `list`/`str`/`int`)
 /// exposing a compatible `__pyc_empty_like__` allocator method.
 fn find_empty_like_hook(v: PyVal) -> Option<PyVal> {
-    let is_ext_buf = with_rt(|rt| {
+    let is_ext_buf = (|| {
         let id = v.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::NativeObj { .. } | PyObject::Instance(_)) => Some(()),
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::NativeObj { .. } | PyObject::Instance(_) => Some(()),
             _ => None,
-        }
-    })
+        }))
+        .flatten()
+    })()
     .is_some();
     if !is_ext_buf {
         return None;
@@ -127,7 +128,10 @@ pub fn fused_buf_eval(
         None
     };
 
-    let pc_opt = if matches!(op_tag, FUSED_OP_AXPBYPCZ | FUSED_OP_MUL_ADD | FUSED_OP_MUL_SUB) {
+    let pc_opt = if matches!(
+        op_tag,
+        FUSED_OP_AXPBYPCZ | FUSED_OP_MUL_ADD | FUSED_OP_MUL_SUB
+    ) {
         let Some((pc, lc)) = pin_buffer(c, BUF_KIND_F64, false) else {
             return PyVal::STOP_ITER;
         };
@@ -140,7 +144,7 @@ pub fn fused_buf_eval(
     };
 
     // Allocate ONE single output buffer via `a.__pyc_empty_like__(n)` (ZERO temporary buffers!).
-    let n_val = with_rt_mut(|rt| rt.make_int(n as i64));
+    let n_val = crate::heap::make_int(n as i64);
     let out = call_value(empty_like, &[n_val], &[]);
     if has_exc() {
         crate::ops::clear_exc();

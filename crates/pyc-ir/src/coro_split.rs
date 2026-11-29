@@ -6,9 +6,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ir::{
-    BlockId, CmpKind, FuncId, IrFunction, IrInst, IrOp, IrType, Terminator, ValueId,
-};
+use crate::ir::{BlockId, CmpKind, FuncId, IrFunction, IrInst, IrOp, IrType, Terminator, ValueId};
 
 /// Result of splitting a generator/coroutine body into a resumable step function.
 #[derive(Debug)]

@@ -8,9 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::builtins;
 use crate::fmt;
-use crate::heap::{
-    PyObject, dec_ref, inc_ref, with_rt, with_rt_mut, with_thread, with_thread_mut,
-};
+use crate::heap::{PyObject, dec_ref, inc_ref, with_rt, with_rt_mut, with_thread, with_thread_mut};
 use crate::ops;
 use crate::val::PyVal;
 
@@ -155,18 +153,19 @@ pub fn acquire_buffer_view(obj: PyVal) -> Option<PyBufferView> {
         Bytes(Vec<u8>),
         MemView(PyBufferView),
     }
-    if let Some(local) = with_rt(|rt| {
-        obj.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Bytes(b)) => Some(LocalBuf::Bytes(b.clone())),
-            Some(PyObject::NativeObj {
+    if let Some(local) = obj.as_obj().and_then(|id| {
+        crate::arena::with_obj(id, |o| match o {
+            PyObject::Bytes(b) => Some(LocalBuf::Bytes(b.clone())),
+            PyObject::NativeObj {
                 type_name, payload, ..
-            }) if type_name == "memoryview" => payload
+            } if type_name == "memoryview" => payload
                 .0
                 .downcast_ref::<PyBufferView>()
                 .cloned()
                 .map(LocalBuf::MemView),
             _ => None,
         })
+        .flatten()
     }) {
         return Some(match local {
             LocalBuf::Bytes(bs) => {
@@ -197,7 +196,7 @@ pub fn call_memoryview(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     if let Some(hook) = MEMORYVIEW_HOOK.get() {
         return hook(args, kw);
     }
-    with_rt_mut(|rt| rt.raise_msg("RuntimeError", "memoryview() requires C-API buffer runtime"))
+    crate::heap::raise_msg("RuntimeError", "memoryview() requires C-API buffer runtime")
 }
 
 /// Registers an AOT-compiled Python module linked into this binary.
@@ -220,7 +219,7 @@ pub fn call_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     if let Some(hook) = OPEN_HOOK.get() {
         return hook(args, kw);
     }
-    with_rt_mut(|rt| rt.raise_msg("RuntimeError", "open() requires pyc-stdlib runtime linkage"))
+    crate::heap::raise_msg("RuntimeError", "open() requires pyc-stdlib runtime linkage")
 }
 
 /// Invokes the registered `pyc-jit` `eval()` / `exec()` hook.
@@ -228,12 +227,10 @@ pub fn call_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVa
     if let Some(hook) = JIT_EVAL_HOOK.get() {
         return hook(source, mode, globals, locals);
     }
-    with_rt_mut(|rt| {
-        rt.raise_msg(
-            "RuntimeError",
-            "eval()/exec() requires pyc-jit runtime linkage",
-        )
-    })
+    crate::heap::raise_msg(
+        "RuntimeError",
+        "eval()/exec() requires pyc-jit runtime linkage",
+    )
 }
 
 // =========================================================================
@@ -274,12 +271,8 @@ pub fn pop_globals_frame() {
 /// Looks up `name` in the active globals frame (or `__main__` `rt.globals`), then `rt.builtins`.
 pub fn load_global_name(name: &str) -> PyVal {
     if name == "__class__"
-        && let Some(cls) = with_thread(|ts| {
-            ts.call_stack
-                .iter()
-                .rev()
-                .find_map(|&(def_cls, _)| def_cls)
-        })
+        && let Some(cls) =
+            with_thread(|ts| ts.call_stack.iter().rev().find_map(|&(def_cls, _)| def_cls))
     {
         return cls;
     }
@@ -290,7 +283,7 @@ pub fn load_global_name(name: &str) -> PyVal {
             return v;
         }
         // Check custom `__builtins__` override inside dict if any, else `rt.builtins`.
-        return with_rt_mut(|rt| {
+        return with_rt(|rt| {
             if let Some(&v) = rt.builtins.get(name) {
                 return v;
             }
@@ -298,7 +291,7 @@ pub fn load_global_name(name: &str) -> PyVal {
         });
     }
 
-    with_rt_mut(|rt| {
+    with_rt(|rt| {
         if let Some(&v) = rt.globals.get(name) {
             return v;
         }
@@ -309,30 +302,32 @@ pub fn load_global_name(name: &str) -> PyVal {
     })
 }
 
-fn is_callable_obj(rt: &crate::heap::RuntimeState, v: PyVal) -> bool {
+fn is_callable_obj(_rt: &crate::heap::RuntimeState, v: PyVal) -> bool {
     v.as_obj().is_some_and(|id| {
-        matches!(
-            rt.get(id),
-            Some(
+        crate::arena::with_obj(id, |o| {
+            matches!(
+                o,
                 PyObject::Func(_)
                     | PyObject::NativeFn { .. }
                     | PyObject::BuiltinFn(_)
                     | PyObject::BoundMethod { .. }
                     | PyObject::Class(_)
             )
-        )
+        })
+        .unwrap_or(false)
     })
 }
 
 /// Stores `name = val` into the active globals frame (or `__main__` `rt.globals`).
 pub fn store_global_name(name: &str, val: PyVal) {
+    crate::arena::immortalize_if_code(val);
     if let Some(frame) = current_globals_frame() {
         store_in_namespace(frame, name, val);
         return;
     }
     let old = with_rt_mut(|rt| {
         rt.inc_ref_val(val);
-        rt.epoch = rt.epoch.wrapping_add(1);
+        crate::heap::bump_epoch();
         let prev = rt.globals.insert(name.to_owned(), val);
         if let Some(p) = prev
             && is_callable_obj(rt, p)
@@ -362,7 +357,7 @@ pub fn del_global_name(name: &str) {
         if removed.is_none() {
             rt.raise_msg("NameError", format!("name '{name}' is not defined"));
         } else {
-            rt.epoch = rt.epoch.wrapping_add(1);
+            crate::heap::bump_epoch();
             if let Some(p) = removed
                 && is_callable_obj(rt, p)
             {
@@ -380,21 +375,17 @@ pub fn del_global_name(name: &str) {
 /// mutates live module globals and bumps the PEP 509 epoch watchpoint.
 pub fn live_globals_view() -> PyVal {
     if let Some(frame) = current_globals_frame() {
-        let is_dict = with_rt(|rt| {
-            frame
-                .as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+        let is_dict = frame.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::Dict(_))).unwrap_or(false)
         });
         if is_dict {
             return frame;
         }
     }
     let mk = |name: &str, f: NativeCallback| {
-        let v = with_rt_mut(|rt| {
-            rt.alloc(PyObject::NativeFn {
-                name: name.to_owned(),
-                func: crate::heap::NativeFnWrapper(f),
-            })
+        let v = crate::heap::alloc(PyObject::NativeFn {
+            name: name.to_owned(),
+            func: crate::heap::NativeFnWrapper(f),
         });
         inc_ref(v);
         v
@@ -409,7 +400,7 @@ pub fn live_globals_view() -> PyVal {
             } else {
                 with_rt(|rt| rt.globals.get(&key).copied())
             };
-            found.unwrap_or_else(|| with_rt_mut(|rt| rt.raise_msg("KeyError", format!("'{key}'"))))
+            found.unwrap_or_else(|| crate::heap::raise_msg("KeyError", format!("'{key}'")))
         }),
     );
     let setitem = mk(
@@ -451,7 +442,7 @@ pub fn live_globals_view() -> PyVal {
                     }
                 };
                 if !ok {
-                    return with_rt_mut(|rt| rt.raise_msg("KeyError", format!("'{key}'")));
+                    return crate::heap::raise_msg("KeyError", format!("'{key}'"));
                 }
             }
             PyVal::NONE
@@ -482,65 +473,60 @@ pub fn live_globals_view() -> PyVal {
             found.unwrap_or(default)
         }),
     );
-    with_rt_mut(|rt| {
-        rt.alloc(PyObject::NativeObj {
-            type_name: "GlobalsDict".to_owned(),
-            attrs: vec![
-                ("__getitem__".to_owned(), getitem),
-                ("__setitem__".to_owned(), setitem),
-                ("__delitem__".to_owned(), delitem),
-                ("__contains__".to_owned(), contains),
-                ("get".to_owned(), get_fn),
-            ],
-            payload: crate::heap::NativePayload(Arc::new(target_frame)),
-        })
+    crate::heap::alloc(PyObject::NativeObj {
+        type_name: "GlobalsDict".to_owned(),
+        attrs: vec![
+            ("__getitem__".to_owned(), getitem),
+            ("__setitem__".to_owned(), setitem),
+            ("__delitem__".to_owned(), delitem),
+            ("__contains__".to_owned(), contains),
+            ("get".to_owned(), get_fn),
+        ],
+        payload: crate::heap::NativePayload(Arc::new(target_frame)),
     })
 }
 
 /// Returns a Python `dict` representing the active `globals()` namespace.
 pub fn current_globals_dict() -> PyVal {
     if let Some(frame) = current_globals_frame() {
-        let is_dict = with_rt(|rt| {
-            frame
-                .as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+        let is_dict = frame.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::Dict(_))).unwrap_or(false)
         });
         if is_dict {
             return frame;
         }
         // Snapshot Module attrs into a dict.
-        let attrs = with_rt(|rt| {
-            frame
-                .as_obj()
-                .and_then(|id| match rt.get(id) {
-                    Some(PyObject::Module { attrs, .. }) => Some(attrs.to_vec()),
+        let attrs = frame
+            .as_obj()
+            .and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Module { attrs, .. } => Some(attrs.to_vec()),
                     _ => None,
-                })
-                .unwrap_or_default()
-        });
-        return with_rt_mut(|rt| rt.make_str_dict(&attrs));
+                }))
+                .flatten()
+            })
+            .unwrap_or_default();
+        return crate::heap::make_str_dict(&attrs);
     }
-    with_rt_mut(|rt| {
-        let entries: Vec<(String, PyVal)> = rt
-            .globals
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
+    with_rt(|rt| {
+        let entries: Vec<(String, PyVal)> =
+            rt.globals.iter().map(|(k, &v)| (k.clone(), v)).collect();
         rt.make_str_dict(&entries)
     })
 }
 
 /// Copies all string keys from `src_dict` back into `__main__` globals (used by `exec(code)` without explicit globals).
 pub fn sync_dict_into_main_globals(src_dict: PyVal) {
-    let pairs = with_rt(|rt| {
-        src_dict
-            .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
+    let pairs = src_dict
+        .as_obj()
+        .and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Dict(d) => Some(d.pairs_vec()),
                 _ => None,
-            })
-            .unwrap_or_default()
-    });
+            }))
+            .flatten()
+        })
+        .unwrap_or_default();
     for (k, v) in pairs {
         let kname = fmt::py_str(k);
         store_global_name(&kname, v);
@@ -548,98 +534,90 @@ pub fn sync_dict_into_main_globals(src_dict: PyVal) {
 }
 
 fn lookup_in_namespace(ns: PyVal, name: &str) -> Option<PyVal> {
-    let is_gview = with_rt(|rt| {
-        ns.as_obj().is_some_and(|id| {
-            matches!(rt.get(id), Some(PyObject::NativeObj { type_name, .. }) if type_name == "GlobalsDict")
-        })
+    let is_gview = ns.as_obj().is_some_and(|id| {
+        crate::arena::with_obj(
+            id,
+            |o| matches!(o, PyObject::NativeObj { type_name, .. } if type_name == "GlobalsDict"),
+        )
+        .unwrap_or(false)
     });
     if is_gview {
         return with_rt(|rt| rt.globals.get(name).copied());
     }
-    with_rt(|rt| {
-        let id = ns.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Module { attrs, .. }) => attrs.get(name),
-            Some(PyObject::Dict(d)) => d.get_str(rt, name),
-            _ => None,
-        }
+    let id = ns.as_obj()?;
+    crate::arena::with_obj(id, |o| match o {
+        PyObject::Module { attrs, .. } => attrs.get(name),
+        PyObject::Dict(d) => d.get_str(name),
+        _ => None,
     })
+    .flatten()
 }
 
 fn store_in_namespace(ns: PyVal, name: &str, val: PyVal) {
-    let (is_dict, is_gview) = with_rt(|rt| {
-        ns.as_obj().map_or((false, false), |id| match rt.get(id) {
-            Some(PyObject::Dict(_)) => (true, false),
-            Some(PyObject::NativeObj { type_name, .. }) if type_name == "GlobalsDict" => {
-                (false, true)
-            }
+    let (is_dict, is_gview) = ns.as_obj().map_or((false, false), |id| {
+        crate::arena::with_obj(id, |o| match o {
+            PyObject::Dict(_) => (true, false),
+            PyObject::NativeObj { type_name, .. } if type_name == "GlobalsDict" => (false, true),
             _ => (false, false),
         })
+        .unwrap_or((false, false))
     });
     if is_gview {
         store_global_name(name, val);
         return;
     }
     if is_dict {
-        let k = with_rt_mut(|rt| rt.make_str(name));
+        let k = crate::heap::make_str(name);
         ops::py_dict_set(ns, k, val);
         crate::heap::bump_global_fn_epoch();
         return;
     }
-    let old = with_rt_mut(|rt| {
-        rt.inc_ref_val(val);
-        rt.epoch = rt.epoch.wrapping_add(1);
-        let prev = if let Some(id) = ns.as_obj()
-            && let Some(PyObject::Module { attrs, .. }) = rt.get_mut(id)
-        {
-            attrs.set(name.to_owned(), val)
-        } else {
-            None
-        };
-        if let Some(p) = prev
-            && is_callable_obj(rt, p)
-        {
-            crate::heap::bump_global_fn_epoch();
-        }
-        prev
+    crate::arena::inc_ref_val(val);
+    crate::heap::bump_epoch();
+    let prev = ns.as_obj().and_then(|id| {
+        crate::arena::with_obj_mut(id, |o| match o {
+            PyObject::Module { attrs, .. } => attrs.set(name.to_owned(), val),
+            _ => None,
+        })
+        .flatten()
     });
+    if prev.is_some_and(|p| with_rt(|rt| is_callable_obj(rt, p))) {
+        crate::heap::bump_global_fn_epoch();
+    }
+    let old = prev;
     if let Some(o) = old {
         dec_ref(o);
     }
 }
 
 fn del_in_namespace(ns: PyVal, name: &str) -> bool {
-    let is_dict = with_rt(|rt| {
-        ns.as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+    let is_dict = ns.as_obj().is_some_and(|id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::Dict(_))).unwrap_or(false)
     });
     if is_dict {
         let Some(did) = ns.as_obj() else {
             return false;
         };
-        let k = with_rt_mut(|rt| rt.make_str(name));
+        let k = crate::heap::make_str(name);
         return match crate::dict_storage::dict_remove(did, k) {
             Ok(Some(old)) => {
-                with_rt_mut(|rt| {
-                    rt.epoch = rt.epoch.wrapping_add(1);
-                });
+                crate::heap::bump_epoch();
                 dec_ref(old);
                 true
             }
             _ => false,
         };
     }
-    let old = with_rt_mut(|rt| {
-        let id = ns.as_obj()?;
-        let removed = match rt.get_mut(id) {
-            Some(PyObject::Module { attrs, .. }) => attrs.remove(name),
+    let old = ns.as_obj().and_then(|id| {
+        crate::arena::with_obj_mut(id, |o| match o {
+            PyObject::Module { attrs, .. } => attrs.remove(name),
             _ => None,
-        };
-        if removed.is_some() {
-            rt.epoch = rt.epoch.wrapping_add(1);
-        }
-        removed
+        })
+        .flatten()
     });
+    if old.is_some() {
+        crate::heap::bump_epoch();
+    }
     if let Some(o) = old {
         dec_ref(o);
         true
@@ -657,7 +635,7 @@ fn del_in_namespace(ns: PyVal, name: &str) -> bool {
 pub fn import_module_full(spec: &str) -> PyVal {
     let abs_name = match resolve_relative_name(spec) {
         Ok(n) => n,
-        Err(msg) => return with_rt_mut(|rt| rt.raise_msg("ImportError", msg)),
+        Err(msg) => return crate::heap::raise_msg("ImportError", msg),
     };
 
     // For dotted names (`pkg.sub.leaf`), import parent packages recursively first and attach child attribute!
@@ -723,9 +701,12 @@ fn current_package_name() -> String {
             .copied()
             .filter(|v| !v.is_none())
             .and_then(|v| {
-                v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                    _ => None,
+                v.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.to_owned_string()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             })
             .unwrap_or_default()
@@ -838,7 +819,7 @@ fn import_single_absolute(name: &str) -> PyVal {
         return m;
     }
 
-    with_rt_mut(|rt| rt.raise_msg("ModuleNotFoundError", format!("No module named '{name}'")))
+    crate::heap::raise_msg("ModuleNotFoundError", format!("No module named '{name}'"))
 }
 
 /// Implements `from <mod_val> import <attr>` — checks attribute first, then tries submodule `<mod_name>.<attr>`!
@@ -846,11 +827,12 @@ pub fn import_from_attr(mod_val: PyVal, attr: &str) -> PyVal {
     if let Some(v) = lookup_in_namespace(mod_val, attr) {
         return v;
     }
-    let mod_name = with_rt(|rt| {
-        mod_val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Module { name, .. }) => Some(name.clone()),
+    let mod_name = mod_val.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::Module { name, .. } => Some(name.clone()),
             _ => None,
-        })
+        }))
+        .flatten()
     });
     if let Some(mname) = mod_name {
         let sub_name = format!("{mname}.{attr}");
@@ -860,12 +842,10 @@ pub fn import_from_attr(mod_val: PyVal, attr: &str) -> PyVal {
             return sub_mod;
         }
         ops::clear_exc();
-        return with_rt_mut(|rt| {
-            rt.raise_msg(
-                "ImportError",
-                format!("cannot import name '{attr}' from '{mname}'"),
-            )
-        });
+        return crate::heap::raise_msg(
+            "ImportError",
+            format!("cannot import name '{attr}' from '{mname}'"),
+        );
     }
     ops::py_getattr(mod_val, attr)
 }
@@ -888,15 +868,16 @@ pub fn import_star(mod_val: PyVal) {
         return;
     }
 
-    let entries = with_rt(|rt| {
-        mod_val
-            .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Module { attrs, .. }) => Some(attrs.to_vec()),
+    let entries = mod_val
+        .as_obj()
+        .and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Module { attrs, .. } => Some(attrs.to_vec()),
                 _ => None,
-            })
-            .unwrap_or_default()
-    });
+            }))
+            .flatten()
+        })
+        .unwrap_or_default();
     for (k, v) in entries {
         if !k.starts_with('_') {
             store_global_name(&k, v);

@@ -42,11 +42,7 @@ pub(crate) struct Parser<'src> {
 }
 
 impl<'src> Parser<'src> {
-    pub(crate) fn new(
-        src: &'src str,
-        options: ParseOptions,
-        encoding: SourceEncoding,
-    ) -> Self {
+    pub(crate) fn new(src: &'src str, options: ParseOptions, encoding: SourceEncoding) -> Self {
         let lex = tokenize(src, options.version, options.mode, options.type_comments);
         let mut type_ignores = Vec::new();
         let tokens = if options.type_comments {
@@ -113,11 +109,7 @@ impl<'src> Parser<'src> {
             if self.pos == before && !self.at(TokenKind::Eof) {
                 // Guaranteed forward progress on malformed input.
                 let bad = self.bump();
-                self.error(
-                    DiagnosticCode::SyntaxError,
-                    "invalid syntax",
-                    bad.range,
-                );
+                self.error(DiagnosticCode::SyntaxError, "invalid syntax", bad.range);
                 body.push(Stmt::Error(bad.range));
             }
         }
@@ -134,7 +126,11 @@ impl<'src> Parser<'src> {
         while self.eat(TokenKind::Newline).is_some() {}
         let body = if self.at(TokenKind::Eof) {
             let r = self.current_range();
-            self.error(DiagnosticCode::SyntaxError, "unexpected EOF while parsing", r);
+            self.error(
+                DiagnosticCode::SyntaxError,
+                "unexpected EOF while parsing",
+                r,
+            );
             Expr::Error(r)
         } else {
             self.parse_expressions()
@@ -266,11 +262,7 @@ impl<'src> Parser<'src> {
             Some(self.bump())
         } else {
             let r = self.current_range();
-            self.error(
-                DiagnosticCode::SyntaxError,
-                format!("expected {kind:?}"),
-                r,
-            );
+            self.error(DiagnosticCode::SyntaxError, format!("expected {kind:?}"), r);
             None
         }
     }
@@ -358,7 +350,8 @@ impl<'src> Parser<'src> {
         message: impl Into<String>,
         range: TextRange,
     ) {
-        self.diagnostics.push(Diagnostic::error(code, message, range));
+        self.diagnostics
+            .push(Diagnostic::error(code, message, range));
     }
 
     #[inline]
@@ -449,5 +442,4 @@ impl<'src> Parser<'src> {
             }
         }
     }
-
 }

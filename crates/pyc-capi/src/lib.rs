@@ -93,16 +93,14 @@ impl Default for PycPyBuffer {
 }
 
 type PyCFunction = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
-type PyCFunctionWithKw = unsafe extern "C" fn(
-    *mut PycPyObject,
-    *mut PycPyObject,
-    *mut PycPyObject,
-) -> *mut PycPyObject;
+type PyCFunctionWithKw =
+    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
 type UnaryFunc = unsafe extern "C" fn(*mut PycPyObject) -> *mut PycPyObject;
 type BinaryFunc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
 type LenFunc = unsafe extern "C" fn(*mut PycPyObject) -> isize;
 type SsizeArgFunc = unsafe extern "C" fn(*mut PycPyObject, isize) -> *mut PycPyObject;
-type ObjObjArgProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
+type ObjObjArgProc =
+    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
 type GetBufferProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyBuffer, c_int) -> c_int;
 type ReleaseBufferProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyBuffer);
 type Destructor = unsafe extern "C" fn(*mut PycPyObject);
@@ -112,8 +110,7 @@ type NewFunc = unsafe extern "C" fn(
     *mut PycPyObject,
     *mut PycPyObject,
 ) -> *mut PycPyObject;
-type InitProc =
-    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
+type InitProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
 type AllocFunc = unsafe extern "C" fn(*mut PycPyTypeObject, isize) -> *mut PycPyObject;
 type FreeFunc = unsafe extern "C" fn(*mut c_void);
 
@@ -281,12 +278,7 @@ fn box_pyval(v: PyVal) -> *mut PycPyObject {
 }
 
 fn make_immortal_exc(exc_name: &str) -> usize {
-    let val = with_rt(|rt| {
-        rt.exc_classes
-            .get(exc_name)
-            .copied()
-            .unwrap_or(PyVal::NONE)
-    });
+    let val = with_rt(|rt| rt.exc_classes.get(exc_name).copied().unwrap_or(PyVal::NONE));
     inc_ref(val);
     let boxed = Box::new(PycBoxedObj {
         base: PycPyObject {
@@ -351,15 +343,16 @@ impl Drop for CustomCInstHandle {
 }
 
 fn extract_custom_inst_ptr(v: PyVal) -> Option<usize> {
-    with_rt(|rt| {
+    with_rt(|_rt| {
         let id = v.as_obj()?;
-        match rt.get(id) {
-            Some(PycObj::NativeObj { payload, .. }) => Arc::clone(&payload.0)
+        (pyc_rt::arena::with_obj(id, |__o| match __o {
+            PycObj::NativeObj { payload, .. } => Arc::clone(&payload.0)
                 .downcast::<CustomCInstHandle>()
                 .ok()
                 .map(|h| h.ptr),
             _ => None,
-        }
+        }))
+        .flatten()
     })
 }
 
@@ -437,13 +430,13 @@ fn invoke_c_method(
             unsafe { pyc_Py_DecRef(a_ptr) };
             r
         } else {
-            let tup_val = with_rt_mut(|rt| rt.alloc(PycObj::Tuple(args.to_vec())));
+            let tup_val = pyc_rt::heap::alloc(PycObj::Tuple(args.to_vec()));
             let tup_ptr = box_pyval(tup_val);
             let r = if (flags & METH_KEYWORDS) != 0 {
                 let kw_ptr = if kw.is_empty() {
                     std::ptr::null_mut()
                 } else {
-                    let dv = with_rt_mut(|rt| rt.make_str_dict(kw));
+                    let dv = pyc_rt::heap::make_str_dict(kw);
                     box_pyval(dv)
                 };
                 let f: PyCFunctionWithKw = unsafe { std::mem::transmute(meth_addr) };
@@ -462,7 +455,10 @@ fn invoke_c_method(
 
         if res_ptr.is_null() {
             if !ops::has_exc() {
-                return with_rt_mut(|rt| rt.raise_msg("SystemError", "C function returned NULL without exception"));
+                return pyc_rt::heap::raise_msg(
+                    "SystemError",
+                    "C function returned NULL without exception",
+                );
             }
             return PyVal::NONE;
         }
@@ -482,12 +478,12 @@ fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
     let call_fn = make_fn("__call__", move |args, kw| {
         with_capi_frame(|| {
             let ty_ptr = ty_addr as *mut PycPyTypeObject;
-            let tup_val = with_rt_mut(|rt| rt.alloc(PycObj::Tuple(args.to_vec())));
+            let tup_val = pyc_rt::heap::alloc(PycObj::Tuple(args.to_vec()));
             let tup_ptr = box_pyval(tup_val);
             let kw_ptr = if kw.is_empty() {
                 std::ptr::null_mut()
             } else {
-                let dv = with_rt_mut(|rt| rt.make_str_dict(kw));
+                let dv = pyc_rt::heap::make_str_dict(kw);
                 box_pyval(dv)
             };
 
@@ -662,7 +658,7 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                     make_fn("__len__", move |_, _| {
                         let f: LenFunc = unsafe { std::mem::transmute(fa) };
                         let n = unsafe { f(addr as *mut PycPyObject) };
-                        with_rt_mut(|rt| rt.make_int(n as i64))
+                        pyc_rt::heap::make_int(n as i64)
                     }),
                 ));
             }
@@ -671,8 +667,11 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                 attrs.push((
                     "__getitem__".to_owned(),
                     make_fn("__getitem__", move |args, _| {
-                        let Some(idx) = args.first().and_then(|&x| with_rt(|rt| rt.as_i64(x))) else {
-                            return with_rt_mut(|rt| rt.raise_msg("TypeError", "sequence index must be int"));
+                        let Some(idx) = args.first().and_then(|&x| pyc_rt::heap::as_i64(x)) else {
+                            return pyc_rt::heap::raise_msg(
+                                "TypeError",
+                                "sequence index must be int",
+                            );
                         };
                         with_capi_frame(|| {
                             let f: SsizeArgFunc = unsafe { std::mem::transmute(fa) };
@@ -694,7 +693,7 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                     make_fn("__len__", move |_, _| {
                         let f: LenFunc = unsafe { std::mem::transmute(fa) };
                         let n = unsafe { f(addr as *mut PycPyObject) };
-                        with_rt_mut(|rt| rt.make_int(n as i64))
+                        pyc_rt::heap::make_int(n as i64)
                     }),
                 ));
             }
@@ -944,7 +943,9 @@ pub unsafe extern "C" fn pyc_PyType_GenericAlloc(
         return std::ptr::null_mut();
     }
     let size = unsafe {
-        (*ty).tp_basicsize.max(std::mem::size_of::<PycPyObject>() as isize)
+        (*ty)
+            .tp_basicsize
+            .max(std::mem::size_of::<PycPyObject>() as isize)
             + nitems.max(0) * (*ty).tp_itemsize.max(0)
     } as usize;
     let mem = unsafe { calloc(1, size) } as *mut PycPyObject;
@@ -984,7 +985,7 @@ pub unsafe extern "C" fn pyc_PyModule_Create2(
             .into_owned()
     };
 
-    let name_val = with_rt_mut(|rt| rt.make_str(name.clone()));
+    let name_val = pyc_rt::heap::make_str(name.clone());
     inc_ref(name_val);
     let mut attrs: Vec<(String, PyVal)> = vec![("__name__".to_owned(), name_val)];
     let mod_val = with_rt_mut(|rt| {
@@ -1015,13 +1016,13 @@ pub unsafe extern "C" fn pyc_PyModule_Create2(
         mp = unsafe { mp.add(1) };
     }
 
-    with_rt_mut(|rt| {
-        if let Some(id) = mod_val.as_obj()
-            && let Some(PycObj::Module { attrs: ma, .. }) = rt.get_mut(id)
-        {
-            *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
-        }
-    });
+    if let Some(id) = mod_val.as_obj() {
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PycObj::Module { attrs: ma, .. } = o {
+                *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
+            }
+        });
+    }
     mod_ptr
 }
 
@@ -1037,14 +1038,16 @@ pub unsafe extern "C" fn pyc_PyModule_AddObject(
     let mval = unsafe { ptr_to_pyval_borrowed(m) };
     let vval = unsafe { ptr_to_pyval_owned(val) };
     inc_ref(vval);
-    let k = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
-    with_rt_mut(|rt| {
-        if let Some(id) = mval.as_obj()
-            && let Some(PycObj::Module { attrs, .. }) = rt.get_mut(id)
-        {
-            let _ = attrs.set(k, vval);
-        }
-    });
+    let k = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
+    if let Some(id) = mval.as_obj() {
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PycObj::Module { attrs, .. } = o {
+                let _ = attrs.set(k, vval);
+            }
+        });
+    }
     0
 }
 
@@ -1070,20 +1073,20 @@ pub unsafe extern "C" fn pyc_PyModule_AddStringConstant(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_PyLong_FromLong(v: c_long) -> *mut PycPyObject {
-    let pv = with_rt_mut(|rt| rt.make_int(v));
+    let pv = pyc_rt::heap::make_int(v);
     box_pyval(pv)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_PyLong_FromLongLong(v: c_longlong) -> *mut PycPyObject {
-    let pv = with_rt_mut(|rt| rt.make_int(v));
+    let pv = pyc_rt::heap::make_int(v);
     box_pyval(pv)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyLong_AsLongLong(o: *mut PycPyObject) -> c_longlong {
     let pv = unsafe { ptr_to_pyval_borrowed(o) };
-    if let Some(n) = with_rt(|rt| rt.as_i64(pv)) {
+    if let Some(n) = pyc_rt::heap::as_i64(pv) {
         return n;
     }
     with_rt_mut(|rt| {
@@ -1108,7 +1111,7 @@ pub unsafe extern "C" fn pyc_PyFloat_AsDouble(o: *mut PycPyObject) -> c_double {
     if let Some(f) = pv.as_float() {
         return f;
     }
-    if let Some(i) = with_rt(|rt| rt.as_i64(pv)) {
+    if let Some(i) = pyc_rt::heap::as_i64(pv) {
         return i as f64;
     }
     with_rt_mut(|rt| {
@@ -1128,7 +1131,7 @@ pub unsafe extern "C" fn pyc_PyUnicode_FromString(s: *const c_char) -> *mut PycP
         return pyc_Py_None();
     }
     let txt = unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
-    let pv = with_rt_mut(|rt| rt.make_str(txt));
+    let pv = pyc_rt::heap::make_str(txt);
     box_pyval(pv)
 }
 
@@ -1138,12 +1141,12 @@ pub unsafe extern "C" fn pyc_PyUnicode_FromStringAndSize(
     len: isize,
 ) -> *mut PycPyObject {
     if s.is_null() || len <= 0 {
-        let pv = with_rt_mut(|rt| rt.make_str(String::new()));
+        let pv = pyc_rt::heap::make_str(String::new());
         return box_pyval(pv);
     }
     let slice = unsafe { std::slice::from_raw_parts(s.cast::<u8>(), len as usize) };
     let txt = String::from_utf8_lossy(slice).into_owned();
-    let pv = with_rt_mut(|rt| rt.make_str(txt));
+    let pv = pyc_rt::heap::make_str(txt);
     box_pyval(pv)
 }
 
@@ -1167,10 +1170,13 @@ pub unsafe extern "C" fn pyc_PyUnicode_AsUTF8AndSize(
     let bx = unsafe { &mut *(o as *mut PycBoxedObj) };
     if bx.cstr_cache.is_null() {
         let pv = PyVal::from_bits(bx.val_bits);
-        let maybe_s = with_rt(|rt| {
-            pv.as_obj().and_then(|id| match rt.get(id) {
-                Some(PycObj::Str(s)) => Some(s.to_owned_string()),
-                _ => None,
+        let maybe_s = with_rt(|_rt| {
+            pv.as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Str(s) => Some(s.to_owned_string()),
+                    _ => None,
+                }))
+                .flatten()
             })
         });
         let Some(s) = maybe_s else {
@@ -1208,7 +1214,7 @@ pub unsafe extern "C" fn pyc_PyBytes_FromStringAndSize(
     } else {
         unsafe { std::slice::from_raw_parts(s.cast::<u8>(), len as usize) }.to_vec()
     };
-    let pv = with_rt_mut(|rt| rt.alloc(PycObj::Bytes(bytes)));
+    let pv = pyc_rt::heap::alloc(PycObj::Bytes(bytes));
     box_pyval(pv)
 }
 
@@ -1227,10 +1233,13 @@ pub unsafe extern "C" fn pyc_PyBytes_AsStringAndSize(
     let bx = unsafe { &mut *(o as *mut PycBoxedObj) };
     if bx.cstr_cache.is_null() {
         let pv = PyVal::from_bits(bx.val_bits);
-        let maybe_b = with_rt(|rt| {
-            pv.as_obj().and_then(|id| match rt.get(id) {
-                Some(PycObj::Bytes(b)) => Some(b.clone()),
-                _ => None,
+        let maybe_b = with_rt(|_rt| {
+            pv.as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
         });
         let Some(mut b) = maybe_b else {
@@ -1258,18 +1267,21 @@ pub unsafe extern "C" fn pyc_PyBytes_AsStringAndSize(
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_PyList_New(len: isize) -> *mut PycPyObject {
     let n = len.max(0) as usize;
-    let pv = with_rt_mut(|rt| rt.make_list(vec![PyVal::NONE; n]));
+    let pv = pyc_rt::heap::make_list(vec![PyVal::NONE; n]);
     box_pyval(pv)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyList_Size(lst: *mut PycPyObject) -> isize {
     let pv = unsafe { ptr_to_pyval_borrowed(lst) };
-    with_rt(|rt| {
+    with_rt(|_rt| {
         pv.as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PycObj::List(xs)) => Some(xs.len() as isize),
-                _ => None,
+            .and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::List(xs) => Some(xs.len() as isize),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or(-1)
     })
@@ -1300,7 +1312,7 @@ pub unsafe extern "C" fn pyc_PyList_SetItem(
     let iv = unsafe { ptr_to_pyval_owned(item) };
     let (ok, old) = with_rt_mut(|rt| {
         if let Some(id) = pv.as_obj()
-            && let Some(PycObj::List(xs)) = rt.get(id)
+            && let Some(PycObj::List(xs)) = &pyc_rt::arena::snap(id)
             && idx >= 0
             && (idx as usize) < xs.len()
         {
@@ -1316,15 +1328,12 @@ pub unsafe extern "C" fn pyc_PyList_SetItem(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyc_PyList_Append(
-    lst: *mut PycPyObject,
-    item: *mut PycPyObject,
-) -> c_int {
+pub unsafe extern "C" fn pyc_PyList_Append(lst: *mut PycPyObject, item: *mut PycPyObject) -> c_int {
     let pv = unsafe { ptr_to_pyval_borrowed(lst) };
     let iv = unsafe { ptr_to_pyval_borrowed(item) };
     with_rt_mut(|rt| {
         if let Some(id) = pv.as_obj()
-            && matches!(rt.get(id), Some(PycObj::List(_)))
+            && pyc_rt::arena::with_obj(id, |o| matches!(o, PycObj::List(_))).unwrap_or(false)
         {
             rt.list_push(id, iv);
             return 0;
@@ -1336,18 +1345,21 @@ pub unsafe extern "C" fn pyc_PyList_Append(
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_PyTuple_New(len: isize) -> *mut PycPyObject {
     let n = len.max(0) as usize;
-    let pv = with_rt_mut(|rt| rt.alloc(PycObj::Tuple(vec![PyVal::NONE; n])));
+    let pv = pyc_rt::heap::alloc(PycObj::Tuple(vec![PyVal::NONE; n]));
     box_pyval(pv)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyTuple_Size(tup: *mut PycPyObject) -> isize {
     let pv = unsafe { ptr_to_pyval_borrowed(tup) };
-    with_rt(|rt| {
+    with_rt(|_rt| {
         pv.as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PycObj::Tuple(xs)) => Some(xs.len() as isize),
-                _ => None,
+            .and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Tuple(xs) => Some(xs.len() as isize),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or(-1)
     })
@@ -1359,10 +1371,15 @@ pub unsafe extern "C" fn pyc_PyTuple_GetItem(
     idx: isize,
 ) -> *mut PycPyObject {
     let pv = unsafe { ptr_to_pyval_borrowed(tup) };
-    let item = with_rt(|rt| {
-        pv.as_obj().and_then(|id| match rt.get(id) {
-            Some(PycObj::Tuple(xs)) if idx >= 0 && (idx as usize) < xs.len() => Some(xs[idx as usize]),
-            _ => None,
+    let item = with_rt(|_rt| {
+        pv.as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PycObj::Tuple(xs) if idx >= 0 && (idx as usize) < xs.len() => {
+                    Some(xs[idx as usize])
+                }
+                _ => None,
+            }))
+            .flatten()
         })
     });
     match item {
@@ -1379,22 +1396,41 @@ pub unsafe extern "C" fn pyc_PyTuple_SetItem(
 ) -> c_int {
     let pv = unsafe { ptr_to_pyval_borrowed(tup) };
     let iv = unsafe { ptr_to_pyval_owned(item) };
-    with_rt_mut(|rt| {
-        if let Some(id) = pv.as_obj()
-            && let Some(PycObj::Tuple(xs)) = rt.get_mut(id)
-            && idx >= 0
-            && (idx as usize) < xs.len()
-        {
-            xs[idx as usize] = iv;
-            return 0;
-        }
-        -1
+    // Tuples are immutable arena objects (lock-free reads), so `PyTuple_SetItem` on a freshly
+    // created tuple rebuilds the tuple and rebinds the boxed handle's value bits in place.
+    let Some(id) = pv.as_obj() else {
+        return -1;
+    };
+    let Some(mut xs) = pyc_rt::arena::with_obj(id, |o| match o {
+        PycObj::Tuple(xs) => Some(xs.clone()),
+        _ => None,
     })
+    .flatten() else {
+        return -1;
+    };
+    if idx < 0 || (idx as usize) >= xs.len() {
+        return -1;
+    }
+    xs[idx as usize] = iv;
+    let new_tup = pyc_rt::heap::alloc(PycObj::Tuple(xs));
+    // The tuple now owns its own reference to `iv`; release the stolen reference we held.
+    dec_ref(iv);
+    inc_ref(new_tup);
+    let addr = tup as usize;
+    let is_boxed = registry().lock().is_ok_and(|r| r.boxed.contains(&addr));
+    if is_boxed {
+        unsafe { (*(tup as *mut PycBoxedObj)).val_bits = new_tup.to_bits() };
+        dec_ref(pv);
+        0
+    } else {
+        dec_ref(new_tup);
+        -1
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_PyDict_New() -> *mut PycPyObject {
-    let pv = with_rt_mut(|rt| rt.make_dict_empty());
+    let pv = pyc_rt::heap::make_dict_empty();
     box_pyval(pv)
 }
 
@@ -1410,8 +1446,10 @@ pub unsafe extern "C" fn pyc_PyDict_SetItemString(
     let dv = unsafe { ptr_to_pyval_borrowed(d) };
     let vv = unsafe { ptr_to_pyval_borrowed(val) };
     inc_ref(vv);
-    let ks = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
-    let kv = with_rt_mut(|rt| rt.make_str(ks));
+    let ks = unsafe { CStr::from_ptr(key) }
+        .to_string_lossy()
+        .into_owned();
+    let kv = pyc_rt::heap::make_str(ks);
     ops::py_setitem(dv, kv, vv);
     0
 }
@@ -1426,11 +1464,12 @@ pub unsafe extern "C" fn pyc_PyDict_GetItemString(
     }
     let dv = unsafe { ptr_to_pyval_borrowed(d) };
     let ks = unsafe { CStr::from_ptr(key) }.to_string_lossy();
-    let found = with_rt(|rt| {
-        dv.as_obj().and_then(|id| match rt.get(id) {
-            Some(PycObj::Dict(dict)) => dict.get_str(rt, ks.as_ref()),
+    let found = dv.as_obj().and_then(|id| {
+        pyc_rt::arena::with_obj(id, |o| match o {
+            PycObj::Dict(dict) => dict.get_str(ks.as_ref()),
             _ => None,
         })
+        .flatten()
     });
     match found {
         Some(v) => make_borrowed(v),
@@ -1441,11 +1480,14 @@ pub unsafe extern "C" fn pyc_PyDict_GetItemString(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyDict_Size(d: *mut PycPyObject) -> isize {
     let dv = unsafe { ptr_to_pyval_borrowed(d) };
-    with_rt(|rt| {
+    with_rt(|_rt| {
         dv.as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PycObj::Dict(dict)) => Some(dict.len() as isize),
-                _ => None,
+            .and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Dict(dict) => Some(dict.len() as isize),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or(-1)
     })
@@ -1466,26 +1508,27 @@ pub unsafe extern "C" fn pyc_PyObject_Call(
             let Some(id) = av.as_obj() else {
                 return Vec::new();
             };
-            if matches!(rt.get(id), Some(PycObj::List(_))) {
+            if pyc_rt::arena::with_obj(id, |o| matches!(o, PycObj::List(_))).unwrap_or(false) {
                 return rt.list_to_vals(id).unwrap_or_default();
             }
-            match rt.get(id) {
-                Some(PycObj::Tuple(xs)) => xs.clone(),
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PycObj::Tuple(xs) => xs.clone(),
                 _ => Vec::new(),
-            }
+            }))
+            .unwrap_or(Vec::new())
         })
     };
     let kws: Vec<(String, PyVal)> = if kw.is_null() {
         Vec::new()
     } else {
         let kv = unsafe { ptr_to_pyval_borrowed(kw) };
-        with_rt(|rt| {
+        with_rt(|_rt| {
             kv.as_obj()
-                .and_then(|id| match rt.get(id) {
+                .and_then(|id| match &pyc_rt::arena::snap(id) {
                     Some(PycObj::Dict(dict)) => Some(
                         dict.iter_pairs()
                             .filter_map(|(k, v)| {
-                                k.as_obj().and_then(|kid| match rt.get(kid) {
+                                k.as_obj().and_then(|kid| match &pyc_rt::arena::snap(kid) {
                                     Some(PycObj::Str(s)) => Some((s.to_owned_string(), v)),
                                     _ => None,
                                 })
@@ -1541,7 +1584,7 @@ pub unsafe extern "C" fn pyc_PyObject_SetAttrString(
 pub unsafe extern "C" fn pyc_PyObject_Str(o: *mut PycPyObject) -> *mut PycPyObject {
     let ov = unsafe { ptr_to_pyval_borrowed(o) };
     let s = fmt::py_str(ov);
-    let pv = with_rt_mut(|rt| rt.make_str(s));
+    let pv = pyc_rt::heap::make_str(s);
     box_pyval(pv)
 }
 
@@ -1549,7 +1592,7 @@ pub unsafe extern "C" fn pyc_PyObject_Str(o: *mut PycPyObject) -> *mut PycPyObje
 pub unsafe extern "C" fn pyc_PyObject_Repr(o: *mut PycPyObject) -> *mut PycPyObject {
     let ov = unsafe { ptr_to_pyval_borrowed(o) };
     let s = fmt::py_repr(ov);
-    let pv = with_rt_mut(|rt| rt.make_str(s));
+    let pv = pyc_rt::heap::make_str(s);
     box_pyval(pv)
 }
 
@@ -1639,23 +1682,25 @@ pub unsafe extern "C" fn pyc_PyBuffer_Release(view: *mut PycPyBuffer) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyc_PyErr_SetString(
-    exc_type: *mut PycPyObject,
-    msg: *const c_char,
-) {
+pub unsafe extern "C" fn pyc_PyErr_SetString(exc_type: *mut PycPyObject, msg: *const c_char) {
     let ev = unsafe { ptr_to_pyval_borrowed(exc_type) };
-    let ename = with_rt(|rt| {
+    let ename = with_rt(|_rt| {
         ev.as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PycObj::Class(c)) => Some(c.name.clone()),
-                _ => None,
+            .and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Class(c) => Some(c.name.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or_else(|| "RuntimeError".to_owned())
     });
     let txt = if msg.is_null() {
         String::new()
     } else {
-        unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned()
     };
     with_rt_mut(|rt| {
         let _ = rt.raise_msg(&ename, txt);
@@ -1799,11 +1844,11 @@ fn hpy_owned(v: PyVal) -> HPy {
 }
 
 unsafe extern "C" fn hpy_long_from_ll(_ctx: *mut HPyContext, v: c_longlong) -> HPy {
-    hpy_owned(with_rt_mut(|rt| rt.make_int(v)))
+    hpy_owned(pyc_rt::heap::make_int(v))
 }
 
 unsafe extern "C" fn hpy_long_as_ll(_ctx: *mut HPyContext, h: HPy) -> c_longlong {
-    if let Some(n) = with_rt(|rt| rt.as_i64(h.to_val())) {
+    if let Some(n) = pyc_rt::heap::as_i64(h.to_val()) {
         return n;
     }
     with_rt_mut(|rt| {
@@ -1821,7 +1866,7 @@ unsafe extern "C" fn hpy_float_as_f64(_ctx: *mut HPyContext, h: HPy) -> c_double
     if let Some(f) = v.as_float() {
         return f;
     }
-    if let Some(i) = with_rt(|rt| rt.as_i64(v)) {
+    if let Some(i) = pyc_rt::heap::as_i64(v) {
         return i as f64;
     }
     with_rt_mut(|rt| {
@@ -1836,7 +1881,7 @@ unsafe extern "C" fn hpy_unicode_from_str(_ctx: *mut HPyContext, s: *const c_cha
     } else {
         unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
     };
-    hpy_owned(with_rt_mut(|rt| rt.make_str(txt)))
+    hpy_owned(pyc_rt::heap::make_str(txt))
 }
 
 unsafe extern "C" fn hpy_unicode_as_utf8(
@@ -1844,10 +1889,13 @@ unsafe extern "C" fn hpy_unicode_as_utf8(
     h: HPy,
     size: *mut isize,
 ) -> *const c_char {
-    let maybe = with_rt(|rt| {
-        h.to_val().as_obj().and_then(|id| match rt.get(id) {
-            Some(PycObj::Str(s)) => Some(s.to_owned_string()),
-            _ => None,
+    let maybe = with_rt(|_rt| {
+        h.to_val().as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PycObj::Str(s) => Some(s.to_owned_string()),
+                _ => None,
+            }))
+            .flatten()
         })
     });
     let Some(s) = maybe else {
@@ -1877,14 +1925,17 @@ unsafe extern "C" fn hpy_bytes_from_str(
     } else {
         unsafe { std::slice::from_raw_parts(v.cast::<u8>(), len as usize) }.to_vec()
     };
-    hpy_owned(with_rt_mut(|rt| rt.alloc(PycObj::Bytes(bs))))
+    hpy_owned(pyc_rt::heap::alloc(PycObj::Bytes(bs)))
 }
 
 unsafe extern "C" fn hpy_bytes_as_str(_ctx: *mut HPyContext, h: HPy) -> *const c_char {
-    let maybe = with_rt(|rt| {
-        h.to_val().as_obj().and_then(|id| match rt.get(id) {
-            Some(PycObj::Bytes(b)) => Some(b.clone()),
-            _ => None,
+    let maybe = with_rt(|_rt| {
+        h.to_val().as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PycObj::Bytes(b) => Some(b.clone()),
+                _ => None,
+            }))
+            .flatten()
         })
     });
     let Some(b) = maybe else {
@@ -1899,12 +1950,15 @@ unsafe extern "C" fn hpy_bytes_as_str(_ctx: *mut HPyContext, h: HPy) -> *const c
 }
 
 unsafe extern "C" fn hpy_bytes_size(_ctx: *mut HPyContext, h: HPy) -> isize {
-    with_rt(|rt| {
+    with_rt(|_rt| {
         h.to_val()
             .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PycObj::Bytes(b)) => Some(b.len() as isize),
-                _ => None,
+            .and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Bytes(b) => Some(b.len() as isize),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or(-1)
     })
@@ -1912,14 +1966,14 @@ unsafe extern "C" fn hpy_bytes_size(_ctx: *mut HPyContext, h: HPy) -> isize {
 
 unsafe extern "C" fn hpy_list_new(_ctx: *mut HPyContext, len: isize) -> HPy {
     let n = len.max(0) as usize;
-    hpy_owned(with_rt_mut(|rt| rt.make_list(vec![PyVal::NONE; n])))
+    hpy_owned(pyc_rt::heap::make_list(vec![PyVal::NONE; n]))
 }
 
 unsafe extern "C" fn hpy_list_append(_ctx: *mut HPyContext, list: HPy, item: HPy) -> c_int {
     let iv = item.to_val();
     with_rt_mut(|rt| {
         if let Some(id) = list.to_val().as_obj()
-            && matches!(rt.get(id), Some(PycObj::List(_)))
+            && pyc_rt::arena::with_obj(id, |o| matches!(o, PycObj::List(_))).unwrap_or(false)
         {
             rt.list_push(id, iv);
             return 0;
@@ -1943,11 +1997,11 @@ unsafe extern "C" fn hpy_tuple_from_array(
             vals.push(v);
         }
     }
-    hpy_owned(with_rt_mut(|rt| rt.alloc(PycObj::Tuple(vals))))
+    hpy_owned(pyc_rt::heap::alloc(PycObj::Tuple(vals)))
 }
 
 unsafe extern "C" fn hpy_dict_new(_ctx: *mut HPyContext) -> HPy {
-    hpy_owned(with_rt_mut(|rt| rt.make_dict_empty()))
+    hpy_owned(pyc_rt::heap::make_dict_empty())
 }
 
 unsafe extern "C" fn hpy_length(_ctx: *mut HPyContext, h: HPy) -> isize {
@@ -1960,13 +2014,21 @@ unsafe extern "C" fn hpy_length(_ctx: *mut HPyContext, h: HPy) -> isize {
 
 unsafe extern "C" fn hpy_getitem(_ctx: *mut HPyContext, obj: HPy, key: HPy) -> HPy {
     let res = ops::py_getitem(obj.to_val(), key.to_val());
-    if ops::has_exc() { HPy::NULL } else { hpy_owned(res) }
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        hpy_owned(res)
+    }
 }
 
 unsafe extern "C" fn hpy_getitem_i(_ctx: *mut HPyContext, obj: HPy, idx: isize) -> HPy {
-    let k = with_rt_mut(|rt| rt.make_int(idx as i64));
+    let k = pyc_rt::heap::make_int(idx as i64);
     let res = ops::py_getitem(obj.to_val(), k);
-    if ops::has_exc() { HPy::NULL } else { hpy_owned(res) }
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        hpy_owned(res)
+    }
 }
 
 unsafe extern "C" fn hpy_setitem(_ctx: *mut HPyContext, obj: HPy, key: HPy, val: HPy) -> c_int {
@@ -1983,25 +2045,39 @@ unsafe extern "C" fn hpy_setitem_s(
     if key.is_null() {
         return -1;
     }
-    let ks = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
-    let kv = with_rt_mut(|rt| rt.make_str(ks));
+    let ks = unsafe { CStr::from_ptr(key) }
+        .to_string_lossy()
+        .into_owned();
+    let kv = pyc_rt::heap::make_str(ks);
     ops::py_setitem(obj.to_val(), kv, val.to_val());
     if ops::has_exc() { -1 } else { 0 }
 }
 
 unsafe extern "C" fn hpy_add(_ctx: *mut HPyContext, a: HPy, b: HPy) -> HPy {
     let res = ops::py_binop(0, a.to_val(), b.to_val());
-    if ops::has_exc() { HPy::NULL } else { HPy::from_val(res) }
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        HPy::from_val(res)
+    }
 }
 
 unsafe extern "C" fn hpy_sub(_ctx: *mut HPyContext, a: HPy, b: HPy) -> HPy {
     let res = ops::py_binop(1, a.to_val(), b.to_val());
-    if ops::has_exc() { HPy::NULL } else { HPy::from_val(res) }
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        HPy::from_val(res)
+    }
 }
 
 unsafe extern "C" fn hpy_mul(_ctx: *mut HPyContext, a: HPy, b: HPy) -> HPy {
     let res = ops::py_binop(2, a.to_val(), b.to_val());
-    if ops::has_exc() { HPy::NULL } else { HPy::from_val(res) }
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        HPy::from_val(res)
+    }
 }
 
 unsafe extern "C" fn hpy_call_tuple_dict(
@@ -2017,26 +2093,27 @@ unsafe extern "C" fn hpy_call_tuple_dict(
             let Some(id) = args.to_val().as_obj() else {
                 return Vec::new();
             };
-            if matches!(rt.get(id), Some(PycObj::List(_))) {
+            if pyc_rt::arena::with_obj(id, |o| matches!(o, PycObj::List(_))).unwrap_or(false) {
                 return rt.list_to_vals(id).unwrap_or_default();
             }
-            match rt.get(id) {
-                Some(PycObj::Tuple(xs)) => xs.clone(),
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PycObj::Tuple(xs) => xs.clone(),
                 _ => Vec::new(),
-            }
+            }))
+            .unwrap_or(Vec::new())
         })
     };
     let kws: Vec<(String, PyVal)> = if kw.i == 0 {
         Vec::new()
     } else {
-        with_rt(|rt| {
+        with_rt(|_rt| {
             kw.to_val()
                 .as_obj()
-                .and_then(|id| match rt.get(id) {
+                .and_then(|id| match &pyc_rt::arena::snap(id) {
                     Some(PycObj::Dict(dict)) => Some(
                         dict.iter_pairs()
                             .filter_map(|(k, v)| {
-                                k.as_obj().and_then(|kid| match rt.get(kid) {
+                                k.as_obj().and_then(|kid| match &pyc_rt::arena::snap(kid) {
                                     Some(PycObj::Str(s)) => Some((s.to_owned_string(), v)),
                                     _ => None,
                                 })
@@ -2049,24 +2126,33 @@ unsafe extern "C" fn hpy_call_tuple_dict(
         })
     };
     let res = ops::call_value(callable.to_val(), &pos, &kws);
-    if ops::has_exc() { HPy::NULL } else { HPy::from_val(res) }
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        HPy::from_val(res)
+    }
 }
 
 unsafe extern "C" fn hpy_err_set_string(_ctx: *mut HPyContext, exc_type: HPy, msg: *const c_char) {
-    let ename = with_rt(|rt| {
+    let ename = with_rt(|_rt| {
         exc_type
             .to_val()
             .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PycObj::Class(c)) => Some(c.name.clone()),
-                _ => None,
+            .and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PycObj::Class(c) => Some(c.name.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or_else(|| "RuntimeError".to_owned())
     });
     let txt = if msg.is_null() {
         String::new()
     } else {
-        unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned()
     };
     with_rt_mut(|rt| {
         let _ = rt.raise_msg(&ename, txt);
@@ -2103,15 +2189,14 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
     let self_h = HPy::from_val(mod_val);
     let ctx_addr = ctx as usize;
 
-    let mut attrs = vec![(
-        "__name__".to_owned(),
-        with_rt_mut(|rt| rt.make_str(name)),
-    )];
+    let mut attrs = vec![("__name__".to_owned(), pyc_rt::heap::make_str(name))];
 
     let mut dp = unsafe { (*def).defines };
     while !dp.is_null() && unsafe { !(*dp).is_null() } {
         let d = unsafe { *dp };
-        if unsafe { (*d).kind } == 1 && unsafe { !(*d).meth.name.is_null() && !(*d).meth.impl_fn.is_null() } {
+        if unsafe { (*d).kind } == 1
+            && unsafe { !(*d).meth.name.is_null() && !(*d).meth.impl_fn.is_null() }
+        {
             let mname = unsafe { CStr::from_ptr((*d).meth.name) }
                 .to_string_lossy()
                 .into_owned();
@@ -2138,13 +2223,13 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
                         let mut hargs: Vec<HPy> = args.iter().map(|&v| HPy::from_val(v)).collect();
                         let mut knames = Vec::with_capacity(kw.len());
                         for (k, v) in kw {
-                            knames.push(with_rt_mut(|rt| rt.make_str(k.clone())));
+                            knames.push(pyc_rt::heap::make_str(k.clone()));
                             hargs.push(HPy::from_val(*v));
                         }
                         let kwtup = if knames.is_empty() {
                             HPy::NULL
                         } else {
-                            HPy::from_val(with_rt_mut(|rt| rt.alloc(PycObj::Tuple(knames))))
+                            HPy::from_val(pyc_rt::heap::alloc(PycObj::Tuple(knames)))
                         };
                         let func: HPyFuncKeywords = unsafe { std::mem::transmute(impl_addr) };
                         unsafe { func(cptr, self_h, hargs.as_ptr(), args.len(), kwtup) }
@@ -2162,13 +2247,13 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
         dp = unsafe { dp.add(1) };
     }
 
-    with_rt_mut(|rt| {
-        if let Some(id) = mod_val.as_obj()
-            && let Some(PycObj::Module { attrs: ma, .. }) = rt.get_mut(id)
-        {
-            *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
-        }
-    });
+    if let Some(id) = mod_val.as_obj() {
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PycObj::Module { attrs: ma, .. } = o {
+                *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
+            }
+        });
+    }
     self_h
 }
 
@@ -2236,9 +2321,12 @@ fn collect_search_dirs() -> Vec<PathBuf> {
             .get("sys")
             .copied()
             .and_then(PyVal::as_obj)
-            .and_then(|sid| match rt.get(sid) {
-                Some(PycObj::Module { attrs, .. }) => attrs.get("path"),
-                _ => None,
+            .and_then(|sid| {
+                (pyc_rt::arena::with_obj(sid, |__o| match __o {
+                    PycObj::Module { attrs, .. } => attrs.get("path"),
+                    _ => None,
+                }))
+                .flatten()
             })
             .and_then(PyVal::as_obj);
         if let Some(pid) = pid
@@ -2247,9 +2335,12 @@ fn collect_search_dirs() -> Vec<PathBuf> {
             return xs
                 .iter()
                 .filter_map(|&v| {
-                    v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PycObj::Str(s)) => Some(s.to_owned_string()),
-                        _ => None,
+                    v.as_obj().and_then(|id| {
+                        (pyc_rt::arena::with_obj(id, |__o| match __o {
+                            PycObj::Str(s) => Some(s.to_owned_string()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                 })
                 .collect();

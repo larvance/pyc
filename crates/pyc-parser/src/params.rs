@@ -259,64 +259,65 @@ impl Parser<'_> {
 
         // Duplicate parameter names are accepted by CPython `ast.parse` and rejected by `compile()`.
         if self.options.validation == pyc_source::ValidationLevel::CompileStrict {
-        let total = args.posonlyargs.len()
-            + args.args.len()
-            + usize::from(args.vararg.is_some())
-            + args.kwonlyargs.len()
-            + usize::from(args.kwarg.is_some());
-        if total > 1 {
-            if total <= 12 {
-                let mut seen: [pyc_source::SymbolId; 12] = [args
-                    .posonlyargs
-                    .first()
-                    .or_else(|| args.args.first())
-                    .or(args.vararg.as_deref())
-                    .or_else(|| args.kwonlyargs.first())
-                    .or(args.kwarg.as_deref())
-                    .map(|a| a.arg)
-                    .unwrap_or_else(|| self.interner.intern("")); 12];
-                let mut count = 0usize;
-                let iter = args
-                    .posonlyargs
-                    .iter()
-                    .chain(args.args.iter())
-                    .chain(args.vararg.iter().map(AsRef::as_ref))
-                    .chain(args.kwonlyargs.iter())
-                    .chain(args.kwarg.iter().map(AsRef::as_ref));
-                for a in iter {
-                    if seen[..count].contains(&a.arg) {
-                        let name = self.interner.resolve(a.arg).to_owned();
-                        self.error(
-                            DiagnosticCode::SyntaxError,
-                            format!("duplicate argument '{name}' in function definition"),
-                            a.range,
-                        );
-                    } else if count < 12 {
-                        seen[count] = a.arg;
-                        count += 1;
+            let total = args.posonlyargs.len()
+                + args.args.len()
+                + usize::from(args.vararg.is_some())
+                + args.kwonlyargs.len()
+                + usize::from(args.kwarg.is_some());
+            if total > 1 {
+                if total <= 12 {
+                    let mut seen: [pyc_source::SymbolId; 12] = [args
+                        .posonlyargs
+                        .first()
+                        .or_else(|| args.args.first())
+                        .or(args.vararg.as_deref())
+                        .or_else(|| args.kwonlyargs.first())
+                        .or(args.kwarg.as_deref())
+                        .map(|a| a.arg)
+                        .unwrap_or_else(|| self.interner.intern(""));
+                        12];
+                    let mut count = 0usize;
+                    let iter = args
+                        .posonlyargs
+                        .iter()
+                        .chain(args.args.iter())
+                        .chain(args.vararg.iter().map(AsRef::as_ref))
+                        .chain(args.kwonlyargs.iter())
+                        .chain(args.kwarg.iter().map(AsRef::as_ref));
+                    for a in iter {
+                        if seen[..count].contains(&a.arg) {
+                            let name = self.interner.resolve(a.arg).to_owned();
+                            self.error(
+                                DiagnosticCode::SyntaxError,
+                                format!("duplicate argument '{name}' in function definition"),
+                                a.range,
+                            );
+                        } else if count < 12 {
+                            seen[count] = a.arg;
+                            count += 1;
+                        }
                     }
-                }
-            } else {
-                let mut seen = rustc_hash::FxHashSet::default();
-                let iter = args
-                    .posonlyargs
-                    .iter()
-                    .chain(args.args.iter())
-                    .chain(args.vararg.iter().map(AsRef::as_ref))
-                    .chain(args.kwonlyargs.iter())
-                    .chain(args.kwarg.iter().map(AsRef::as_ref));
-                for a in iter {
-                    if !seen.insert(a.arg) {
-                        let name = self.interner.resolve(a.arg).to_owned();
-                        self.error(
-                            DiagnosticCode::SyntaxError,
-                            format!("duplicate argument '{name}' in function definition"),
-                            a.range,
-                        );
+                } else {
+                    let mut seen = rustc_hash::FxHashSet::default();
+                    let iter = args
+                        .posonlyargs
+                        .iter()
+                        .chain(args.args.iter())
+                        .chain(args.vararg.iter().map(AsRef::as_ref))
+                        .chain(args.kwonlyargs.iter())
+                        .chain(args.kwarg.iter().map(AsRef::as_ref));
+                    for a in iter {
+                        if !seen.insert(a.arg) {
+                            let name = self.interner.resolve(a.arg).to_owned();
+                            self.error(
+                                DiagnosticCode::SyntaxError,
+                                format!("duplicate argument '{name}' in function definition"),
+                                a.range,
+                            );
+                        }
                     }
                 }
             }
-        }
         }
 
         args

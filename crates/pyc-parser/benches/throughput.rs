@@ -45,7 +45,12 @@ fn bench_single_modules(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("lex", name), &src, |b, s| {
             b.iter(|| {
-                let res = tokenize(black_box(s.as_str()), PythonVersion::Py314, ParseMode::Exec, false);
+                let res = tokenize(
+                    black_box(s.as_str()),
+                    PythonVersion::Py314,
+                    ParseMode::Exec,
+                    false,
+                );
                 black_box(res.tokens.len())
             });
         });
@@ -92,7 +97,12 @@ fn bench_full_stdlib(c: &mut Criterion) {
         b.iter(|| {
             let mut toks = 0usize;
             for src in &sources {
-                let res = tokenize(black_box(src.as_str()), PythonVersion::Py314, ParseMode::Exec, false);
+                let res = tokenize(
+                    black_box(src.as_str()),
+                    PythonVersion::Py314,
+                    ParseMode::Exec,
+                    false,
+                );
                 toks += res.tokens.len();
             }
             black_box(toks)

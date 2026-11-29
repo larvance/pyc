@@ -17,7 +17,7 @@ use crate::coro;
 use crate::fmt;
 use crate::heap::{
     CompiledThunk, PyFunc, PyObject, dec_ref, drain_current_temp_frame, frame_enter, frame_exit,
-    inc_ref, init_runtime, register_thunk, store_local_rc, with_rt, with_rt_mut, with_thread,
+    inc_ref, init_runtime, register_thunk, store_local_rc, with_rt_mut, with_thread,
 };
 use crate::object_model;
 use crate::ops;
@@ -97,9 +97,9 @@ pub extern "C" fn pyc_rt_finish() -> i32 {
     let _ = std::io::stderr().flush();
     if ops::has_exc() {
         let exc = ops::get_exc();
-        let (tname, first_arg) = with_rt(|rt| {
+        let (tname, first_arg) = with_rt_mut(|_rt| {
             if let Some(id) = exc.as_obj()
-                && let Some(PyObject::Exception(e)) = rt.get(id)
+                && let Some(PyObject::Exception(e)) = &crate::arena::snap(id)
             {
                 return (e.type_name.clone(), e.args.first().copied());
             }
@@ -110,7 +110,7 @@ pub extern "C" fn pyc_rt_finish() -> i32 {
                 None => 0,
                 Some(v) if v.is_none() => 0,
                 Some(v) => {
-                    if let Some(code) = with_rt(|rt| rt.as_i64(v)) {
+                    if let Some(code) = crate::heap::as_i64(v) {
                         i32::try_from(code).unwrap_or(if code == 0 { 0 } else { 1 })
                     } else {
                         let text = fmt::py_str(v);
@@ -130,7 +130,11 @@ pub extern "C" fn pyc_rt_finish() -> i32 {
             let _ = writeln!(stderr, "Traceback (most recent call last):");
             for f in &frames {
                 let line = f.line.max(1);
-                let _ = writeln!(stderr, "  File \"{}\", line {}, in {}", f.file, line, f.func);
+                let _ = writeln!(
+                    stderr,
+                    "  File \"{}\", line {}, in {}",
+                    f.file, line, f.func
+                );
             }
         }
         if msg.is_empty() {
@@ -152,7 +156,7 @@ pub extern "C" fn pyc_rt_finish() -> i32 {
 pub extern "C" fn pyc_rt_box_int(n: i64) -> u64 {
     match PyVal::try_from_inline_int(n) {
         Some(v) => v.to_bits(),
-        None => with_rt_mut(|rt| rt.make_int(n)).to_bits(),
+        None => crate::heap::make_int(n).to_bits(),
     }
 }
 
@@ -162,7 +166,7 @@ pub extern "C" fn pyc_rt_unbox_int(bits: u64) -> i64 {
     if let Some(n) = v.as_inline_int() {
         return n;
     }
-    with_rt(|rt| rt.as_i64(v)).unwrap_or(0)
+    crate::heap::as_i64(v).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -176,7 +180,7 @@ pub extern "C" fn pyc_rt_unbox_float(bits: u64) -> f64 {
     if let Some(f) = v.as_float() {
         return f;
     }
-    with_rt(|rt| rt.as_f64(v)).unwrap_or(0.0)
+    crate::heap::as_f64(v).unwrap_or(0.0)
 }
 
 #[unsafe(no_mangle)]
@@ -193,24 +197,24 @@ pub extern "C" fn pyc_rt_unbox_bool(bits: u64) -> u8 {
 pub unsafe extern "C" fn pyc_rt_const_bigint(ptr: *const u8, len: usize) -> u64 {
     let s = unsafe { read_str(ptr, len) };
     let bi = BigInt::from_str_radix(s, 10).unwrap_or_default();
-    with_rt_mut(|rt| rt.make_bigint(bi)).to_bits()
+    crate::heap::make_bigint(bi).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_rt_const_str(ptr: *const u8, len: usize) -> u64 {
     let s = unsafe { read_str(ptr, len) };
-    with_rt_mut(|rt| rt.make_str(s)).to_bits()
+    crate::heap::make_str(s).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_rt_const_bytes(ptr: *const u8, len: usize) -> u64 {
     let bytes = unsafe { read_bytes(ptr, len) };
-    with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bytes.to_vec()))).to_bits()
+    crate::heap::alloc(PyObject::Bytes(bytes.to_vec())).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_const_complex(imag: f64) -> u64 {
-    with_rt_mut(|rt| rt.alloc(PyObject::Complex(0.0, imag))).to_bits()
+    crate::heap::alloc(PyObject::Complex(0.0, imag)).to_bits()
 }
 
 // =========================================================================
@@ -230,9 +234,7 @@ pub extern "C" fn pyc_rt_int_mod(a: i64, b: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_float_div(a: f64, b: f64) -> f64 {
     if b == 0.0 {
-        with_rt_mut(|rt| {
-            rt.raise_msg("ZeroDivisionError", "float division by zero");
-        });
+        crate::heap::raise_msg("ZeroDivisionError", "float division by zero");
         0.0
     } else {
         a / b
@@ -297,11 +299,7 @@ pub unsafe extern "C" fn pyc_rt_import_module(ptr: *const u8, len: usize) -> u64
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyc_rt_import_from_attr(
-    mod_val: u64,
-    ptr: *const u8,
-    len: usize,
-) -> u64 {
+pub unsafe extern "C" fn pyc_rt_import_from_attr(mod_val: u64, ptr: *const u8, len: usize) -> u64 {
     let attr = unsafe { read_str(ptr, len) };
     crate::hooks::import_from_attr(PyVal::from_bits(mod_val), attr).to_bits()
 }
@@ -328,12 +326,7 @@ pub unsafe extern "C" fn pyc_rt_register_aot_module(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pyc_rt_configure_flags(
-    optimize: u8,
-    isolated: u8,
-    unbuffered: u8,
-    frozen: u8,
-) {
+pub extern "C" fn pyc_rt_configure_flags(optimize: u8, isolated: u8, unbuffered: u8, frozen: u8) {
     with_rt_mut(|rt| {
         if optimize > rt.optimize {
             rt.optimize = optimize.min(2);
@@ -421,34 +414,34 @@ pub unsafe extern "C" fn pyc_rt_set_main_meta(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_make_cell(val: u64) -> u64 {
-    with_rt_mut(|rt| rt.alloc(PyObject::Cell(PyVal::from_bits(val)))).to_bits()
+    crate::heap::alloc(PyObject::Cell(PyVal::from_bits(val))).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_load_cell(cell: u64) -> u64 {
-    with_rt(|rt| {
-        PyVal::from_bits(cell)
-            .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Cell(v)) => Some(*v),
+    PyVal::from_bits(cell)
+        .as_obj()
+        .and_then(|id| {
+            crate::arena::with_obj(id, |o| match o {
+                PyObject::Cell(v) => Some(*v),
                 _ => None,
             })
-            .unwrap_or(PyVal::NONE)
-    })
-    .to_bits()
+            .flatten()
+        })
+        .unwrap_or(PyVal::NONE)
+        .to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_store_cell(cell: u64, val: u64) {
     let new_val = PyVal::from_bits(val);
-    let old_val = with_rt_mut(|rt| {
-        rt.inc_ref_val(new_val);
-        if let Some(id) = PyVal::from_bits(cell).as_obj()
-            && let Some(PyObject::Cell(slot)) = rt.get_mut(id)
-        {
-            return Some(std::mem::replace(slot, new_val));
-        }
-        None
+    crate::arena::inc_ref_val(new_val);
+    let old_val = PyVal::from_bits(cell).as_obj().and_then(|id| {
+        crate::arena::with_obj_mut(id, |o| match o {
+            PyObject::Cell(slot) => Some(std::mem::replace(slot, new_val)),
+            _ => None,
+        })
+        .flatten()
     });
     if let Some(old) = old_val {
         dec_ref(old);
@@ -484,44 +477,53 @@ pub unsafe extern "C" fn pyc_rt_make_func(
     let has_kwarg = (flags & 2) != 0;
     let module_globals = crate::hooks::current_globals_frame();
 
-    with_rt_mut(|rt| {
+    {
         let captures = PyVal::from_bits(captures_list)
             .as_obj()
-            .and_then(|id| rt.list_to_vals(id))
+            .and_then(crate::heap::list_to_vals)
             .unwrap_or_default();
         let defaults = PyVal::from_bits(defaults_list)
             .as_obj()
-            .and_then(|id| rt.list_to_vals(id))
+            .and_then(crate::heap::list_to_vals)
             .unwrap_or_default();
         let param_vals = PyVal::from_bits(param_names_list)
             .as_obj()
-            .and_then(|id| rt.list_to_vals(id))
+            .and_then(crate::heap::list_to_vals)
             .unwrap_or_default();
         let param_names: Vec<String> = param_vals
             .into_iter()
             .map(|v| {
                 v.as_obj()
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Str(s) => Some(s.to_owned_string()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default()
             })
             .collect();
         let kw_defaults: Vec<(String, PyVal)> = PyVal::from_bits(kw_defaults_dict)
             .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                _ => None,
+            .and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Dict(d) => Some(d.pairs_vec()),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or_default()
             .into_iter()
             .map(|(k, v)| {
                 let ks = k
                     .as_obj()
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Str(s) => Some(s.to_owned_string()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
                 (ks, v)
@@ -529,7 +531,7 @@ pub unsafe extern "C" fn pyc_rt_make_func(
             .collect();
 
         let qualname = name.clone();
-        rt.alloc(PyObject::Func(PyFunc {
+        crate::heap::alloc(PyObject::Func(PyFunc {
             func_id,
             name,
             qualname,
@@ -545,7 +547,7 @@ pub unsafe extern "C" fn pyc_rt_make_func(
             has_kwarg,
             attrs: Vec::new(),
         }))
-    })
+    }
     .to_bits()
 }
 
@@ -561,32 +563,38 @@ pub unsafe extern "C" fn pyc_rt_call_dyn(callee: u64, args_ptr: *const u64, argc
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_call_dyn_ex(callee: u64, args_list: u64, kwargs_dict: u64) -> u64 {
-    let (pos, kw) = with_rt_mut(|rt| {
+    let (pos, kw) = {
         let pos = PyVal::from_bits(args_list)
             .as_obj()
-            .and_then(|id| rt.list_to_vals(id))
+            .and_then(crate::heap::list_to_vals)
             .unwrap_or_default();
         let kw: Vec<(String, PyVal)> = PyVal::from_bits(kwargs_dict)
             .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                _ => None,
+            .and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Dict(d) => Some(d.pairs_vec()),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or_default()
             .into_iter()
             .map(|(k, v)| {
                 let ks = k
                     .as_obj()
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Str(s) => Some(s.to_owned_string()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
                 (ks, v)
             })
             .collect();
         (pos, kw)
-    });
+    };
     ops::call_value(PyVal::from_bits(callee), &pos, &kw).to_bits()
 }
 
@@ -597,19 +605,19 @@ pub extern "C" fn pyc_rt_call_dyn_ex(callee: u64, args_list: u64, kwargs_dict: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_rt_make_list(ptr: *const u64, len: u32) -> u64 {
     let vals = unsafe { read_vals(ptr, len) };
-    with_rt_mut(|rt| rt.make_list(vals)).to_bits()
+    crate::heap::make_list(vals).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_rt_make_tuple(ptr: *const u64, len: u32) -> u64 {
     let vals = unsafe { read_vals(ptr, len) };
-    with_rt_mut(|rt| rt.alloc(PyObject::Tuple(vals))).to_bits()
+    crate::heap::alloc(PyObject::Tuple(vals)).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_rt_make_set(ptr: *const u64, len: u32) -> u64 {
     let vals = unsafe { read_vals(ptr, len) };
-    let set = with_rt_mut(|rt| rt.make_set_empty());
+    let set = crate::heap::make_set_empty();
     for v in vals {
         ops::py_set_add(set, v);
     }
@@ -618,16 +626,14 @@ pub unsafe extern "C" fn pyc_rt_make_set(ptr: *const u64, len: u32) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_make_dict() -> u64 {
-    with_rt_mut(|rt| rt.make_dict_empty()).to_bits()
+    crate::heap::make_dict_empty().to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_list_append(list: u64, item: u64) {
     let val = PyVal::from_bits(item);
-    with_rt_mut(|rt| {
-        if let Some(id) = PyVal::from_bits(list).as_obj() {
-            rt.list_push(id, val);
-        }
+    (if let Some(id) = PyVal::from_bits(list).as_obj() {
+        crate::heap::list_push(id, val);
     });
 }
 
@@ -681,16 +687,20 @@ pub extern "C" fn pyc_rt_delitem(obj: u64, key: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_make_slice(lo: u64, hi: u64, st: u64) -> u64 {
-    with_rt_mut(|rt| {
+    {
         let parse_opt = |bits: u64| -> Option<i64> {
             let v = PyVal::from_bits(bits);
-            if v.is_none() { None } else { rt.as_i64(v) }
+            if v.is_none() {
+                None
+            } else {
+                crate::heap::as_i64(v)
+            }
         };
         let start = parse_opt(lo);
         let stop = parse_opt(hi);
         let step = parse_opt(st);
-        rt.alloc(PyObject::Slice { start, stop, step })
-    })
+        crate::heap::alloc(PyObject::Slice { start, stop, step })
+    }
     .to_bits()
 }
 
@@ -711,20 +721,17 @@ pub extern "C" fn pyc_rt_unpack_slice(val: u64, before: i64, after: i64) -> u64 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_is_sequence(val: u64) -> u8 {
-    let ok = with_rt(|rt| {
-        PyVal::from_bits(val)
-            .as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::List(_) | PyObject::Tuple(_))))
+    let ok = PyVal::from_bits(val).as_obj().is_some_and(|id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::List(_) | PyObject::Tuple(_)))
+            .unwrap_or(false)
     });
     u8::from(ok)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_is_mapping(val: u64) -> u8 {
-    let ok = with_rt(|rt| {
-        PyVal::from_bits(val)
-            .as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+    let ok = PyVal::from_bits(val).as_obj().is_some_and(|id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::Dict(_))).unwrap_or(false)
     });
     u8::from(ok)
 }
@@ -753,20 +760,23 @@ pub extern "C" fn pyc_rt_is_stop_iter(val: u64) -> u8 {
 // =========================================================================
 
 fn extract_bases_and_kw(bases_list: u64, kw_dict: u64) -> (Vec<PyVal>, Vec<(String, PyVal)>) {
-    let (bases, raw_kw) = with_rt_mut(|rt| {
+    let (bases, raw_kw) = {
         let bases = PyVal::from_bits(bases_list)
             .as_obj()
-            .and_then(|id| rt.list_to_vals(id))
+            .and_then(crate::heap::list_to_vals)
             .unwrap_or_default();
         let raw_kw = PyVal::from_bits(kw_dict)
             .as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                _ => None,
+            .and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Dict(d) => Some(d.pairs_vec()),
+                    _ => None,
+                }))
+                .flatten()
             })
             .unwrap_or_default();
         (bases, raw_kw)
-    });
+    };
     let kw: Vec<(String, PyVal)> = raw_kw
         .into_iter()
         .map(|(k, v)| (fmt::py_str(k), v))
@@ -806,12 +816,7 @@ pub unsafe extern "C" fn pyc_rt_getattr(obj: u64, name_ptr: *const u8, name_len:
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pyc_rt_setattr(
-    obj: u64,
-    name_ptr: *const u8,
-    name_len: usize,
-    val: u64,
-) {
+pub unsafe extern "C" fn pyc_rt_setattr(obj: u64, name_ptr: *const u8, name_len: usize, val: u64) {
     let name = unsafe { read_str(name_ptr, name_len) };
     ops::py_setattr(PyVal::from_bits(obj), name, PyVal::from_bits(val));
 }
@@ -830,7 +835,7 @@ pub unsafe extern "C" fn pyc_rt_delattr(obj: u64, name_ptr: *const u8, name_len:
 pub extern "C" fn pyc_rt_format_value(val: u64, conversion: i8, spec: u64) -> u64 {
     let spec_s = fmt::py_str(PyVal::from_bits(spec));
     let out = fmt::py_format_value(PyVal::from_bits(val), conversion, &spec_s);
-    with_rt_mut(|rt| rt.make_str(out)).to_bits()
+    crate::heap::make_str(out).to_bits()
 }
 
 #[unsafe(no_mangle)]
@@ -840,7 +845,7 @@ pub unsafe extern "C" fn pyc_rt_str_concat(ptr: *const u64, len: u32) -> u64 {
     for v in vals {
         out.push_str(&fmt::py_str(v));
     }
-    with_rt_mut(|rt| rt.make_str(out)).to_bits()
+    crate::heap::make_str(out).to_bits()
 }
 
 // =========================================================================
@@ -886,9 +891,9 @@ pub extern "C" fn pyc_rt_assert_fail(has_msg: u8, msg: u64) {
     } else {
         String::new()
     };
-    with_rt_mut(|rt| {
-        rt.raise_msg("AssertionError", text);
-    });
+    {
+        crate::heap::raise_msg("AssertionError", text);
+    };
 }
 
 // =========================================================================
@@ -1040,19 +1045,19 @@ pub extern "C" fn pyc_rt_tb_pop() {
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_i64_add_bigint(a: i64, b: i64) -> u64 {
     let res = i128::from(a) + i128::from(b);
-    with_rt_mut(|rt| rt.alloc(PyObject::BigInt(num_bigint::BigInt::from(res)))).to_bits()
+    crate::heap::alloc(PyObject::BigInt(num_bigint::BigInt::from(res))).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_i64_sub_bigint(a: i64, b: i64) -> u64 {
     let res = i128::from(a) - i128::from(b);
-    with_rt_mut(|rt| rt.alloc(PyObject::BigInt(num_bigint::BigInt::from(res)))).to_bits()
+    crate::heap::alloc(PyObject::BigInt(num_bigint::BigInt::from(res))).to_bits()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_i64_mul_bigint(a: i64, b: i64) -> u64 {
     let res = i128::from(a) * i128::from(b);
-    with_rt_mut(|rt| rt.alloc(PyObject::BigInt(num_bigint::BigInt::from(res)))).to_bits()
+    crate::heap::alloc(PyObject::BigInt(num_bigint::BigInt::from(res))).to_bits()
 }
 
 /// Adds a single `PyVal` into an adaptive [`crate::heap::SumAcc`].
@@ -1083,11 +1088,12 @@ pub fn sum_acc_add_val(acc: &mut crate::heap::SumAcc, item: PyVal) {
         }
         return;
     }
-    let maybe_bi = with_rt(|rt| {
-        item.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::BigInt(bi)) => Some(bi.clone()),
+    let maybe_bi = item.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::BigInt(bi) => Some(bi.clone()),
             _ => None,
-        })
+        }))
+        .flatten()
     });
     if let Some(bi) = maybe_bi {
         match acc {
@@ -1141,7 +1147,7 @@ fn sum_acc_add_i64_inner(acc: &mut crate::heap::SumAcc, n: i64) {
         crate::heap::SumAcc::Float(s) => *s += n as f64,
         crate::heap::SumAcc::Big(bi) => *bi += n,
         crate::heap::SumAcc::Dyn(v) => {
-            let rhs = with_rt_mut(|rt| rt.make_int(n));
+            let rhs = crate::heap::make_int(n);
             let next = ops::py_binop(ops::BINOP_ADD, *v, rhs);
             inc_ref(next);
             let old = *v;
@@ -1156,9 +1162,9 @@ pub fn sum_acc_into_pyval(acc: crate::heap::SumAcc) -> PyVal {
     match acc {
         crate::heap::SumAcc::I128(s) => {
             if let Ok(n) = i64::try_from(s) {
-                with_rt_mut(|rt| rt.make_int(n))
+                crate::heap::make_int(n)
             } else {
-                with_rt_mut(|rt| rt.alloc(PyObject::BigInt(num_bigint::BigInt::from(s))))
+                crate::heap::alloc(PyObject::BigInt(num_bigint::BigInt::from(s)))
             }
         }
         crate::heap::SumAcc::Float(f) => PyVal::from_float(f),
@@ -1168,7 +1174,7 @@ pub fn sum_acc_into_pyval(acc: crate::heap::SumAcc) -> PyVal {
             {
                 return v;
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::BigInt(bi)))
+            crate::heap::alloc(PyObject::BigInt(bi))
         }
         crate::heap::SumAcc::Dyn(v) => v,
     }
@@ -1224,7 +1230,7 @@ pub extern "C" fn pyc_rt_sum_finish(handle: u64) -> u64 {
     });
     match acc {
         Some(a) => sum_acc_into_pyval(a).to_bits(),
-        None => with_rt_mut(|rt| rt.make_int(0)).to_bits(),
+        None => crate::heap::make_int(0).to_bits(),
     }
 }
 
@@ -1368,8 +1374,6 @@ pub extern "C" fn pyc_rt_fused_buf_eval(
     )
     .to_bits()
 }
-
-
 
 // =========================================================================
 // Phase 17: `IrOp::CallNative` support (`pyc-bindgen` zero-`PyObject` FFI)

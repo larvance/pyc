@@ -81,11 +81,7 @@ impl LineIndex {
             .line_starts
             .partition_point(|&start| start <= clamped)
             .saturating_sub(1);
-        let line_start = self
-            .line_starts
-            .get(idx)
-            .copied()
-            .unwrap_or(TextSize::ZERO);
+        let line_start = self.line_starts.get(idx).copied().unwrap_or(TextSize::ZERO);
         let line = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
         let col = clamped.saturating_sub(line_start).to_u32();
         LineCol { line, col }

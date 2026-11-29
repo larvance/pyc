@@ -71,7 +71,8 @@ struct Fixture {
 }
 
 fn bind(opts: &BindgenOptions) -> GeneratedBindings {
-    generate_bindings(opts).unwrap_or_else(|e| panic!("bindgen failed for {}: {e}", opts.module_name))
+    generate_bindings(opts)
+        .unwrap_or_else(|e| panic!("bindgen failed for {}: {e}", opts.module_name))
 }
 
 fn build_fixture(tag: &str) -> Fixture {
@@ -119,7 +120,11 @@ fn build_fixture(tag: &str) -> Fixture {
         only: vec!["cos".into(), "pow".into(), "hypot".into(), "fabs".into()],
         ..BindgenOptions::default()
     });
-    for (name, g) in [("mathlib", &mathlib), ("zlibn", &zlib), ("libm_native", &libm)] {
+    for (name, g) in [
+        ("mathlib", &mathlib),
+        ("zlibn", &zlib),
+        ("libm_native", &libm),
+    ] {
         fs::write(app.join(format!("{name}.py")), &g.pyc_module_src)
             .unwrap_or_else(|e| panic!("write pyc module: {e}"));
         fs::write(app.join(format!("{name}.pyi")), &g.pyi_src)
@@ -208,14 +213,25 @@ fn phase17_header_parsing_models_and_skips() {
     assert_eq!(by_name("sum_i64").signature(), "buf_i64,i32->i64");
     assert_eq!(by_name("greet").signature(), "->cstr");
     assert_eq!(by_name("count_char").signature(), "cstr,i32->i32");
-    assert_eq!(by_name("scale_inplace").signature(), "buf_f64,i32,f64->void");
+    assert_eq!(
+        by_name("scale_inplace").signature(),
+        "buf_f64,i32,f64->void"
+    );
     assert_eq!(by_name("is_even").signature(), "i64->bool");
     assert_eq!(by_name("mix32").signature(), "u32,u8->u32");
     assert_eq!(by_name("is_even").ret, NativeToken::Bool);
     let skipped: Vec<&str> = fx.mathlib.skipped.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(skipped, vec!["printf_like"], "variadic function must be skipped");
+    assert_eq!(
+        skipped,
+        vec!["printf_like"],
+        "variadic function must be skipped"
+    );
     assert!(fx.mathlib.skipped[0].reason.contains("variadic"));
-    assert!(fx.mathlib.pyi_src.contains("def add_mul(a: int, b: float) -> float: ..."));
+    assert!(
+        fx.mathlib
+            .pyi_src
+            .contains("def add_mul(a: int, b: float) -> float: ...")
+    );
     assert!(fx.mathlib.pyc_module_src.contains("__pyc_native__"));
     assert!(fx.mathlib.ctypes_module_src.contains("argtypes"));
 
@@ -239,7 +255,11 @@ fn phase17_header_parsing_models_and_skips() {
     assert_eq!(crc.signature(), "u64,buf_u8,u32->u64");
     let skip_names: Vec<&str> = zlib_all.skipped.iter().map(|s| s.name.as_str()).collect();
     assert!(skip_names.contains(&"gzprintf"), "gzprintf is variadic");
-    assert!(zlib_all.warnings.is_empty(), "clang errors: {:?}", zlib_all.warnings);
+    assert!(
+        zlib_all.warnings.is_empty(),
+        "clang errors: {:?}",
+        zlib_all.warnings
+    );
     eprintln!(
         "[Phase 17 Header Parsing] mathlib.h: {} bound, {} skipped | zlib.h: {} bound, {} skipped",
         fx.mathlib.functions.len(),
@@ -313,11 +333,19 @@ show("loop", total)
 fn phase17_native_modules_match_ctypes_reference_on_both_backends() {
     let fx = build_fixture("parity");
     let (expected, _) = run_cpython(&fx.reference, PARITY_MAIN);
-    assert!(expected.contains("crc32 1095738169"), "unexpected reference: {expected}");
+    assert!(
+        expected.contains("crc32 1095738169"),
+        "unexpected reference: {expected}"
+    );
     for backend in [CodegenBackend::Cranelift, CodegenBackend::Llvm] {
         let tag = format!("parity_{}", backend_name(backend));
         let (got, _) = run_pyc(&fx.app, PARITY_MAIN, backend, &tag);
-        assert_eq!(got, expected, "{} native/ctypes output mismatch", backend_name(backend));
+        assert_eq!(
+            got,
+            expected,
+            "{} native/ctypes output mismatch",
+            backend_name(backend)
+        );
     }
     let _ = fs::remove_dir_all(&fx.root);
 }
@@ -507,7 +535,12 @@ fn phase17_stub_inlining_respects_shadowing_and_arity() {
     for backend in [CodegenBackend::Cranelift, CodegenBackend::Llvm] {
         let tag = format!("shadow_{}", backend_name(backend));
         let (got, _) = run_pyc(&fx.app, SHADOW_MAIN, backend, &tag);
-        assert_eq!(got, expected, "{} shadowing/arity mismatch", backend_name(backend));
+        assert_eq!(
+            got,
+            expected,
+            "{} shadowing/arity mismatch",
+            backend_name(backend)
+        );
     }
     let _ = fs::remove_dir_all(&fx.root);
 }

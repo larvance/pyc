@@ -38,7 +38,12 @@ pub fn render_diagnostic(
 
     if let Some(line_text) = line_index.line_text(start_lc.line, source) {
         let _ = writeln!(out, "{gutter_pad} |");
-        let _ = writeln!(out, "{:>width$} | {line_text}", start_lc.line, width = line_num_width);
+        let _ = writeln!(
+            out,
+            "{:>width$} | {line_text}",
+            start_lc.line,
+            width = line_num_width
+        );
 
         // Compute visual caret offset/width in Unicode scalar columns for readable alignment.
         let line_start = line_index

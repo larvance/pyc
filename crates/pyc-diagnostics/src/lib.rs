@@ -192,7 +192,9 @@ impl Diagnostic {
             ),
             primary_span,
             secondary_labels: Vec::new(),
-            help: Some(format!("target Python {min_version} or newer to use this syntax")),
+            help: Some(format!(
+                "target Python {min_version} or newer to use this syntax"
+            )),
             min_version: Some(min_version),
         }
     }
@@ -238,7 +240,9 @@ mod tests {
             TextRange::new(TextSize::new(4), TextSize::new(10)),
         );
         let rendered = render_diagnostic(&diag, "example.py", src, &idx);
-        assert!(rendered.contains("error[E0006]: Assignment expression ':=' requires Python 3.8+ (targeting Python 3.7)"));
+        assert!(rendered.contains(
+            "error[E0006]: Assignment expression ':=' requires Python 3.8+ (targeting Python 3.7)"
+        ));
         assert!(rendered.contains("example.py:1:5"));
         assert!(rendered.contains("if (x := 1):"));
         assert!(rendered.contains("^^^^^^"));

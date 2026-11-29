@@ -15,7 +15,8 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap;
 
-use crate::heap::{PyObject, RuntimeState, dec_ref, with_rt, with_rt_mut};
+use crate::arena;
+use crate::heap::{PyObject, dec_ref, raise_msg};
 use crate::ops;
 use crate::val::{ObjId, PyVal};
 
@@ -139,9 +140,7 @@ impl PyDict {
     /// Iterates live values in exact insertion order.
     #[inline]
     pub fn iter_values(&self) -> impl Iterator<Item = PyVal> + '_ {
-        self.entries
-            .iter()
-            .filter_map(|e| e.key.map(|_| e.val))
+        self.entries.iter().filter_map(|e| e.key.map(|_| e.val))
     }
 
     /// Snapshots all live `(key, val)` pairs in insertion order.
@@ -166,11 +165,11 @@ impl PyDict {
     }
 
     /// Builds a `PyDict` from known fast-hashable `(key, val)` pairs (e.g. string-keyed dicts).
-    pub fn from_fast_pairs(rt: &RuntimeState, pairs: Vec<(PyVal, PyVal)>) -> Self {
+    pub fn from_fast_pairs(pairs: Vec<(PyVal, PyVal)>) -> Self {
         let mut d = Self::with_capacity(pairs.len());
         for (k, v) in pairs {
-            if let FastHash::Hash(h) = fast_hash(rt, k) {
-                let _ = d.insert_fast(rt, h, k, v);
+            if let FastHash::Hash(h) = fast_hash(k) {
+                let _ = d.insert_fast(h, k, v);
             } else {
                 // Fallback direct append for non-fast keys constructed internally.
                 let h = mix64(k.to_bits());
@@ -210,7 +209,7 @@ impl PyDict {
     }
 
     /// Zero-allocation O(1) lookup by `&str` key.
-    pub fn get_str(&self, rt: &RuntimeState, key: &str) -> Option<PyVal> {
+    pub fn get_str(&self, key: &str) -> Option<PyVal> {
         if self.len == 0 || self.indices.is_empty() {
             return None;
         }
@@ -228,8 +227,8 @@ impl PyDict {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                     && let Some(oid) = ek.as_obj()
-                    && let Some(PyObject::Str(s)) = rt.get(oid)
-                    && s == key
+                    && arena::with_obj(oid, |o| matches!(o, PyObject::Str(s) if s == key))
+                        .unwrap_or(false)
                 {
                     return Some(entry.val);
                 }
@@ -241,12 +240,7 @@ impl PyDict {
 
     /// Fast lock-held probe: returns `Ok(Some(entry_idx))` if found, `Ok(None)` if definitely
     /// absent, or `Err(SlowPath)` if a colliding entry requires slow Python `__eq__`.
-    pub fn find_entry_fast(
-        &self,
-        rt: &RuntimeState,
-        hash: u64,
-        key: PyVal,
-    ) -> Result<Option<usize>, SlowPath> {
+    pub fn find_entry_fast(&self, hash: u64, key: PyVal) -> Result<Option<usize>, SlowPath> {
         if self.len == 0 || self.indices.is_empty() {
             return Ok(None);
         }
@@ -264,7 +258,7 @@ impl PyDict {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                 {
-                    match fast_key_eq(rt, ek, key) {
+                    match fast_key_eq(ek, key) {
                         Some(true) => return Ok(Some(idx)),
                         Some(false) => {}
                         None => return Err(SlowPath),
@@ -279,7 +273,6 @@ impl PyDict {
     /// Fast lock-held insert/update. Returns `Err(SlowPath)` if a colliding entry requires slow `__eq__`.
     pub fn insert_fast(
         &mut self,
-        rt: &RuntimeState,
         hash: u64,
         key: PyVal,
         val: PyVal,
@@ -320,7 +313,7 @@ impl PyDict {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                 {
-                    match fast_key_eq(rt, ek, key) {
+                    match fast_key_eq(ek, key) {
                         Some(true) => {
                             let old = std::mem::replace(&mut self.entries[idx].val, val);
                             self.version = self.version.wrapping_add(1);
@@ -340,7 +333,6 @@ impl PyDict {
     /// or `Err(SlowPath)` if a colliding entry requires slow `__eq__`.
     pub fn remove_fast(
         &mut self,
-        rt: &RuntimeState,
         hash: u64,
         key: PyVal,
     ) -> Result<Option<(PyVal, PyVal)>, SlowPath> {
@@ -362,7 +354,7 @@ impl PyDict {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                 {
-                    match fast_key_eq(rt, ek, key) {
+                    match fast_key_eq(ek, key) {
                         Some(true) => {
                             let removed_val = self.entries[idx].val;
                             self.entries[idx].key = None;
@@ -681,7 +673,7 @@ impl PySet {
         out
     }
 
-    pub fn contains_fast(&self, rt: &RuntimeState, hash: u64, key: PyVal) -> Result<bool, SlowPath> {
+    pub fn contains_fast(&self, hash: u64, key: PyVal) -> Result<bool, SlowPath> {
         if self.len == 0 || self.indices.is_empty() {
             return Ok(false);
         }
@@ -698,7 +690,7 @@ impl PySet {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                 {
-                    match fast_key_eq(rt, ek, key) {
+                    match fast_key_eq(ek, key) {
                         Some(true) => return Ok(true),
                         Some(false) => {}
                         None => return Err(SlowPath),
@@ -711,7 +703,7 @@ impl PySet {
     }
 
     /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already present, `Err(SlowPath)` on slow key.
-    pub fn insert_fast(&mut self, rt: &RuntimeState, hash: u64, key: PyVal) -> Result<bool, SlowPath> {
+    pub fn insert_fast(&mut self, hash: u64, key: PyVal) -> Result<bool, SlowPath> {
         self.ensure_capacity_for_insert();
         let mask = (self.indices.len() - 1) as u64;
         let mut i = hash & mask;
@@ -745,7 +737,7 @@ impl PySet {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                 {
-                    match fast_key_eq(rt, ek, key) {
+                    match fast_key_eq(ek, key) {
                         Some(true) => return Ok(false),
                         Some(false) => {}
                         None => return Err(SlowPath),
@@ -757,12 +749,7 @@ impl PySet {
         }
     }
 
-    pub fn remove_fast(
-        &mut self,
-        rt: &RuntimeState,
-        hash: u64,
-        key: PyVal,
-    ) -> Result<Option<PyVal>, SlowPath> {
+    pub fn remove_fast(&mut self, hash: u64, key: PyVal) -> Result<Option<PyVal>, SlowPath> {
         if self.len == 0 || self.indices.is_empty() {
             return Ok(None);
         }
@@ -781,7 +768,7 @@ impl PySet {
                 if entry.hash == hash
                     && let Some(ek) = entry.key
                 {
-                    match fast_key_eq(rt, ek, key) {
+                    match fast_key_eq(ek, key) {
                         Some(true) => {
                             self.entries[idx].key = None;
                             self.indices[slot_idx] = DUMMY_SLOT;
@@ -1232,12 +1219,8 @@ pub fn inline_fast_key_eq(a: PyVal, b: PyVal) -> Option<bool> {
     if a.is_none() || b.is_none() {
         return Some(false);
     }
-    let a_int = a
-        .as_inline_int()
-        .or_else(|| a.as_bool().map(i64::from));
-    let b_int = b
-        .as_inline_int()
-        .or_else(|| b.as_bool().map(i64::from));
+    let a_int = a.as_inline_int().or_else(|| a.as_bool().map(i64::from));
+    let b_int = b.as_inline_int().or_else(|| b.as_bool().map(i64::from));
     if let (Some(na), Some(nb)) = (a_int, b_int) {
         return Some(na == nb);
     }
@@ -1252,30 +1235,31 @@ pub fn inline_fast_key_eq(a: PyVal, b: PyVal) -> Option<bool> {
     Some(false)
 }
 
-/// Computes a fast hash without calling user Python code when possible.
+/// Computes a fast hash without calling user Python code when possible (zero global lock; immutable
+/// key objects are read without any per-object lock).
 #[inline]
-pub fn fast_hash(rt: &RuntimeState, v: PyVal) -> FastHash {
+pub fn fast_hash(v: PyVal) -> FastHash {
     if let Some(h) = inline_fast_hash(v) {
         return FastHash::Hash(h);
     }
     let Some(oid) = v.as_obj() else {
         return FastHash::Hash(mix64(v.to_bits()));
     };
-    match rt.get(oid) {
-        Some(PyObject::BigInt(b)) => FastHash::Hash(hash_bigint(b)),
-        Some(PyObject::Complex(re, im)) => {
+    arena::with_obj(oid, |obj| match obj {
+        PyObject::BigInt(b) => FastHash::Hash(hash_bigint(b)),
+        PyObject::Complex(re, im) => {
             if *im == 0.0 {
                 FastHash::Hash(hash_f64(*re))
             } else {
                 FastHash::Hash(mix64(hash_f64(*re) ^ hash_f64(*im).wrapping_mul(1_000_003)))
             }
         }
-        Some(PyObject::Str(s)) => FastHash::Hash(s.cached_hash()),
-        Some(PyObject::Bytes(b)) => FastHash::Hash(hash_bytes(b)),
-        Some(PyObject::Tuple(elts)) => {
+        PyObject::Str(s) => FastHash::Hash(s.cached_hash()),
+        PyObject::Bytes(b) => FastHash::Hash(hash_bytes(b)),
+        PyObject::Tuple(elts) => {
             let mut acc: u64 = 0x3456_789a_bcde_f012 ^ (elts.len() as u64);
             for &e in elts {
-                match fast_hash(rt, e) {
+                match fast_hash(e) {
                     FastHash::Hash(eh) => {
                         acc = mix64(acc.wrapping_mul(0x517c_c1b7_2722_0a95) ^ eh);
                     }
@@ -1284,7 +1268,7 @@ pub fn fast_hash(rt: &RuntimeState, v: PyVal) -> FastHash {
             }
             FastHash::Hash(acc)
         }
-        Some(PyObject::Range { start, stop, step }) => {
+        PyObject::Range { start, stop, step } => {
             let len = if (*step > 0 && *start < *stop) || (*step < 0 && *start > *stop) {
                 if *step > 0 {
                     (*stop - *start - 1) / *step + 1
@@ -1303,52 +1287,49 @@ pub fn fast_hash(rt: &RuntimeState, v: PyVal) -> FastHash {
             };
             FastHash::Hash(h)
         }
-        Some(PyObject::List(_)) => FastHash::Unhashable("list"),
-        Some(PyObject::Dict(_)) => FastHash::Unhashable("dict"),
-        Some(PyObject::Set(_)) => FastHash::Unhashable("set"),
-        Some(PyObject::DictView { kind, .. }) => FastHash::Unhashable(kind.type_name()),
-        Some(PyObject::Slice { .. }) => FastHash::Unhashable("slice"),
-        Some(PyObject::Instance(_)) | Some(PyObject::NativeObj { .. }) => FastHash::Slow,
+        PyObject::List(_) => FastHash::Unhashable("list"),
+        PyObject::Dict(_) => FastHash::Unhashable("dict"),
+        PyObject::Set(_) => FastHash::Unhashable("set"),
+        PyObject::DictView { kind, .. } => FastHash::Unhashable(kind.type_name()),
+        PyObject::Slice { .. } => FastHash::Unhashable("slice"),
+        PyObject::Instance(_) | PyObject::NativeObj { .. } => FastHash::Slow,
         _ => FastHash::Hash(mix64(oid.0 as u64)),
-    }
+    })
+    .unwrap_or_else(|| FastHash::Hash(mix64(oid.0 as u64)))
 }
 
-/// Fast lock-held key equality (`Some(bool)` for built-in types, `None` when Python `__eq__` is needed).
-pub fn fast_key_eq(rt: &RuntimeState, a: PyVal, b: PyVal) -> Option<bool> {
+#[inline]
+fn is_custom_eq_object(v: PyVal) -> bool {
+    v.as_obj().is_some_and(|id| {
+        arena::with_obj(id, |o| {
+            matches!(o, PyObject::Instance(_) | PyObject::NativeObj { .. })
+        })
+        .unwrap_or(false)
+    })
+}
+
+/// Fast key equality (`Some(bool)` for built-in types, `None` when Python `__eq__` is needed).
+pub fn fast_key_eq(a: PyVal, b: PyVal) -> Option<bool> {
     // In Python dict/set keys, identity (`a is b`) always implies key match (even for `float('nan')`).
     if a == b {
         return Some(true);
     }
-    // Check if either is a custom object that may override `__eq__`.
-    if let Some(oa) = a.as_obj()
-        && matches!(
-            rt.get(oa),
-            Some(PyObject::Instance(_) | PyObject::NativeObj { .. })
-        )
-    {
-        return None;
-    }
-    if let Some(ob) = b.as_obj()
-        && matches!(
-            rt.get(ob),
-            Some(PyObject::Instance(_) | PyObject::NativeObj { .. })
-        )
-    {
+    if is_custom_eq_object(a) || is_custom_eq_object(b) {
         return None;
     }
 
     // Fast numeric cross-type equality (`int` / `bool` / `float` / `BigInt`).
-    if let (Some(na), Some(nb)) = (rt.as_i64(a), rt.as_i64(b)) {
+    if let (Some(na), Some(nb)) = (crate::heap::as_i64(a), crate::heap::as_i64(b)) {
         return Some(na == nb);
     }
     if !a.is_float()
         && !b.is_float()
-        && let (Some(ia), Some(ib)) = (rt.as_bigint(a), rt.as_bigint(b))
+        && let (Some(ia), Some(ib)) = (crate::heap::as_bigint(a), crate::heap::as_bigint(b))
     {
         return Some(ia == ib);
     }
     if (a.is_float() || b.is_float())
-        && let (Some(fa), Some(fb)) = (rt.as_f64(a), rt.as_f64(b))
+        && let (Some(fa), Some(fb)) = (crate::heap::as_f64(a), crate::heap::as_f64(b))
     {
         if fa.is_nan() || fb.is_nan() {
             return Some(false);
@@ -1361,19 +1342,17 @@ pub fn fast_key_eq(rt: &RuntimeState, a: PyVal, b: PyVal) -> Option<bool> {
     let (Some(oa), Some(ob)) = (a.as_obj(), b.as_obj()) else {
         return Some(false);
     };
-    match (rt.get(oa), rt.get(ob)) {
-        (Some(PyObject::Str(sa)), Some(PyObject::Str(sb))) => Some(sa == sb),
-        (Some(PyObject::Bytes(ba)), Some(PyObject::Bytes(bb))) => Some(ba == bb),
-        (Some(PyObject::BigInt(ia)), Some(PyObject::BigInt(ib))) => Some(ia == ib),
-        (Some(PyObject::Complex(ar, ai)), Some(PyObject::Complex(br, bi))) => {
-            Some(*ar == *br && *ai == *bi)
-        }
-        (Some(PyObject::Tuple(ta)), Some(PyObject::Tuple(tb))) => {
+    arena::with_two_objs(oa, ob, |x, y| match (x, y) {
+        (PyObject::Str(sa), PyObject::Str(sb)) => Some(sa == sb),
+        (PyObject::Bytes(ba), PyObject::Bytes(bb)) => Some(ba == bb),
+        (PyObject::BigInt(ia), PyObject::BigInt(ib)) => Some(ia == ib),
+        (PyObject::Complex(ar, ai), PyObject::Complex(br, bi)) => Some(*ar == *br && *ai == *bi),
+        (PyObject::Tuple(ta), PyObject::Tuple(tb)) => {
             if ta.len() != tb.len() {
                 return Some(false);
             }
             for (&ea, &eb) in ta.iter().zip(tb.iter()) {
-                match fast_key_eq(rt, ea, eb) {
+                match fast_key_eq(ea, eb) {
                     Some(true) => {}
                     Some(false) => return Some(false),
                     None => return None,
@@ -1382,17 +1361,24 @@ pub fn fast_key_eq(rt: &RuntimeState, a: PyVal, b: PyVal) -> Option<bool> {
             Some(true)
         }
         _ => Some(false),
-    }
+    })
+    .unwrap_or(Some(false))
+}
+
+#[inline]
+fn hash_result_to_u64(res: PyVal) -> Option<u64> {
+    crate::heap::as_i64(res)
+        .map(|n| n as u64)
+        .or_else(|| crate::heap::as_bigint(res).map(|b| hash_bigint(&b)))
 }
 
 /// Computes Python `hash(v)` (handling custom `__hash__`, `Tuple` of custom objects, and
 /// `TypeError: unhashable type`). Returns `None` if an exception was set.
 pub fn py_hash_u64(v: PyVal) -> Option<u64> {
-    let fast = with_rt(|rt| fast_hash(rt, v));
-    match fast {
+    match fast_hash(v) {
         FastHash::Hash(h) => Some(h),
         FastHash::Unhashable(ty) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             None
         }
         FastHash::Slow => py_hash_slow(v),
@@ -1400,115 +1386,107 @@ pub fn py_hash_u64(v: PyVal) -> Option<u64> {
 }
 
 fn py_hash_slow(v: PyVal) -> Option<u64> {
-    // Recursive tuple containing custom objects.
-    let tuple_elts = with_rt(|rt| {
-        v.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Tuple(elts)) => Some(elts.clone()),
-            _ => None,
-        })
-    });
-    if let Some(elts) = tuple_elts {
-        let mut acc: u64 = 0x3456_789a_bcde_f012 ^ (elts.len() as u64);
-        for e in elts {
-            let eh = py_hash_u64(e)?;
-            acc = mix64(acc.wrapping_mul(0x517c_c1b7_2722_0a95) ^ eh);
-        }
-        return Some(acc);
+    enum Kind {
+        Tuple(Vec<PyVal>),
+        Native(Option<PyVal>),
+        Inst(PyVal),
+        Other,
     }
-
-    // NativeObj with optional `__hash__`.
-    let native_hash = with_rt(|rt| {
-        v.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == "__hash__")
-                .map(|(_, f)| *f),
-            _ => None,
-        })
-    });
-    if let Some(hfn) = native_hash {
-        if hfn.is_none() {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", "unhashable type"));
-            return None;
+    let Some(oid) = v.as_obj() else {
+        return Some(mix64(v.to_bits()));
+    };
+    let kind = arena::with_obj(oid, |o| match o {
+        PyObject::Tuple(elts) => Kind::Tuple(elts.clone()),
+        PyObject::NativeObj { attrs, .. } => {
+            Kind::Native(attrs.iter().find(|(k, _)| k == "__hash__").map(|(_, f)| *f))
         }
-        let res = ops::call_value(hfn, &[], &[]);
-        if ops::has_exc() {
-            return None;
-        }
-        return with_rt(|rt| {
-            rt.as_i64(res)
-                .map(|n| n as u64)
-                .or_else(|| rt.as_bigint(res).map(|b| hash_bigint(&b)))
-        });
-    }
+        PyObject::Instance(inst) => Kind::Inst(inst.class),
+        _ => Kind::Other,
+    })
+    .unwrap_or(Kind::Other);
 
-    // User Instance: walk MRO — if a class defines `__hash__` use it (`None` => unhashable);
-    // if a class defines `__eq__` without `__hash__`, CPython marks it unhashable.
-    enum InstHashPlan {
-        Call(PyVal),
-        Unhashable(String),
-        Identity(u64),
-    }
-    let plan = with_rt(|rt| {
-        let Some(oid) = v.as_obj() else {
-            return InstHashPlan::Identity(mix64(v.to_bits()));
-        };
-        let Some(PyObject::Instance(inst)) = rt.get(oid) else {
-            return InstHashPlan::Identity(mix64(oid.0 as u64));
-        };
-        let cname = inst
-            .class
-            .as_obj()
-            .and_then(|cid| match rt.get(cid) {
-                Some(PyObject::Class(c)) => Some(c.name.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| "object".to_owned());
-
-        let mro = rt.class_mro(inst.class);
-        for cur in mro {
-            if let Some(cid) = cur.as_obj()
-                && let Some(PyObject::Class(mc)) = rt.get(cid)
-            {
-                if let Some(h) = mc.attrs.get("__hash__") {
-                    if h.is_none() {
-                        return InstHashPlan::Unhashable(cname);
-                    }
-                    return InstHashPlan::Call(h);
-                }
-                if let Some(eq_fn) = mc.attrs.get("__eq__")
-                    && !eq_fn.is_none()
-                {
-                    return InstHashPlan::Unhashable(cname);
-                }
+    match kind {
+        Kind::Tuple(elts) => {
+            let mut acc: u64 = 0x3456_789a_bcde_f012 ^ (elts.len() as u64);
+            for e in elts {
+                let eh = py_hash_u64(e)?;
+                acc = mix64(acc.wrapping_mul(0x517c_c1b7_2722_0a95) ^ eh);
             }
+            Some(acc)
         }
-        InstHashPlan::Identity(mix64(oid.0 as u64))
-    });
-
-    match plan {
-        InstHashPlan::Identity(h) => Some(h),
-        InstHashPlan::Unhashable(cname) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{cname}'")));
-            None
-        }
-        InstHashPlan::Call(hfn) => {
-            let res = ops::call_value(hfn, &[v], &[]);
+        Kind::Native(Some(hfn)) => {
+            if hfn.is_none() {
+                raise_msg("TypeError", "unhashable type");
+                return None;
+            }
+            let res = ops::call_value(hfn, &[], &[]);
             if ops::has_exc() {
                 return None;
             }
-            let maybe_h = with_rt(|rt| {
-                rt.as_i64(res)
-                    .map(|n| n as u64)
-                    .or_else(|| rt.as_bigint(res).map(|b| hash_bigint(&b)))
-            });
-            if let Some(h) = maybe_h {
-                Some(h)
-            } else {
-                with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "__hash__ method should return an integer");
-                });
-                None
+            hash_result_to_u64(res)
+        }
+        Kind::Native(None) | Kind::Other => Some(mix64(oid.0 as u64)),
+        Kind::Inst(cls) => {
+            // User Instance: walk MRO. A class defining `__hash__` uses it (`None` => unhashable);
+            // a class defining `__eq__` without `__hash__` is unhashable (CPython semantics).
+            enum Plan {
+                Call(PyVal),
+                Unhashable(String),
+                Identity,
+            }
+            let cname = cls
+                .as_obj()
+                .and_then(|cid| {
+                    arena::with_obj(cid, |o| match o {
+                        PyObject::Class(c) => Some(c.name.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+                })
+                .unwrap_or_else(|| "object".to_owned());
+            let mut plan = Plan::Identity;
+            for cur in crate::heap::class_mro_arena(cls) {
+                let Some(cid) = cur.as_obj() else { continue };
+                let found = arena::with_obj(cid, |o| match o {
+                    PyObject::Class(mc) => {
+                        if let Some(h) = mc.attrs.get("__hash__") {
+                            Some(if h.is_none() {
+                                Plan::Unhashable(cname.clone())
+                            } else {
+                                Plan::Call(h)
+                            })
+                        } else if mc.attrs.get("__eq__").is_some_and(|f| !f.is_none()) {
+                            Some(Plan::Unhashable(cname.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .flatten();
+                if let Some(p) = found {
+                    plan = p;
+                    break;
+                }
+            }
+            match plan {
+                Plan::Identity => Some(mix64(oid.0 as u64)),
+                Plan::Unhashable(cname) => {
+                    raise_msg("TypeError", format!("unhashable type: '{cname}'"));
+                    None
+                }
+                Plan::Call(hfn) => {
+                    let res = ops::call_value(hfn, &[v], &[]);
+                    if ops::has_exc() {
+                        return None;
+                    }
+                    if let Some(h) = hash_result_to_u64(res) {
+                        Some(h)
+                    } else {
+                        raise_msg("TypeError", "__hash__ method should return an integer");
+                        None
+                    }
+                }
             }
         }
     }
@@ -1516,6 +1494,9 @@ fn py_hash_slow(v: PyVal) -> Option<u64> {
 
 // =========================================================================
 // High-Level Re-Entrancy-Safe Dict & Set Operations (O(1) Fast Path + Slow Fallback)
+//
+// Every operation acquires ONLY the target container's per-object critical section (never a
+// global runtime lock), so independent containers scale linearly across CPU cores.
 // =========================================================================
 
 #[derive(Copy, Clone)]
@@ -1525,15 +1506,47 @@ pub(crate) enum FastPathErr {
     Slow(Option<u64>),
 }
 
-/// Lock-held O(1) dictionary lookup on an already-fetched `&PyDict`.
 #[inline]
-pub(crate) fn dict_get_in_rt(
-    rt: &RuntimeState,
-    d: &PyDict,
-    key: PyVal,
-) -> Result<Option<PyVal>, FastPathErr> {
-    match fast_hash(rt, key) {
-        FastHash::Hash(h) => match d.find_entry_fast(rt, h, key) {
+fn with_dict<R: Default>(did: ObjId, f: impl FnOnce(&PyDict) -> R) -> R {
+    arena::with_obj(did, |o| match o {
+        PyObject::Dict(d) => f(d),
+        _ => R::default(),
+    })
+    .unwrap_or_default()
+}
+
+#[inline]
+fn with_set<R: Default>(sid: ObjId, f: impl FnOnce(&PySet) -> R) -> R {
+    arena::with_obj(sid, |o| match o {
+        PyObject::Set(s) => f(s),
+        _ => R::default(),
+    })
+    .unwrap_or_default()
+}
+
+#[inline]
+fn dict_version_or(did: ObjId, fallback: u64) -> u64 {
+    arena::with_obj(did, |o| match o {
+        PyObject::Dict(d) => d.version,
+        _ => fallback,
+    })
+    .unwrap_or(fallback)
+}
+
+#[inline]
+fn set_version_or(sid: ObjId, fallback: u64) -> u64 {
+    arena::with_obj(sid, |o| match o {
+        PyObject::Set(s) => s.version,
+        _ => fallback,
+    })
+    .unwrap_or(fallback)
+}
+
+/// Lock-held O(1) dictionary lookup on an already-borrowed `&PyDict`.
+#[inline]
+pub(crate) fn dict_get_in(d: &PyDict, key: PyVal) -> Result<Option<PyVal>, FastPathErr> {
+    match fast_hash(key) {
+        FastHash::Hash(h) => match d.find_entry_fast(h, key) {
             Ok(Some(idx)) => Ok(Some(d.entries[idx].val)),
             Ok(None) => Ok(None),
             Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
@@ -1543,7 +1556,7 @@ pub(crate) fn dict_get_in_rt(
     }
 }
 
-/// Finishes a `dict_get_in_rt` call outside the runtime lock (handles `TypeError` / slow `__eq__`).
+/// Finishes a `dict_get_in` call outside any container lock (handles `TypeError` / slow `__eq__`).
 #[inline]
 pub(crate) fn dict_get_finish(
     did: ObjId,
@@ -1554,7 +1567,7 @@ pub(crate) fn dict_get_finish(
         Ok(res) => Ok(res),
         Err(FastPathErr::NotDict) => Ok(None),
         Err(FastPathErr::Unhashable(ty)) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             Err(PyExc)
         }
         Err(FastPathErr::Slow(known_hash)) => {
@@ -1570,22 +1583,19 @@ pub(crate) fn dict_get_finish(
 /// O(1) dictionary lookup (`d.get(key)`). Returns `Ok(Some(val))`, `Ok(None)`, or `Err(PyExc)` on exception.
 #[inline]
 pub fn dict_get(did: ObjId, key: PyVal) -> Result<Option<PyVal>, PyExc> {
-    let fast = with_rt(|rt| {
-        let Some(PyObject::Dict(d)) = rt.get(did) else {
-            return Err(FastPathErr::NotDict);
-        };
-        dict_get_in_rt(rt, d, key)
-    });
+    let fast = arena::with_obj(did, |o| match o {
+        PyObject::Dict(d) => dict_get_in(d, key),
+        _ => Err(FastPathErr::NotDict),
+    })
+    .unwrap_or(Err(FastPathErr::NotDict));
     dict_get_finish(did, key, fast)
 }
 
 fn dict_get_slow(did: ObjId, hash: u64, key: PyVal) -> Result<Option<PyVal>, PyExc> {
-    // Re-entrant probe loop: snapshot candidate `(ek, val)` matching `hash` and call `ops::py_eq` outside lock.
+    // Re-entrant probe loop: snapshot candidate `(ek, val)` matching `hash` and call `ops::py_eq`
+    // outside any lock.
     for _retry in 0..8 {
-        let (ver, candidates): (u64, Vec<(PyVal, PyVal)>) = with_rt(|rt| {
-            let Some(PyObject::Dict(d)) = rt.get(did) else {
-                return (0, Vec::new());
-            };
+        let (ver, candidates): (u64, Vec<(PyVal, PyVal)>) = with_dict(did, |d| {
             if d.len == 0 || d.indices.is_empty() {
                 return (d.version, Vec::new());
             }
@@ -1621,88 +1631,59 @@ fn dict_get_slow(did: ObjId, hash: u64, key: PyVal) -> Result<Option<PyVal>, PyE
             if ops::has_exc() {
                 return Err(PyExc);
             }
-            let cur_ver = with_rt(|rt| match rt.get(did) {
-                Some(PyObject::Dict(d)) => d.version,
-                _ => ver,
-            });
-            if cur_ver != ver {
+            if dict_version_or(did, ver) != ver {
                 break; // Dict mutated during `__eq__`; restart probe cleanly.
             }
         }
-        let cur_ver = with_rt(|rt| match rt.get(did) {
-            Some(PyObject::Dict(d)) => d.version,
-            _ => ver,
-        });
-        if cur_ver == ver {
+        if dict_version_or(did, ver) == ver {
             return Ok(None);
         }
     }
     Ok(None)
 }
 
-/// Lock-held O(1) dictionary insertion/update (`d[key] = val`), using an in-place fast path
-/// for inline scalar keys without `std::mem::take`. Returns `Ok(Some(old_val))` on replacement.
+/// O(1) dictionary insertion/update under only the dict's own critical section.
+/// Returns `Ok(Some(old_val))` on replacement (caller must `dec_ref` it).
 #[inline]
-pub(crate) fn dict_set_in_rt(
-    rt: &mut RuntimeState,
+pub(crate) fn dict_set_in(
     did: ObjId,
     key: PyVal,
     val: PyVal,
 ) -> Result<Option<PyVal>, FastPathErr> {
-    if let Some(h) = inline_fast_hash(key) {
-        let Some(PyObject::Dict(d)) = rt.get_mut(did) else {
+    arena::with_obj_mut(did, |o| {
+        let PyObject::Dict(d) = o else {
             return Err(FastPathErr::NotDict);
         };
-        match d.insert_inline(h, key, val) {
+        let h = match fast_hash(key) {
+            FastHash::Hash(h) => h,
+            FastHash::Unhashable(ty) => return Err(FastPathErr::Unhashable(ty)),
+            FastHash::Slow => return Err(FastPathErr::Slow(None)),
+        };
+        let res = if key.as_obj().is_none() {
+            match d.insert_inline(h, key, val) {
+                Err(SlowPath) => d.insert_fast(h, key, val),
+                ok => ok,
+            }
+        } else {
+            d.insert_fast(h, key, val)
+        };
+        match res {
             Ok(DictInsertResult::Inserted) => {
-                if val.as_obj().is_some() {
-                    rt.inc_ref_val(val);
-                }
-                return Ok(None);
+                arena::inc_ref_val(key);
+                arena::inc_ref_val(val);
+                Ok(None)
             }
             Ok(DictInsertResult::Replaced(old)) => {
-                if val.as_obj().is_some() {
-                    rt.inc_ref_val(val);
-                }
-                return Ok(Some(old));
+                arena::inc_ref_val(val);
+                Ok(Some(old))
             }
-            Err(SlowPath) => {
-                // Colliding stored key is a heap object (e.g. BigInt or custom __eq__); fall through.
-            }
+            Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
         }
-    }
-    let fh = fast_hash(rt, key);
-    match fh {
-        FastHash::Unhashable(ty) => Err(FastPathErr::Unhashable(ty)),
-        FastHash::Slow => Err(FastPathErr::Slow(None)),
-        FastHash::Hash(h) => {
-            let Some(mut d) = (match rt.get_mut(did) {
-                Some(PyObject::Dict(d)) => Some(std::mem::take(d)),
-                _ => None,
-            }) else {
-                return Err(FastPathErr::NotDict);
-            };
-            let res = d.insert_fast(rt, h, key, val);
-            if let Some(PyObject::Dict(slot)) = rt.get_mut(did) {
-                *slot = d;
-            }
-            match res {
-                Ok(DictInsertResult::Inserted) => {
-                    rt.inc_ref_val(key);
-                    rt.inc_ref_val(val);
-                    Ok(None)
-                }
-                Ok(DictInsertResult::Replaced(old)) => {
-                    rt.inc_ref_val(val);
-                    Ok(Some(old))
-                }
-                Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
-            }
-        }
-    }
+    })
+    .unwrap_or(Err(FastPathErr::NotDict))
 }
 
-/// Finishes a `dict_set_in_rt` call outside the runtime lock.
+/// Finishes a `dict_set_in` call outside any container lock.
 #[inline]
 pub(crate) fn dict_set_finish(
     did: ObjId,
@@ -1719,7 +1700,7 @@ pub(crate) fn dict_set_finish(
         }
         Ok(None) | Err(FastPathErr::NotDict) => Ok(()),
         Err(FastPathErr::Unhashable(ty)) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             Err(PyExc)
         }
         Err(FastPathErr::Slow(known_hash)) => {
@@ -1735,16 +1716,13 @@ pub(crate) fn dict_set_finish(
 /// O(1) dictionary insertion/update (`d[key] = val`) with exact reference counting.
 #[inline]
 pub fn dict_set(did: ObjId, key: PyVal, val: PyVal) -> Result<(), PyExc> {
-    let fast = with_rt_mut(|rt| dict_set_in_rt(rt, did, key, val));
+    let fast = dict_set_in(did, key, val);
     dict_set_finish(did, key, val, fast)
 }
 
 fn dict_set_slow(did: ObjId, hash: u64, key: PyVal, val: PyVal) -> Result<(), PyExc> {
     for _retry in 0..8 {
-        let (ver, candidates): (u64, Vec<(usize, PyVal)>) = with_rt(|rt| {
-            let Some(PyObject::Dict(d)) = rt.get(did) else {
-                return (0, Vec::new());
-            };
+        let (ver, candidates): (u64, Vec<(usize, PyVal)>) = with_dict(did, |d| {
             if d.len == 0 || d.indices.is_empty() {
                 return (d.version, Vec::new());
             }
@@ -1779,11 +1757,7 @@ fn dict_set_slow(did: ObjId, hash: u64, key: PyVal, val: PyVal) -> Result<(), Py
             if ops::has_exc() {
                 return Err(PyExc);
             }
-            let cur_ver = with_rt(|rt| match rt.get(did) {
-                Some(PyObject::Dict(d)) => d.version,
-                _ => ver,
-            });
-            if cur_ver != ver {
+            if dict_version_or(did, ver) != ver {
                 mutated = true;
                 break;
             }
@@ -1796,8 +1770,8 @@ fn dict_set_slow(did: ObjId, hash: u64, key: PyVal, val: PyVal) -> Result<(), Py
             continue;
         }
 
-        let evicted = with_rt_mut(|rt| {
-            let Some(PyObject::Dict(d)) = rt.get_mut(did) else {
+        let evicted = arena::with_obj_mut(did, |o| {
+            let PyObject::Dict(d) = o else {
                 return None;
             };
             if d.version != ver {
@@ -1806,15 +1780,16 @@ fn dict_set_slow(did: ObjId, hash: u64, key: PyVal, val: PyVal) -> Result<(), Py
             if let Some(idx) = matched_idx {
                 let old = std::mem::replace(&mut d.entries[idx].val, val);
                 d.version = d.version.wrapping_add(1);
-                rt.inc_ref_val(val);
+                arena::inc_ref_val(val);
                 Some(Some(old))
             } else {
                 d.insert_at_new_entry(hash, key, val);
-                rt.inc_ref_val(key);
-                rt.inc_ref_val(val);
+                arena::inc_ref_val(key);
+                arena::inc_ref_val(val);
                 Some(None)
             }
-        });
+        })
+        .flatten();
         if let Some(maybe_old) = evicted {
             if let Some(old) = maybe_old {
                 dec_ref(old);
@@ -1825,45 +1800,35 @@ fn dict_set_slow(did: ObjId, hash: u64, key: PyVal, val: PyVal) -> Result<(), Py
     Ok(())
 }
 
-/// Lock-held O(1) dictionary removal (`del d[key]` / `d.pop(key)`).
+/// O(1) dictionary removal under only the dict's own critical section.
 #[inline]
-pub(crate) fn dict_remove_in_rt(
-    rt: &mut RuntimeState,
+pub(crate) fn dict_remove_in(
     did: ObjId,
     key: PyVal,
 ) -> Result<Option<(PyVal, PyVal)>, FastPathErr> {
-    if let Some(h) = inline_fast_hash(key) {
-        let Some(PyObject::Dict(d)) = rt.get_mut(did) else {
+    arena::with_obj_mut(did, |o| {
+        let PyObject::Dict(d) = o else {
             return Err(FastPathErr::NotDict);
         };
-        if let Ok(removed) = d.remove_inline(h, key) {
+        let h = match fast_hash(key) {
+            FastHash::Hash(h) => h,
+            FastHash::Unhashable(ty) => return Err(FastPathErr::Unhashable(ty)),
+            FastHash::Slow => return Err(FastPathErr::Slow(None)),
+        };
+        if key.as_obj().is_none()
+            && let Ok(removed) = d.remove_inline(h, key)
+        {
             return Ok(removed);
         }
-    }
-    let fh = fast_hash(rt, key);
-    match fh {
-        FastHash::Unhashable(ty) => Err(FastPathErr::Unhashable(ty)),
-        FastHash::Slow => Err(FastPathErr::Slow(None)),
-        FastHash::Hash(h) => {
-            let Some(mut d) = (match rt.get_mut(did) {
-                Some(PyObject::Dict(d)) => Some(std::mem::take(d)),
-                _ => None,
-            }) else {
-                return Err(FastPathErr::NotDict);
-            };
-            let res = d.remove_fast(rt, h, key);
-            if let Some(PyObject::Dict(slot)) = rt.get_mut(did) {
-                *slot = d;
-            }
-            match res {
-                Ok(removed) => Ok(removed),
-                Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
-            }
+        match d.remove_fast(h, key) {
+            Ok(removed) => Ok(removed),
+            Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
         }
-    }
+    })
+    .unwrap_or(Err(FastPathErr::NotDict))
 }
 
-/// Finishes a `dict_remove_in_rt` call outside the runtime lock.
+/// Finishes a `dict_remove_in` call outside any container lock.
 #[inline]
 pub(crate) fn dict_remove_finish(
     did: ObjId,
@@ -1880,7 +1845,7 @@ pub(crate) fn dict_remove_finish(
         }
         Ok(None) | Err(FastPathErr::NotDict) => Ok(None),
         Err(FastPathErr::Unhashable(ty)) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             Err(PyExc)
         }
         Err(FastPathErr::Slow(known_hash)) => {
@@ -1896,16 +1861,13 @@ pub(crate) fn dict_remove_finish(
 /// O(1) dictionary removal (`del d[key]` / `d.pop(key)`). Returns `Ok(Some(val))` if removed.
 #[inline]
 pub fn dict_remove(did: ObjId, key: PyVal) -> Result<Option<PyVal>, PyExc> {
-    let fast = with_rt_mut(|rt| dict_remove_in_rt(rt, did, key));
+    let fast = dict_remove_in(did, key);
     dict_remove_finish(did, key, fast)
 }
 
 fn dict_remove_slow(did: ObjId, hash: u64, key: PyVal) -> Result<Option<PyVal>, PyExc> {
     for _retry in 0..8 {
-        let (ver, candidates): (u64, Vec<(usize, usize, PyVal)>) = with_rt(|rt| {
-            let Some(PyObject::Dict(d)) = rt.get(did) else {
-                return (0, Vec::new());
-            };
+        let (ver, candidates): (u64, Vec<(usize, usize, PyVal)>) = with_dict(did, |d| {
             if d.len == 0 || d.indices.is_empty() {
                 return (d.version, Vec::new());
             }
@@ -1941,11 +1903,7 @@ fn dict_remove_slow(did: ObjId, hash: u64, key: PyVal) -> Result<Option<PyVal>, 
             if ops::has_exc() {
                 return Err(PyExc);
             }
-            let cur_ver = with_rt(|rt| match rt.get(did) {
-                Some(PyObject::Dict(d)) => d.version,
-                _ => ver,
-            });
-            if cur_ver != ver {
+            if dict_version_or(did, ver) != ver {
                 mutated = true;
                 break;
             }
@@ -1960,8 +1918,8 @@ fn dict_remove_slow(did: ObjId, hash: u64, key: PyVal) -> Result<Option<PyVal>, 
         let Some((slot_idx, idx)) = matched else {
             return Ok(None);
         };
-        let removed = with_rt_mut(|rt| {
-            let Some(PyObject::Dict(d)) = rt.get_mut(did) else {
+        let removed = arena::with_obj_mut(did, |o| {
+            let PyObject::Dict(d) = o else {
                 return None;
             };
             if d.version != ver {
@@ -1974,7 +1932,8 @@ fn dict_remove_slow(did: ObjId, hash: u64, key: PyVal) -> Result<Option<PyVal>, 
             d.version = d.version.wrapping_add(1);
             d.size_version = d.size_version.wrapping_add(1);
             Some((ek, ev))
-        });
+        })
+        .flatten();
         if let Some((ek, ev)) = removed {
             dec_ref(ek);
             return Ok(Some(ev));
@@ -1988,15 +1947,11 @@ pub fn dict_contains(did: ObjId, key: PyVal) -> bool {
     dict_get(did, key).ok().flatten().is_some()
 }
 
-/// Lock-held O(1) set membership test on an already-fetched `&PySet`.
+/// Lock-held O(1) set membership test on an already-borrowed `&PySet`.
 #[inline]
-pub(crate) fn set_contains_in_rt(
-    rt: &RuntimeState,
-    s: &PySet,
-    key: PyVal,
-) -> Result<bool, FastPathErr> {
-    match fast_hash(rt, key) {
-        FastHash::Hash(h) => match s.contains_fast(rt, h, key) {
+pub(crate) fn set_contains_in(s: &PySet, key: PyVal) -> Result<bool, FastPathErr> {
+    match fast_hash(key) {
+        FastHash::Hash(h) => match s.contains_fast(h, key) {
             Ok(b) => Ok(b),
             Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
         },
@@ -2005,7 +1960,7 @@ pub(crate) fn set_contains_in_rt(
     }
 }
 
-/// Finishes a `set_contains_in_rt` call outside the runtime lock.
+/// Finishes a `set_contains_in` call outside any container lock.
 #[inline]
 pub(crate) fn set_contains_finish(
     sid: ObjId,
@@ -2016,7 +1971,7 @@ pub(crate) fn set_contains_finish(
         Ok(b) => Ok(b),
         Err(FastPathErr::NotDict) => Ok(false),
         Err(FastPathErr::Unhashable(ty)) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             Err(PyExc)
         }
         Err(FastPathErr::Slow(known_hash)) => {
@@ -2032,21 +1987,17 @@ pub(crate) fn set_contains_finish(
 /// O(1) set membership test (`key in s`).
 #[inline]
 pub fn set_contains(sid: ObjId, key: PyVal) -> Result<bool, PyExc> {
-    let fast = with_rt(|rt| {
-        let Some(PyObject::Set(s)) = rt.get(sid) else {
-            return Err(FastPathErr::NotDict);
-        };
-        set_contains_in_rt(rt, s, key)
-    });
+    let fast = arena::with_obj(sid, |o| match o {
+        PyObject::Set(s) => set_contains_in(s, key),
+        _ => Err(FastPathErr::NotDict),
+    })
+    .unwrap_or(Err(FastPathErr::NotDict));
     set_contains_finish(sid, key, fast)
 }
 
 fn set_contains_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
     for _retry in 0..8 {
-        let (ver, candidates): (u64, Vec<PyVal>) = with_rt(|rt| {
-            let Some(PyObject::Set(s)) = rt.get(sid) else {
-                return (0, Vec::new());
-            };
+        let (ver, candidates): (u64, Vec<PyVal>) = with_set(sid, |s| {
             if s.len == 0 || s.indices.is_empty() {
                 return (s.version, Vec::new());
             }
@@ -2082,19 +2033,11 @@ fn set_contains_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
             if ops::has_exc() {
                 return Err(PyExc);
             }
-            let cur_ver = with_rt(|rt| match rt.get(sid) {
-                Some(PyObject::Set(s)) => s.version,
-                _ => ver,
-            });
-            if cur_ver != ver {
+            if set_version_or(sid, ver) != ver {
                 break;
             }
         }
-        let cur_ver = with_rt(|rt| match rt.get(sid) {
-            Some(PyObject::Set(s)) => s.version,
-            _ => ver,
-        });
-        if cur_ver == ver {
+        if set_version_or(sid, ver) == ver {
             return Ok(false);
         }
     }
@@ -2103,47 +2046,38 @@ fn set_contains_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
 
 /// O(1) set insertion (`s.add(key)`).
 pub fn set_add(sid: ObjId, key: PyVal) -> Result<(), PyExc> {
-    let fast = with_rt_mut(|rt| {
-        if let Some(h) = inline_fast_hash(key) {
-            let Some(PyObject::Set(s)) = rt.get_mut(sid) else {
+    let fast: Result<(), FastPathErr> = match fast_hash(key) {
+        FastHash::Unhashable(ty) => Err(FastPathErr::Unhashable(ty)),
+        FastHash::Slow => Err(FastPathErr::Slow(None)),
+        FastHash::Hash(h) => arena::with_obj_mut(sid, |o| {
+            let PyObject::Set(s) = o else {
                 return Err(FastPathErr::NotDict);
             };
-            if s.insert_inline(h, key).is_ok() {
-                return Ok(());
-            }
-        }
-        let fh = fast_hash(rt, key);
-        match fh {
-            FastHash::Unhashable(ty) => Err(FastPathErr::Unhashable(ty)),
-            FastHash::Slow => Err(FastPathErr::Slow(None)),
-            FastHash::Hash(h) => {
-                let Some(mut s) = (match rt.get_mut(sid) {
-                    Some(PyObject::Set(s)) => Some(std::mem::take(s)),
-                    _ => None,
-                }) else {
-                    return Err(FastPathErr::NotDict);
-                };
-                let res = s.insert_fast(rt, h, key);
-                if let Some(PyObject::Set(slot)) = rt.get_mut(sid) {
-                    *slot = s;
+            let res = if key.as_obj().is_none() {
+                match s.insert_inline(h, key) {
+                    Err(SlowPath) => s.insert_fast(h, key),
+                    ok => ok,
                 }
-                match res {
-                    Ok(inserted) => {
-                        if inserted {
-                            rt.inc_ref_val(key);
-                        }
-                        Ok(())
+            } else {
+                s.insert_fast(h, key)
+            };
+            match res {
+                Ok(inserted) => {
+                    if inserted {
+                        arena::inc_ref_val(key);
                     }
-                    Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
+                    Ok(())
                 }
+                Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
             }
-        }
-    });
+        })
+        .unwrap_or(Err(FastPathErr::NotDict)),
+    };
 
     match fast {
         Ok(()) | Err(FastPathErr::NotDict) => Ok(()),
         Err(FastPathErr::Unhashable(ty)) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             Err(PyExc)
         }
         Err(FastPathErr::Slow(known_hash)) => {
@@ -2154,10 +2088,10 @@ pub fn set_add(sid: ObjId, key: PyVal) -> Result<(), PyExc> {
             if set_contains_slow(sid, hash, key)? {
                 return Ok(());
             }
-            with_rt_mut(|rt| {
-                if let Some(PyObject::Set(s)) = rt.get_mut(sid) {
+            let _ = arena::with_obj_mut(sid, |o| {
+                if let PyObject::Set(s) = o {
                     s.insert_at_new_entry(hash, key);
-                    rt.inc_ref_val(key);
+                    arena::inc_ref_val(key);
                 }
             });
             Ok(())
@@ -2167,37 +2101,25 @@ pub fn set_add(sid: ObjId, key: PyVal) -> Result<(), PyExc> {
 
 /// O(1) set removal (`s.remove(key)` / `s.discard(key)`). Returns `Ok(true)` if removed.
 pub fn set_remove(sid: ObjId, key: PyVal) -> Result<bool, PyExc> {
-    let fast = with_rt_mut(|rt| {
-        if let Some(h) = inline_fast_hash(key) {
-            let Some(PyObject::Set(s)) = rt.get_mut(sid) else {
+    let fast: Result<Option<PyVal>, FastPathErr> = match fast_hash(key) {
+        FastHash::Unhashable(ty) => Err(FastPathErr::Unhashable(ty)),
+        FastHash::Slow => Err(FastPathErr::Slow(None)),
+        FastHash::Hash(h) => arena::with_obj_mut(sid, |o| {
+            let PyObject::Set(s) = o else {
                 return Err(FastPathErr::NotDict);
             };
-            if let Ok(removed) = s.remove_inline(h, key) {
+            if key.as_obj().is_none()
+                && let Ok(removed) = s.remove_inline(h, key)
+            {
                 return Ok(removed);
             }
-        }
-        let fh = fast_hash(rt, key);
-        match fh {
-            FastHash::Unhashable(ty) => Err(FastPathErr::Unhashable(ty)),
-            FastHash::Slow => Err(FastPathErr::Slow(None)),
-            FastHash::Hash(h) => {
-                let Some(mut s) = (match rt.get_mut(sid) {
-                    Some(PyObject::Set(s)) => Some(std::mem::take(s)),
-                    _ => None,
-                }) else {
-                    return Err(FastPathErr::NotDict);
-                };
-                let res = s.remove_fast(rt, h, key);
-                if let Some(PyObject::Set(slot)) = rt.get_mut(sid) {
-                    *slot = s;
-                }
-                match res {
-                    Ok(removed) => Ok(removed),
-                    Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
-                }
+            match s.remove_fast(h, key) {
+                Ok(removed) => Ok(removed),
+                Err(SlowPath) => Err(FastPathErr::Slow(Some(h))),
             }
-        }
-    });
+        })
+        .unwrap_or(Err(FastPathErr::NotDict)),
+    };
 
     match fast {
         Ok(Some(ek)) => {
@@ -2208,7 +2130,7 @@ pub fn set_remove(sid: ObjId, key: PyVal) -> Result<bool, PyExc> {
         }
         Ok(None) | Err(FastPathErr::NotDict) => Ok(false),
         Err(FastPathErr::Unhashable(ty)) => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", format!("unhashable type: '{ty}'")));
+            raise_msg("TypeError", format!("unhashable type: '{ty}'"));
             Err(PyExc)
         }
         Err(FastPathErr::Slow(known_hash)) => {
@@ -2223,10 +2145,7 @@ pub fn set_remove(sid: ObjId, key: PyVal) -> Result<bool, PyExc> {
 
 fn set_remove_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
     for _retry in 0..8 {
-        let (ver, candidates): (u64, Vec<(usize, usize, PyVal)>) = with_rt(|rt| {
-            let Some(PyObject::Set(s)) = rt.get(sid) else {
-                return (0, Vec::new());
-            };
+        let (ver, candidates): (u64, Vec<(usize, usize, PyVal)>) = with_set(sid, |s| {
             if s.len == 0 || s.indices.is_empty() {
                 return (s.version, Vec::new());
             }
@@ -2261,11 +2180,7 @@ fn set_remove_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
             if ops::has_exc() {
                 return Err(PyExc);
             }
-            let cur_ver = with_rt(|rt| match rt.get(sid) {
-                Some(PyObject::Set(s)) => s.version,
-                _ => ver,
-            });
-            if cur_ver != ver {
+            if set_version_or(sid, ver) != ver {
                 mutated = true;
                 break;
             }
@@ -2280,8 +2195,8 @@ fn set_remove_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
         let Some((slot_idx, idx)) = matched else {
             return Ok(false);
         };
-        let removed = with_rt_mut(|rt| {
-            let Some(PyObject::Set(s)) = rt.get_mut(sid) else {
+        let removed = arena::with_obj_mut(sid, |o| {
+            let PyObject::Set(s) = o else {
                 return None;
             };
             if s.version != ver {
@@ -2293,7 +2208,8 @@ fn set_remove_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
             s.version = s.version.wrapping_add(1);
             s.size_version = s.size_version.wrapping_add(1);
             Some(ek)
-        });
+        })
+        .flatten();
         if let Some(ek) = removed {
             dec_ref(ek);
             return Ok(true);
@@ -2304,7 +2220,7 @@ fn set_remove_slow(sid: ObjId, hash: u64, key: PyVal) -> Result<bool, PyExc> {
 
 /// Allocates a new `PyObject::Dict` populated from `items` (re-entrancy safe).
 pub fn alloc_dict_from_pairs(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
-    let dict = with_rt_mut(|rt| rt.alloc(PyObject::Dict(PyDict::with_capacity(pairs.len()))));
+    let dict = crate::heap::alloc(PyObject::Dict(PyDict::with_capacity(pairs.len())));
     if let Some(did) = dict.as_obj() {
         for (k, v) in pairs {
             if dict_set(did, k, v).is_err() {
@@ -2317,7 +2233,7 @@ pub fn alloc_dict_from_pairs(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
 
 /// Allocates a new `PyObject::Set` populated from `items` (re-entrancy safe).
 pub fn alloc_set_from_items(items: Vec<PyVal>) -> PyVal {
-    let set = with_rt_mut(|rt| rt.alloc(PyObject::Set(PySet::with_capacity(items.len()))));
+    let set = crate::heap::alloc(PyObject::Set(PySet::with_capacity(items.len())));
     if let Some(sid) = set.as_obj() {
         for item in items {
             if set_add(sid, item).is_err() {
@@ -2328,16 +2244,44 @@ pub fn alloc_set_from_items(items: Vec<PyVal>) -> PyVal {
     set
 }
 
+#[inline]
+fn dict_pairs_if_len(aid: ObjId, bid: ObjId) -> Option<Vec<(PyVal, PyVal)>> {
+    let blen = arena::with_obj(bid, |o| match o {
+        PyObject::Dict(b) => Some(b.len),
+        _ => None,
+    })
+    .flatten()?;
+    arena::with_obj(aid, |o| match o {
+        PyObject::Dict(a) if a.len == blen => Some(a.pairs_vec()),
+        _ => None,
+    })
+    .flatten()
+}
+
+#[inline]
+fn set_len_of(sid: ObjId) -> Option<usize> {
+    arena::with_obj(sid, |o| match o {
+        PyObject::Set(s) => Some(s.len),
+        _ => None,
+    })
+    .flatten()
+}
+
+#[inline]
+fn set_items_of(sid: ObjId) -> Vec<PyVal> {
+    arena::with_obj(sid, |o| match o {
+        PyObject::Set(s) => s.items_vec(),
+        _ => Vec::new(),
+    })
+    .unwrap_or_default()
+}
+
 /// O(N) dictionary equality (`d1 == d2`) using hash probing on `bid`.
 pub fn dict_eq(aid: ObjId, bid: ObjId) -> bool {
     if aid == bid {
         return true;
     }
-    let pairs = with_rt(|rt| match (rt.get(aid), rt.get(bid)) {
-        (Some(PyObject::Dict(a)), Some(PyObject::Dict(b))) if a.len == b.len => Some(a.pairs_vec()),
-        _ => None,
-    });
-    let Some(pairs) = pairs else {
+    let Some(pairs) = dict_pairs_if_len(aid, bid) else {
         return false;
     };
     for (k, v) in pairs {
@@ -2358,14 +2302,13 @@ pub fn set_eq(aid: ObjId, bid: ObjId) -> bool {
     if aid == bid {
         return true;
     }
-    let items = with_rt(|rt| match (rt.get(aid), rt.get(bid)) {
-        (Some(PyObject::Set(a)), Some(PyObject::Set(b))) if a.len == b.len => Some(a.items_vec()),
-        _ => None,
-    });
-    let Some(items) = items else {
+    let (Some(la), Some(lb)) = (set_len_of(aid), set_len_of(bid)) else {
         return false;
     };
-    for x in items {
+    if la != lb {
+        return false;
+    }
+    for x in set_items_of(aid) {
         match set_contains(bid, x) {
             Ok(true) => {}
             _ => return false,
@@ -2379,14 +2322,13 @@ pub fn set_issubset(aid: ObjId, bid: ObjId) -> bool {
     if aid == bid {
         return true;
     }
-    let items = with_rt(|rt| match (rt.get(aid), rt.get(bid)) {
-        (Some(PyObject::Set(a)), Some(PyObject::Set(b))) if a.len <= b.len => Some(a.items_vec()),
-        _ => None,
-    });
-    let Some(items) = items else {
+    let (Some(la), Some(lb)) = (set_len_of(aid), set_len_of(bid)) else {
         return false;
     };
-    for x in items {
+    if la > lb {
+        return false;
+    }
+    for x in set_items_of(aid) {
         match set_contains(bid, x) {
             Ok(true) => {}
             _ => return false,
@@ -2415,16 +2357,13 @@ pub fn set_isdisjoint_iter(sid: ObjId, other: PyVal) -> bool {
 pub fn set_binop(op: u8, aid: ObjId, bid: ObjId) -> PyVal {
     match op {
         ops::BINOP_BITOR => {
-            let mut out = with_rt(|rt| match rt.get(aid) {
-                Some(PyObject::Set(a)) => a.clone(),
+            let out = arena::with_obj(aid, |o| match o {
+                PyObject::Set(a) => a.clone(),
                 _ => PySet::new(),
-            });
-            let _ = &mut out;
-            let res = with_rt_mut(|rt| rt.alloc(PyObject::Set(out)));
-            let b_items = with_rt(|rt| match rt.get(bid) {
-                Some(PyObject::Set(b)) => b.items_vec(),
-                _ => Vec::new(),
-            });
+            })
+            .unwrap_or_default();
+            let res = crate::heap::alloc(PyObject::Set(out));
+            let b_items = set_items_of(bid);
             if let Some(rid) = res.as_obj() {
                 for x in b_items {
                     if set_add(rid, x).is_err() {
@@ -2435,22 +2374,11 @@ pub fn set_binop(op: u8, aid: ObjId, bid: ObjId) -> PyVal {
             res
         }
         ops::BINOP_BITAND => {
-            let (small_id, big_id) = with_rt(|rt| {
-                let la = match rt.get(aid) {
-                    Some(PyObject::Set(a)) => a.len,
-                    _ => 0,
-                };
-                let lb = match rt.get(bid) {
-                    Some(PyObject::Set(b)) => b.len,
-                    _ => 0,
-                };
-                if la <= lb { (aid, bid) } else { (bid, aid) }
-            });
-            let small_items = with_rt(|rt| match rt.get(small_id) {
-                Some(PyObject::Set(s)) => s.items_vec(),
-                _ => Vec::new(),
-            });
-            let res = with_rt_mut(|rt| rt.alloc(PyObject::Set(PySet::new())));
+            let la = set_len_of(aid).unwrap_or(0);
+            let lb = set_len_of(bid).unwrap_or(0);
+            let (small_id, big_id) = if la <= lb { (aid, bid) } else { (bid, aid) };
+            let small_items = set_items_of(small_id);
+            let res = crate::heap::make_set_empty();
             if let Some(rid) = res.as_obj() {
                 for x in small_items {
                     match set_contains(big_id, x) {
@@ -2467,11 +2395,8 @@ pub fn set_binop(op: u8, aid: ObjId, bid: ObjId) -> PyVal {
             res
         }
         ops::BINOP_SUB => {
-            let a_items = with_rt(|rt| match rt.get(aid) {
-                Some(PyObject::Set(a)) => a.items_vec(),
-                _ => Vec::new(),
-            });
-            let res = with_rt_mut(|rt| rt.alloc(PyObject::Set(PySet::new())));
+            let a_items = set_items_of(aid);
+            let res = crate::heap::make_set_empty();
             if let Some(rid) = res.as_obj() {
                 for x in a_items {
                     match set_contains(bid, x) {
@@ -2488,15 +2413,9 @@ pub fn set_binop(op: u8, aid: ObjId, bid: ObjId) -> PyVal {
             res
         }
         ops::BINOP_BITXOR => {
-            let a_items = with_rt(|rt| match rt.get(aid) {
-                Some(PyObject::Set(a)) => a.items_vec(),
-                _ => Vec::new(),
-            });
-            let b_items = with_rt(|rt| match rt.get(bid) {
-                Some(PyObject::Set(b)) => b.items_vec(),
-                _ => Vec::new(),
-            });
-            let res = with_rt_mut(|rt| rt.alloc(PyObject::Set(PySet::new())));
+            let a_items = set_items_of(aid);
+            let b_items = set_items_of(bid);
+            let res = crate::heap::make_set_empty();
             if let Some(rid) = res.as_obj() {
                 for x in a_items {
                     match set_contains(bid, x) {
@@ -2532,18 +2451,16 @@ pub fn dict_view_contains(dict_id: ObjId, kind: DictViewKind, needle: PyVal) -> 
     match kind {
         DictViewKind::Keys => dict_get(dict_id, needle).ok().flatten().is_some(),
         DictViewKind::Values => {
-            let vals = with_rt(|rt| match rt.get(dict_id) {
-                Some(PyObject::Dict(d)) => d.values_vec(),
-                _ => Vec::new(),
-            });
+            let vals = with_dict(dict_id, |d| d.values_vec());
             vals.into_iter().any(|v| ops::py_eq(needle, v))
         }
         DictViewKind::Items => {
-            let kv = with_rt(|rt| {
-                needle.as_obj().and_then(|nid| match rt.get(nid) {
-                    Some(PyObject::Tuple(elts)) if elts.len() == 2 => Some((elts[0], elts[1])),
+            let kv = needle.as_obj().and_then(|nid| {
+                arena::with_obj(nid, |o| match o {
+                    PyObject::Tuple(elts) if elts.len() == 2 => Some((elts[0], elts[1])),
                     _ => None,
                 })
+                .flatten()
             });
             let Some((k, v)) = kv else {
                 return false;
@@ -2564,44 +2481,35 @@ pub fn materialize_as_set(val: PyVal) -> Option<ObjId> {
         DictItems(ObjId),
         Iterable,
     }
-    let src = with_rt(|rt| {
-        let Some(oid) = val.as_obj() else {
-            return Source::Iterable;
-        };
-        match rt.get(oid) {
-            Some(PyObject::Set(_)) => Source::ExistingSet(oid),
-            Some(PyObject::DictView {
+    let src = match val.as_obj() {
+        None => Source::Iterable,
+        Some(oid) => arena::with_obj(oid, |o| match o {
+            PyObject::Set(_) => Source::ExistingSet(oid),
+            PyObject::DictView {
                 dict_id,
                 kind: DictViewKind::Keys,
-            }) => Source::DictKeys(*dict_id),
-            Some(PyObject::DictView {
+            } => Source::DictKeys(*dict_id),
+            PyObject::DictView {
                 dict_id,
                 kind: DictViewKind::Items,
-            }) => Source::DictItems(*dict_id),
+            } => Source::DictItems(*dict_id),
             _ => Source::Iterable,
-        }
-    });
+        })
+        .unwrap_or(Source::Iterable),
+    };
     match src {
         Source::ExistingSet(sid) => Some(sid),
         Source::DictKeys(did) => {
-            let keys = with_rt(|rt| match rt.get(did) {
-                Some(PyObject::Dict(d)) => d.keys_vec(),
-                _ => Vec::new(),
-            });
+            let keys = with_dict(did, |d| d.keys_vec());
             let s = alloc_set_from_items(keys);
             if ops::has_exc() { None } else { s.as_obj() }
         }
         Source::DictItems(did) => {
-            let pairs = with_rt(|rt| match rt.get(did) {
-                Some(PyObject::Dict(d)) => d.pairs_vec(),
-                _ => Vec::new(),
-            });
-            let tups: Vec<PyVal> = with_rt_mut(|rt| {
-                pairs
-                    .into_iter()
-                    .map(|(k, v)| rt.alloc(PyObject::Tuple(vec![k, v])))
-                    .collect()
-            });
+            let pairs = with_dict(did, |d| d.pairs_vec());
+            let tups: Vec<PyVal> = pairs
+                .into_iter()
+                .map(|(k, v)| crate::heap::alloc(PyObject::Tuple(vec![k, v])))
+                .collect();
             let s = alloc_set_from_items(tups);
             if ops::has_exc() { None } else { s.as_obj() }
         }
@@ -2629,17 +2537,8 @@ pub fn set_like_eq(a: PyVal, b: PyVal) -> bool {
 pub fn set_like_cmp(op: u8, a: PyVal, b: PyVal) -> Option<bool> {
     let sa = materialize_as_set(a)?;
     let sb = materialize_as_set(b)?;
-    let (la, lb) = with_rt(|rt| {
-        let la = match rt.get(sa) {
-            Some(PyObject::Set(s)) => s.len,
-            _ => 0,
-        };
-        let lb = match rt.get(sb) {
-            Some(PyObject::Set(s)) => s.len,
-            _ => 0,
-        };
-        (la, lb)
-    });
+    let la = set_len_of(sa).unwrap_or(0);
+    let lb = set_len_of(sb).unwrap_or(0);
     Some(match op {
         ops::CMP_LTE => set_issubset(sa, sb),
         ops::CMP_LT => la < lb && set_issubset(sa, sb),
@@ -2648,4 +2547,3 @@ pub fn set_like_cmp(op: u8, a: PyVal, b: PyVal) -> Option<bool> {
         _ => false,
     })
 }
-

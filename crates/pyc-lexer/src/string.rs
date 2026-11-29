@@ -16,7 +16,14 @@ pub fn decode_string_literal(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PyStr {
     let body = strip_string_delimiters(raw_token, flags);
-    decode_str_body(body, flags.contains(TokenFlags::RAW), false, range, version, diagnostics)
+    decode_str_body(
+        body,
+        flags.contains(TokenFlags::RAW),
+        false,
+        range,
+        version,
+        diagnostics,
+    )
 }
 
 /// Decodes an `FStringMiddle` or `TStringMiddle` token body (already stripped of outer quotes).
@@ -431,7 +438,12 @@ fn decode_str_body(
                     // Unrecognized escape sequence: emit warning (3.6+) and keep backslash + char.
                     let rest = body.get(i..).unwrap_or("");
                     if let Some(ch) = rest.chars().next() {
-                        emit_invalid_escape_warning(&format!("\\{ch}"), range, version, diagnostics);
+                        emit_invalid_escape_warning(
+                            &format!("\\{ch}"),
+                            range,
+                            version,
+                            diagnostics,
+                        );
                         out.push_char('\\');
                         out.push_char(ch);
                         i += ch.len_utf8();
@@ -513,10 +525,7 @@ pub fn extract_ftstring_expr_text(src: &str, range: TextRange) -> PyStr {
                 }
                 continue;
             }
-            if b == q
-                && bytes.len() >= i + qlen
-                && bytes[i..i + qlen].iter().all(|&c| c == q)
-            {
+            if b == q && bytes.len() >= i + qlen && bytes[i..i + qlen].iter().all(|&c| c == q) {
                 for _ in 0..qlen {
                     out.push(q as char);
                 }
@@ -552,13 +561,12 @@ pub fn extract_ftstring_expr_text(src: &str, range: TextRange) -> PyStr {
         }
 
         if b == b'\'' || b == b'"' {
-            let qlen = if bytes.get(i + 1).copied() == Some(b)
-                && bytes.get(i + 2).copied() == Some(b)
-            {
-                3
-            } else {
-                1
-            };
+            let qlen =
+                if bytes.get(i + 1).copied() == Some(b) && bytes.get(i + 2).copied() == Some(b) {
+                    3
+                } else {
+                    1
+                };
             for _ in 0..qlen {
                 out.push(b as char);
             }

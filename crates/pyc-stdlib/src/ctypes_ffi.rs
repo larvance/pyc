@@ -30,13 +30,8 @@ struct FfiCif {
     _opaque: [u64; 16],
 }
 
-type FfiPrepCifFn = unsafe extern "C" fn(
-    *mut FfiCif,
-    c_int,
-    c_uint,
-    *mut c_void,
-    *mut *mut c_void,
-) -> c_int;
+type FfiPrepCifFn =
+    unsafe extern "C" fn(*mut FfiCif, c_int, c_uint, *mut c_void, *mut *mut c_void) -> c_int;
 type FfiCallFn = unsafe extern "C" fn(*mut FfiCif, *mut c_void, *mut c_void, *mut *mut c_void);
 
 struct LibFfiApi {
@@ -160,7 +155,10 @@ fn make_c_value_obj(kind: CTypeKind, init_bytes: Vec<u8>) -> PyVal {
     let ga = make_fn("__getattr__", move |args, _| {
         let attr = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
         if attr != "value" {
-            return raise_exc("AttributeError", format!("c_value has no attribute '{attr}'"));
+            return raise_exc(
+                "AttributeError",
+                format!("c_value has no attribute '{attr}'"),
+            );
         }
         let Ok(g) = d1.lock() else {
             return PyVal::NONE;
@@ -239,10 +237,18 @@ fn py_to_storage(kind: CTypeKind, val: PyVal, keepalive_cstrs: &mut Vec<CString>
         CTypeKind::Bool => slot[0] = u8::from(ops::py_truthy(v)),
         CTypeKind::Int8 => slot[0] = (as_i64(v).unwrap_or(0) as i8) as u8,
         CTypeKind::UInt8 => slot[0] = as_i64(v).unwrap_or(0) as u8,
-        CTypeKind::Int16 => slot[..2].copy_from_slice(&(as_i64(v).unwrap_or(0) as i16).to_ne_bytes()),
-        CTypeKind::UInt16 => slot[..2].copy_from_slice(&(as_i64(v).unwrap_or(0) as u16).to_ne_bytes()),
-        CTypeKind::Int32 => slot[..4].copy_from_slice(&(as_i64(v).unwrap_or(0) as i32).to_ne_bytes()),
-        CTypeKind::UInt32 => slot[..4].copy_from_slice(&(as_i64(v).unwrap_or(0) as u32).to_ne_bytes()),
+        CTypeKind::Int16 => {
+            slot[..2].copy_from_slice(&(as_i64(v).unwrap_or(0) as i16).to_ne_bytes())
+        }
+        CTypeKind::UInt16 => {
+            slot[..2].copy_from_slice(&(as_i64(v).unwrap_or(0) as u16).to_ne_bytes())
+        }
+        CTypeKind::Int32 => {
+            slot[..4].copy_from_slice(&(as_i64(v).unwrap_or(0) as i32).to_ne_bytes())
+        }
+        CTypeKind::UInt32 => {
+            slot[..4].copy_from_slice(&(as_i64(v).unwrap_or(0) as u32).to_ne_bytes())
+        }
         CTypeKind::Int64 => slot.copy_from_slice(&as_i64(v).unwrap_or(0).to_ne_bytes()),
         CTypeKind::UInt64 | CTypeKind::VoidP => {
             let n = if v.is_none() {
@@ -252,7 +258,9 @@ fn py_to_storage(kind: CTypeKind, val: PyVal, keepalive_cstrs: &mut Vec<CString>
             };
             slot.copy_from_slice(&n.to_ne_bytes());
         }
-        CTypeKind::Float => slot[..4].copy_from_slice(&(as_f64(v).unwrap_or(0.0) as f32).to_ne_bytes()),
+        CTypeKind::Float => {
+            slot[..4].copy_from_slice(&(as_f64(v).unwrap_or(0.0) as f32).to_ne_bytes())
+        }
         CTypeKind::Double => slot.copy_from_slice(&as_f64(v).unwrap_or(0.0).to_ne_bytes()),
         CTypeKind::CharP => {
             if v.is_none() {
@@ -285,11 +293,7 @@ fn make_ctype_ctor(name: &str, kind: CTypeKind) -> PyVal {
         let sz = kind.size_bytes().max(1);
         make_c_value_obj(kind, slot[..sz].to_vec())
     });
-    make_native_obj_with(
-        name,
-        vec![("__call__".to_owned(), call_fn)],
-        CTypeTag(kind),
-    )
+    make_native_obj_with(name, vec![("__call__".to_owned(), call_fn)], CTypeTag(kind))
 }
 
 fn kind_from_py_type(v: PyVal) -> CTypeKind {
@@ -320,22 +324,26 @@ fn make_cfunc_obj(sym_name: String, sym_ptr: usize) -> PyVal {
             return raise_exc("RuntimeError", "libffi.so.8 not available");
         };
         if let Some(self_v) = sh.lock().ok().and_then(|g| *g) {
-            let at = pyc_rt::heap::with_rt(|rt| {
-                self_v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(pyc_rt::heap::PyObject::NativeObj { attrs, .. }) => attrs
-                        .iter()
-                        .find(|(k, _)| k == "argtypes")
-                        .map(|(_, v)| *v),
-                    _ => None,
+            let at = pyc_rt::heap::with_rt(|_rt| {
+                self_v.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        pyc_rt::heap::PyObject::NativeObj { attrs, .. } => {
+                            attrs.iter().find(|(k, _)| k == "argtypes").map(|(_, v)| *v)
+                        }
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             });
-            let rtv = pyc_rt::heap::with_rt(|rt| {
-                self_v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(pyc_rt::heap::PyObject::NativeObj { attrs, .. }) => attrs
-                        .iter()
-                        .find(|(k, _)| k == "restype")
-                        .map(|(_, v)| *v),
-                    _ => None,
+            let rtv = pyc_rt::heap::with_rt(|_rt| {
+                self_v.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        pyc_rt::heap::PyObject::NativeObj { attrs, .. } => {
+                            attrs.iter().find(|(k, _)| k == "restype").map(|(_, v)| *v)
+                        }
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             });
             if let Ok(mut g) = st1.lock() {
@@ -399,7 +407,9 @@ fn make_cfunc_obj(sym_name: String, sym_ptr: usize) -> PyVal {
             .iter_mut()
             .map(|s| s.as_mut_ptr().cast::<c_void>())
             .collect();
-        let mut cif = FfiCif { _opaque: [0u64; 16] };
+        let mut cif = FfiCif {
+            _opaque: [0u64; 16],
+        };
         let mut ret_slot = [0u8; 16];
 
         unsafe {
@@ -496,10 +506,7 @@ pub(crate) fn build_ctypes_module(name: &str) -> PyVal {
             };
             let ptr = unsafe { dlsym(h_addr as *mut c_void, cs.as_ptr()) };
             if ptr.is_null() {
-                return raise_exc(
-                    "AttributeError",
-                    format!("undefined symbol: {sym_name}"),
-                );
+                return raise_exc("AttributeError", format!("undefined symbol: {sym_name}"));
             }
             let fobj = make_cfunc_obj(sym_name.clone(), ptr as usize);
             pyc_rt::heap::inc_ref(fobj);
@@ -549,24 +556,78 @@ pub(crate) fn build_ctypes_module(name: &str) -> PyVal {
         name,
         vec![
             ("CDLL".to_owned(), cdll_ctor),
-            ("c_bool".to_owned(), make_ctype_ctor("c_bool", CTypeKind::Bool)),
-            ("c_byte".to_owned(), make_ctype_ctor("c_byte", CTypeKind::Int8)),
-            ("c_ubyte".to_owned(), make_ctype_ctor("c_ubyte", CTypeKind::UInt8)),
-            ("c_short".to_owned(), make_ctype_ctor("c_short", CTypeKind::Int16)),
-            ("c_ushort".to_owned(), make_ctype_ctor("c_ushort", CTypeKind::UInt16)),
-            ("c_int".to_owned(), make_ctype_ctor("c_int", CTypeKind::Int32)),
-            ("c_uint".to_owned(), make_ctype_ctor("c_uint", CTypeKind::UInt32)),
-            ("c_int32".to_owned(), make_ctype_ctor("c_int32", CTypeKind::Int32)),
-            ("c_uint32".to_owned(), make_ctype_ctor("c_uint32", CTypeKind::UInt32)),
-            ("c_long".to_owned(), make_ctype_ctor("c_long", CTypeKind::Int64)),
-            ("c_ulong".to_owned(), make_ctype_ctor("c_ulong", CTypeKind::UInt64)),
-            ("c_int64".to_owned(), make_ctype_ctor("c_int64", CTypeKind::Int64)),
-            ("c_uint64".to_owned(), make_ctype_ctor("c_uint64", CTypeKind::UInt64)),
-            ("c_size_t".to_owned(), make_ctype_ctor("c_size_t", CTypeKind::UInt64)),
-            ("c_float".to_owned(), make_ctype_ctor("c_float", CTypeKind::Float)),
-            ("c_double".to_owned(), make_ctype_ctor("c_double", CTypeKind::Double)),
-            ("c_char_p".to_owned(), make_ctype_ctor("c_char_p", CTypeKind::CharP)),
-            ("c_void_p".to_owned(), make_ctype_ctor("c_void_p", CTypeKind::VoidP)),
+            (
+                "c_bool".to_owned(),
+                make_ctype_ctor("c_bool", CTypeKind::Bool),
+            ),
+            (
+                "c_byte".to_owned(),
+                make_ctype_ctor("c_byte", CTypeKind::Int8),
+            ),
+            (
+                "c_ubyte".to_owned(),
+                make_ctype_ctor("c_ubyte", CTypeKind::UInt8),
+            ),
+            (
+                "c_short".to_owned(),
+                make_ctype_ctor("c_short", CTypeKind::Int16),
+            ),
+            (
+                "c_ushort".to_owned(),
+                make_ctype_ctor("c_ushort", CTypeKind::UInt16),
+            ),
+            (
+                "c_int".to_owned(),
+                make_ctype_ctor("c_int", CTypeKind::Int32),
+            ),
+            (
+                "c_uint".to_owned(),
+                make_ctype_ctor("c_uint", CTypeKind::UInt32),
+            ),
+            (
+                "c_int32".to_owned(),
+                make_ctype_ctor("c_int32", CTypeKind::Int32),
+            ),
+            (
+                "c_uint32".to_owned(),
+                make_ctype_ctor("c_uint32", CTypeKind::UInt32),
+            ),
+            (
+                "c_long".to_owned(),
+                make_ctype_ctor("c_long", CTypeKind::Int64),
+            ),
+            (
+                "c_ulong".to_owned(),
+                make_ctype_ctor("c_ulong", CTypeKind::UInt64),
+            ),
+            (
+                "c_int64".to_owned(),
+                make_ctype_ctor("c_int64", CTypeKind::Int64),
+            ),
+            (
+                "c_uint64".to_owned(),
+                make_ctype_ctor("c_uint64", CTypeKind::UInt64),
+            ),
+            (
+                "c_size_t".to_owned(),
+                make_ctype_ctor("c_size_t", CTypeKind::UInt64),
+            ),
+            (
+                "c_float".to_owned(),
+                make_ctype_ctor("c_float", CTypeKind::Float),
+            ),
+            (
+                "c_double".to_owned(),
+                make_ctype_ctor("c_double", CTypeKind::Double),
+            ),
+            (
+                "c_char_p".to_owned(),
+                make_ctype_ctor("c_char_p", CTypeKind::CharP),
+            ),
+            (
+                "c_void_p".to_owned(),
+                make_ctype_ctor("c_void_p", CTypeKind::VoidP),
+            ),
             ("sizeof".to_owned(), sizeof_fn),
             ("create_string_buffer".to_owned(), create_str_buf),
         ],

@@ -158,13 +158,20 @@ print(round(simulate_physics(400000), 3))
     assert!(
         sroa_f64_locals >= 6,
         "expected SROA to scalar-replace Vec3 fields into unboxed Float64 locals, found {sroa_f64_locals} in locals: {:?}",
-        sim_fn.locals.iter().map(|l| (&l.name, l.ty)).collect::<Vec<_>>()
+        sim_fn
+            .locals
+            .iter()
+            .map(|l| (&l.name, l.ty))
+            .collect::<Vec<_>>()
     );
 
     // 2. Differential parity + wall-clock speedup verification vs CPython 3.14!
     let (expected, cpy_secs) = run_cpython_timed(src);
     let (actual, pyc_secs) = run_aot_timed("vec3_sroa", src);
-    assert_eq!(actual, expected, "Phase 13 Vec3 SROA physics parity mismatch");
+    assert_eq!(
+        actual, expected,
+        "Phase 13 Vec3 SROA physics parity mismatch"
+    );
 
     let speedup = cpy_secs / pyc_secs.max(1e-6);
     eprintln!(

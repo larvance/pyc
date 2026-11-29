@@ -195,7 +195,10 @@ print("has_file:", __file__.endswith("main.py"), pkg.core.__file__.endswith("cor
         out1.status.success(),
         "app1 failed:\nstdout:\n{stdout1}\nstderr:\n{stderr1}"
     );
-    assert_eq!(stdout1, expected, "multi-module AOT mismatch vs CPython 3.14");
+    assert_eq!(
+        stdout1, expected,
+        "multi-module AOT mismatch vs CPython 3.14"
+    );
 
     // Build 2: warm incremental `.pyc_cache/`!
     let exe2 = root.join("app2");
@@ -269,7 +272,10 @@ print("colorsys:", round(r, 2), round(g, 2), round(b, 2))
 
     let expected = run_cpython_code(src);
     let actual = run_aot_single("jit_eval_exec", src);
-    assert_eq!(actual, expected, "JIT eval/exec/import mismatch vs CPython 3.14");
+    assert_eq!(
+        actual, expected,
+        "JIT eval/exec/import mismatch vs CPython 3.14"
+    );
 }
 
 #[test]

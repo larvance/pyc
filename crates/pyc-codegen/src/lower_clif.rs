@@ -144,7 +144,8 @@ pub fn compile_ir_into_module_ex<M: Module>(
         for &pt in &f.param_types {
             sig.params.push(AbiParam::new(ir_to_clif_type(pt)));
         }
-        sig.returns.push(AbiParam::new(ir_to_clif_type(f.return_type)));
+        sig.returns
+            .push(AbiParam::new(ir_to_clif_type(f.return_type)));
         let (sym_name, linkage) = if f.id == ir_module.entry {
             (format!("{sym_prefix}entry"), entry_linkage)
         } else {
@@ -930,10 +931,18 @@ fn compile_ir_function<M: Module>(
                 );
             }
             if uses_dyn {
-                call_void_rt(rt.frame_enter, &[], obj_module, &mut func_refs, &mut builder);
+                call_void_rt(
+                    rt.frame_enter,
+                    &[],
+                    obj_module,
+                    &mut func_refs,
+                    &mut builder,
+                );
             }
             // Initialize every local variable in entry block to a safe default so all CFG paths define it.
-            let none_bits = builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64);
+            let none_bits = builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64);
             let zero_i64 = builder.ins().iconst(types::I64, 0);
             let zero_f64 = builder.ins().f64const(0.0);
             let zero_i8 = builder.ins().iconst(types::I8, 0);
@@ -969,7 +978,9 @@ fn compile_ir_function<M: Module>(
                         &mut builder,
                     );
                 }
-                let none_v = builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64);
+                let none_v = builder
+                    .ins()
+                    .iconst(types::I64, PyVal::NONE.to_bits() as i64);
                 val_map.insert(inst.result, none_v);
                 inst_idx += 1;
                 continue;
@@ -1037,7 +1048,9 @@ fn compile_ir_function<M: Module>(
                 builder.ins().jump(cont_bb, &[]);
 
                 builder.switch_to_block(cont_bb);
-                let none_v = builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64);
+                let none_v = builder
+                    .ins()
+                    .iconst(types::I64, PyVal::NONE.to_bits() as i64);
                 val_map.insert(inst.result, none_v);
                 val_map.insert(bb.insts[inst_idx + 1].result, none_v);
                 inst_idx += 2;
@@ -1109,7 +1122,13 @@ fn compile_ir_function<M: Module>(
                     _ => false,
                 };
                 if is_stmt_store {
-                    call_void_rt(rt.drain_temps, &[], obj_module, &mut func_refs, &mut builder);
+                    call_void_rt(
+                        rt.drain_temps,
+                        &[],
+                        obj_module,
+                        &mut func_refs,
+                        &mut builder,
+                    );
                 }
             }
             inst_idx += 1;
@@ -1133,7 +1152,13 @@ fn compile_ir_function<M: Module>(
                     && rpo_pos.get(&target).is_some_and(|&tp| tp <= rpo_idx)
                     && live_in.get(&target).is_some_and(FxHashSet::is_empty)
                 {
-                    call_void_rt(rt.drain_temps, &[], obj_module, &mut func_refs, &mut builder);
+                    call_void_rt(
+                        rt.drain_temps,
+                        &[],
+                        obj_module,
+                        &mut func_refs,
+                        &mut builder,
+                    );
                 }
                 if let Some(&tbb) = clif_blocks.get(&target) {
                     builder.ins().jump(tbb, &[]);
@@ -1180,7 +1205,9 @@ fn compile_ir_function<M: Module>(
                     let ret_dyn = if ir_fn.return_type == IrType::Dyn {
                         v
                     } else {
-                        builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+                        builder
+                            .ins()
+                            .iconst(types::I64, PyVal::NONE.to_bits() as i64)
                     };
                     call_void_rt(
                         rt.frame_exit,
@@ -1204,9 +1231,17 @@ fn compile_ir_function<M: Module>(
     // Populate the shared cold hardware-overflow deoptimization block if created.
     if let Some(dbb) = deopt_bb {
         builder.switch_to_block(dbb);
-        call_void_rt(rt.signal_deopt, &[], obj_module, &mut func_refs, &mut builder);
+        call_void_rt(
+            rt.signal_deopt,
+            &[],
+            obj_module,
+            &mut func_refs,
+            &mut builder,
+        );
         if uses_dyn {
-            let none_v = builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64);
+            let none_v = builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64);
             call_void_rt(
                 rt.frame_exit,
                 &[none_v],
@@ -1232,9 +1267,7 @@ fn compile_ir_function<M: Module>(
         .define_function(clif_id, ctx)
         .map_err(|e| format!("define fn {}: {e:?}", ir_fn.name))?;
 
-    if debug_info
-        && let Some(code) = ctx.compiled_code()
-    {
+    if debug_info && let Some(code) = ctx.compiled_code() {
         let code_size = code.buffer.total_size();
         let mut line_entries = Vec::new();
         for msl in code.buffer.get_srclocs_sorted() {
@@ -1289,11 +1322,7 @@ fn emit_call_direct<M: Module>(
         .iter()
         .enumerate()
         .map(|(i, &a)| {
-            let expected_ty = target_fn
-                .param_types
-                .get(i)
-                .copied()
-                .unwrap_or(IrType::Dyn);
+            let expected_ty = target_fn.param_types.get(i).copied().unwrap_or(IrType::Dyn);
             lookup_val(a, expected_ty, val_map, builder)
         })
         .collect();
@@ -1378,18 +1407,17 @@ fn emit_call_direct<M: Module>(
         builder.ins().brif(patched, patch_bb, &[], fast_bb, &[]);
 
         builder.switch_to_block(patch_bb);
-        if fused_box.is_none() && result_ty != IrType::Dyn && let Some(dbb) = deopt_bb {
+        if fused_box.is_none()
+            && result_ty != IrType::Dyn
+            && let Some(dbb) = deopt_bb
+        {
             builder.ins().jump(dbb, &[]);
         } else {
             let boxed_args: Vec<Value> = arg_vals
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| {
-                    let pty = target_fn
-                        .param_types
-                        .get(i)
-                        .copied()
-                        .unwrap_or(IrType::Dyn);
+                    let pty = target_fn.param_types.get(i).copied().unwrap_or(IrType::Dyn);
                     box_scalar(v, pty, obj_module, func_refs, builder)
                 })
                 .collect();
@@ -1421,7 +1449,13 @@ fn emit_call_direct<M: Module>(
                         .iconst(types::I32, i64::try_from(boxed_args.len()).unwrap_or(0)),
                 )
             };
-            let dyn_res = call_rt(rt.call_dyn, &[callee, ap, al], obj_module, func_refs, builder);
+            let dyn_res = call_rt(
+                rt.call_dyn,
+                &[callee, ap, al],
+                obj_module,
+                func_refs,
+                builder,
+            );
             let adapted = unbox_if_needed(dyn_res, out_ir_ty, obj_module, func_refs, builder);
             builder.ins().jump(merge_bb, &[adapted.into()]);
         }
@@ -1455,11 +1489,7 @@ fn emit_call_direct<M: Module>(
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| {
-                    let pty = target_fn
-                        .param_types
-                        .get(i)
-                        .copied()
-                        .unwrap_or(IrType::Dyn);
+                    let pty = target_fn.param_types.get(i).copied().unwrap_or(IrType::Dyn);
                     box_scalar(v, pty, obj_module, func_refs, builder)
                 })
                 .collect();
@@ -1575,7 +1605,9 @@ fn emit_inst<M: Module>(
         IrOp::ConstInt(n) => builder.ins().iconst(types::I64, *n),
         IrOp::ConstFloat(f) => builder.ins().f64const(*f),
         IrOp::ConstBool(b) => builder.ins().iconst(types::I8, i64::from(*b)),
-        IrOp::ConstNone => builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64),
+        IrOp::ConstNone => builder
+            .ins()
+            .iconst(types::I64, PyVal::NONE.to_bits() as i64),
         IrOp::ConstBigInt(s) => {
             let (p, l) = get_bytes_ptr_len(s.as_bytes(), data_pool, obj_module, builder)?;
             call_rt(rt.const_bigint, &[p, l], obj_module, func_refs, builder)
@@ -1659,9 +1691,7 @@ fn emit_inst<M: Module>(
             let a = get(*v, builder);
             let is_nan = builder.ins().fcmp(FloatCC::Unordered, a, a);
             let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), a);
-            let canon_nan = builder
-                .ins()
-                .iconst(types::I64, 0x7FF8_0000_0000_0000_i64);
+            let canon_nan = builder.ins().iconst(types::I64, 0x7FF8_0000_0000_0000_i64);
             builder.ins().select(is_nan, canon_nan, bits)
         }
         IrOp::UnboxFloat(v) => {
@@ -1690,7 +1720,9 @@ fn emit_inst<M: Module>(
         }
         IrOp::BoxBool(v) => {
             let a = get(*v, builder);
-            let tv = builder.ins().iconst(types::I64, PyVal::TRUE.to_bits() as i64);
+            let tv = builder
+                .ins()
+                .iconst(types::I64, PyVal::TRUE.to_bits() as i64);
             let fv = builder
                 .ins()
                 .iconst(types::I64, PyVal::FALSE.to_bits() as i64);
@@ -1888,12 +1920,16 @@ fn emit_inst<M: Module>(
 
         // --- Dynamic operations ---
         IrOp::DynBinOp(kind, a, b) => {
-            let code = builder.ins().iconst(types::I8, i64::from(encode_binop(*kind)));
+            let code = builder
+                .ins()
+                .iconst(types::I8, i64::from(encode_binop(*kind)));
             let (x, y) = (get(*a, builder), get(*b, builder));
             call_rt(rt.dyn_binop, &[code, x, y], obj_module, func_refs, builder)
         }
         IrOp::DynInplaceBinOp(kind, a, b) => {
-            let code = builder.ins().iconst(types::I8, i64::from(encode_binop(*kind)));
+            let code = builder
+                .ins()
+                .iconst(types::I8, i64::from(encode_binop(*kind)));
             let (x, y) = (get(*a, builder), get(*b, builder));
             call_rt(
                 rt.dyn_inplace_binop,
@@ -1911,7 +1947,9 @@ fn emit_inst<M: Module>(
             call_rt(rt.dyn_unaryop, &[code, x], obj_module, func_refs, builder)
         }
         IrOp::DynCmp(kind, a, b) => {
-            let code = builder.ins().iconst(types::I8, i64::from(encode_cmp(*kind)));
+            let code = builder
+                .ins()
+                .iconst(types::I8, i64::from(encode_cmp(*kind)));
             let (x, y) = (get(*a, builder), get(*b, builder));
             call_rt(rt.dyn_cmp, &[code, x, y], obj_module, func_refs, builder)
         }
@@ -1935,7 +1973,9 @@ fn emit_inst<M: Module>(
                 );
             }
             builder.def_var(local_vars[loc.index()], val);
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::LoadGlobal(name) => {
             let (p, l) = get_bytes_ptr_len(name.as_bytes(), data_pool, obj_module, builder)?;
@@ -1944,7 +1984,13 @@ fn emit_inst<M: Module>(
         IrOp::StoreGlobal(name, v) => {
             let (p, l) = get_bytes_ptr_len(name.as_bytes(), data_pool, obj_module, builder)?;
             let val = get(*v, builder);
-            call_rt(rt.store_global, &[p, l, val], obj_module, func_refs, builder)
+            call_rt(
+                rt.store_global,
+                &[p, l, val],
+                obj_module,
+                func_refs,
+                builder,
+            )
         }
         IrOp::DelGlobal(name) => {
             let (p, l) = get_bytes_ptr_len(name.as_bytes(), data_pool, obj_module, builder)?;
@@ -2010,8 +2056,7 @@ fn emit_inst<M: Module>(
 
             let kw_dict = call_rt(rt.make_dict, &[], obj_module, func_refs, builder);
             for (kname, kv) in kw_defaults {
-                let (kp, kl) =
-                    get_bytes_ptr_len(kname.as_bytes(), data_pool, obj_module, builder)?;
+                let (kp, kl) = get_bytes_ptr_len(kname.as_bytes(), data_pool, obj_module, builder)?;
                 let kstr = call_rt(rt.const_str, &[kp, kl], obj_module, func_refs, builder);
                 let val = get(*kv, builder);
                 call_rt(
@@ -2057,20 +2102,8 @@ fn emit_inst<M: Module>(
 
         // --- Calls ---
         IrOp::CallDirect { func, args } => emit_call_direct(
-            *func,
-            args,
-            result_ty,
-            None,
-            deopt_bb,
-            val_map,
-            ir_module,
-            fn_ids,
-            rt,
-            ptr_ty,
-            data_pool,
-            obj_module,
-            func_refs,
-            builder,
+            *func, args, result_ty, None, deopt_bb, val_map, ir_module, fn_ids, rt, ptr_ty,
+            data_pool, obj_module, func_refs, builder,
         )?,
         IrOp::CallDyn {
             callee,
@@ -2114,7 +2147,11 @@ fn emit_inst<M: Module>(
             args_list,
             kwargs_dict,
         } => {
-            let (c, a, k) = (get(*callee, builder), get(*args_list, builder), get(*kwargs_dict, builder));
+            let (c, a, k) = (
+                get(*callee, builder),
+                get(*args_list, builder),
+                get(*kwargs_dict, builder),
+            );
             call_rt(rt.call_dyn_ex, &[c, a, k], obj_module, func_refs, builder)
         }
 
@@ -2351,7 +2388,9 @@ fn emit_inst<M: Module>(
                 Some(v) => (builder.ins().iconst(types::I8, 1), get(*v, builder)),
                 None => (
                     builder.ins().iconst(types::I8, 0),
-                    builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64),
+                    builder
+                        .ins()
+                        .iconst(types::I64, PyVal::NONE.to_bits() as i64),
                 ),
             };
             call_rt(rt.raise, &[flag, val], obj_module, func_refs, builder)
@@ -2369,7 +2408,9 @@ fn emit_inst<M: Module>(
                 Some(v) => (builder.ins().iconst(types::I8, 1), get(*v, builder)),
                 None => (
                     builder.ins().iconst(types::I8, 0),
-                    builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64),
+                    builder
+                        .ins()
+                        .iconst(types::I64, PyVal::NONE.to_bits() as i64),
                 ),
             };
             call_rt(rt.assert_fail, &[flag, val], obj_module, func_refs, builder)
@@ -2453,18 +2494,16 @@ fn emit_inst<M: Module>(
                 let ln = builder.ins().iconst(types::I32, i64::from(*line));
                 call_rt(rt.tb_set_line, &[ln], obj_module, func_refs, builder)
             } else {
-                builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+                builder
+                    .ins()
+                    .iconst(types::I64, PyVal::NONE.to_bits() as i64)
             }
         }
         IrOp::CheckedIntAdd(a, b) | IrOp::CheckedIntSub(a, b) | IrOp::CheckedIntMul(a, b) => {
             let (x, y) = (get(*a, builder), get(*b, builder));
             let ((res, ovf), big_fn) = match op {
-                IrOp::CheckedIntAdd(_, _) => {
-                    (builder.ins().sadd_overflow(x, y), rt.i64_add_bigint)
-                }
-                IrOp::CheckedIntSub(_, _) => {
-                    (builder.ins().ssub_overflow(x, y), rt.i64_sub_bigint)
-                }
+                IrOp::CheckedIntAdd(_, _) => (builder.ins().sadd_overflow(x, y), rt.i64_add_bigint),
+                IrOp::CheckedIntSub(_, _) => (builder.ins().ssub_overflow(x, y), rt.i64_sub_bigint),
                 _ => (builder.ins().smul_overflow(x, y), rt.i64_mul_bigint),
             };
             let ok_bb = builder.create_block();
@@ -2588,46 +2627,64 @@ fn emit_inst<M: Module>(
             let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
             let addr = builder.ins().iadd(p, i);
             builder.ins().store(MemFlagsData::trusted(), v, addr, 0);
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::BufStoreI64(ptr, idx, val) => {
             let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
             let off = builder.ins().ishl_imm_u(i, 3);
             let addr = builder.ins().iadd(p, off);
             builder.ins().store(MemFlagsData::trusted(), v, addr, 0);
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::BufStoreF64(ptr, idx, val) => {
             let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
             let off = builder.ins().ishl_imm_u(i, 3);
             let addr = builder.ins().iadd(p, off);
             builder.ins().store(MemFlagsData::trusted(), v, addr, 0);
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::BufStoreU8(ptr, idx, val) => {
             let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
             let addr = builder.ins().iadd(p, i);
             let b = builder.ins().ireduce(types::I8, v);
             builder.ins().store(MemFlagsData::trusted(), b, addr, 0);
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::IsInt(val) => {
             let bits = get(*val, builder);
-            let tag_mask = builder.ins().iconst(types::I64, 0xFFFF_0000_0000_0000u64 as i64);
-            let int_tag = builder.ins().iconst(types::I64, 0xFFFA_0000_0000_0000u64 as i64);
+            let tag_mask = builder
+                .ins()
+                .iconst(types::I64, 0xFFFF_0000_0000_0000u64 as i64);
+            let int_tag = builder
+                .ins()
+                .iconst(types::I64, 0xFFFA_0000_0000_0000u64 as i64);
             let masked = builder.ins().band(bits, tag_mask);
             builder.ins().icmp(IntCC::Equal, masked, int_tag)
         }
         IrOp::IsFloat(val) => {
             let bits = get(*val, builder);
-            let qnan = builder.ins().iconst(types::I64, 0xFFF8_0000_0000_0000u64 as i64);
+            let qnan = builder
+                .ins()
+                .iconst(types::I64, 0xFFF8_0000_0000_0000u64 as i64);
             let masked = builder.ins().band(bits, qnan);
             builder.ins().icmp(IntCC::NotEqual, masked, qnan)
         }
         IrOp::IsBool(val) => {
             let bits = get(*val, builder);
-            let tag_mask = builder.ins().iconst(types::I64, 0xFFFF_0000_0000_0000u64 as i64);
-            let bool_tag = builder.ins().iconst(types::I64, 0xFFF9_0000_0000_0000u64 as i64);
+            let tag_mask = builder
+                .ins()
+                .iconst(types::I64, 0xFFFF_0000_0000_0000u64 as i64);
+            let bool_tag = builder
+                .ins()
+                .iconst(types::I64, 0xFFF9_0000_0000_0000u64 as i64);
             let masked = builder.ins().band(bits, tag_mask);
             builder.ins().icmp(IntCC::Equal, masked, bool_tag)
         }
@@ -2638,7 +2695,9 @@ fn emit_inst<M: Module>(
         IrOp::PgoInit(path) => {
             let (p, l) = get_bytes_ptr_len(path.as_bytes(), data_pool, obj_module, builder)?;
             call_rt(rt.pgo_init, &[p, l], obj_module, func_refs, builder);
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::PgoRecordParam {
             fn_name,
@@ -2655,7 +2714,9 @@ fn emit_inst<M: Module>(
                 func_refs,
                 builder,
             );
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::PgoRecordBranch {
             fn_name,
@@ -2672,7 +2733,9 @@ fn emit_inst<M: Module>(
                 func_refs,
                 builder,
             );
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::PgoRecordCall {
             fn_name,
@@ -2689,7 +2752,9 @@ fn emit_inst<M: Module>(
                 func_refs,
                 builder,
             );
-            builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
         }
         IrOp::BufAllocF64(len) => {
             let n = get(*len, builder);
@@ -2720,29 +2785,27 @@ fn emit_inst<M: Module>(
                 let aty = val_types.get(&a).copied().unwrap_or(IrType::Dyn);
                 let raw = get(a, builder);
                 // Boxes scalar-typed values so checked helpers can validate/convert them.
-                let boxed = |raw: Value,
-                                 aty: IrType,
-                                 obj_module: &mut M,
-                                 func_refs: &mut FxHashMap<
-                    ClifFuncId,
-                    cranelift_codegen::ir::FuncRef,
-                >,
-                                 builder: &mut FunctionBuilder<'_>|
-                 -> Value {
-                    match aty {
-                        IrType::Int64 => {
-                            call_rt(rt.box_int, &[raw], obj_module, func_refs, builder)
+                let boxed =
+                    |raw: Value,
+                     aty: IrType,
+                     obj_module: &mut M,
+                     func_refs: &mut FxHashMap<ClifFuncId, cranelift_codegen::ir::FuncRef>,
+                     builder: &mut FunctionBuilder<'_>|
+                     -> Value {
+                        match aty {
+                            IrType::Int64 => {
+                                call_rt(rt.box_int, &[raw], obj_module, func_refs, builder)
+                            }
+                            IrType::Float64 => {
+                                call_rt(rt.box_float, &[raw], obj_module, func_refs, builder)
+                            }
+                            IrType::Bool => {
+                                let wide = builder.ins().uextend(types::I64, raw);
+                                call_rt(rt.box_bool, &[wide], obj_module, func_refs, builder)
+                            }
+                            IrType::Dyn => raw,
                         }
-                        IrType::Float64 => {
-                            call_rt(rt.box_float, &[raw], obj_module, func_refs, builder)
-                        }
-                        IrType::Bool => {
-                            let wide = builder.ins().uextend(types::I64, raw);
-                            call_rt(rt.box_bool, &[wide], obj_module, func_refs, builder)
-                        }
-                        IrType::Dyn => raw,
-                    }
-                };
+                    };
                 let v = if pty.is_int_class() {
                     let wide = match aty {
                         IrType::Int64 => raw,
@@ -2779,7 +2842,13 @@ fn emit_inst<M: Module>(
                     need_exc_check = true;
                     let bx = boxed(raw, aty, obj_module, func_refs, builder);
                     let code = builder.ins().iconst(types::I32, i64::from(pty.code()));
-                    call_rt(rt.native_arg_ptr, &[bx, code], obj_module, func_refs, builder)
+                    call_rt(
+                        rt.native_arg_ptr,
+                        &[bx, code],
+                        obj_module,
+                        func_refs,
+                        builder,
+                    )
                 };
                 call_args.push(v);
             }
@@ -2858,9 +2927,9 @@ fn emit_inst<M: Module>(
             let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
             let raw_ret = builder.inst_results(call).first().copied();
             let native_result = match (ret, raw_ret) {
-                (NativeTy::Void, _) | (_, None) => {
-                    builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
-                }
+                (NativeTy::Void, _) | (_, None) => builder
+                    .ins()
+                    .iconst(types::I64, PyVal::NONE.to_bits() as i64),
                 (NativeTy::Bool, Some(r)) => builder.ins().icmp_imm_s(IntCC::NotEqual, r, 0),
                 (NativeTy::I8, Some(r)) => builder.ins().sextend(types::I64, r),
                 (NativeTy::I16, Some(r)) => builder.ins().sextend(types::I64, r),
@@ -2883,7 +2952,9 @@ fn emit_inst<M: Module>(
             } else if res_ty == types::I8 {
                 builder.ins().iconst(types::I8, 0)
             } else {
-                builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64)
+                builder
+                    .ins()
+                    .iconst(types::I64, PyVal::NONE.to_bits() as i64)
             };
             builder.ins().jump(merge_bb, &[zero.into()]);
 
@@ -3012,10 +3083,7 @@ fn compile_main(
         .map_err(|e| format!("declare main: {e}"))?;
 
     ctx.clear();
-    ctx.func = Function::with_name_signature(
-        cranelift_codegen::ir::UserFuncName::user(2, 0),
-        sig,
-    );
+    ctx.func = Function::with_name_signature(cranelift_codegen::ir::UserFuncName::user(2, 0), sig);
 
     let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
     let bb = builder.create_block();
@@ -3058,7 +3126,8 @@ fn compile_main(
     if !assets.is_empty() {
         let asset_ref = obj_module.declare_func_in_func(rt.register_asset, builder.func);
         for asset in assets {
-            let (np, nl) = intern_bytes(asset.name.as_bytes(), data_pool, obj_module, &mut builder)?;
+            let (np, nl) =
+                intern_bytes(asset.name.as_bytes(), data_pool, obj_module, &mut builder)?;
             let (dp, dl) = intern_bytes(&asset.bytes, data_pool, obj_module, &mut builder)?;
             builder.ins().call(asset_ref, &[np, nl, dp, dl]);
         }
@@ -3088,10 +3157,18 @@ fn compile_main(
             let sub_reg_ref = obj_module.declare_func_in_func(reg_id, builder.func);
             builder.ins().call(sub_reg_ref, &[]);
 
-            let (np, nl) =
-                intern_bytes(spec.module_name.as_bytes(), data_pool, obj_module, &mut builder)?;
-            let (fp, fl) =
-                intern_bytes(spec.file_path.as_bytes(), data_pool, obj_module, &mut builder)?;
+            let (np, nl) = intern_bytes(
+                spec.module_name.as_bytes(),
+                data_pool,
+                obj_module,
+                &mut builder,
+            )?;
+            let (fp, fl) = intern_bytes(
+                spec.file_path.as_bytes(),
+                data_pool,
+                obj_module,
+                &mut builder,
+            )?;
             let (pp, pl) =
                 intern_bytes(spec.package.as_bytes(), data_pool, obj_module, &mut builder)?;
             let sub_entry_ref = obj_module.declare_func_in_func(entry_id, builder.func);
@@ -3133,7 +3210,9 @@ fn lookup_val(
 
 fn default_clif_val(ty: IrType, builder: &mut FunctionBuilder<'_>) -> Value {
     match ty {
-        IrType::Dyn => builder.ins().iconst(types::I64, PyVal::NONE.to_bits() as i64),
+        IrType::Dyn => builder
+            .ins()
+            .iconst(types::I64, PyVal::NONE.to_bits() as i64),
         IrType::Int64 => builder.ins().iconst(types::I64, 0),
         IrType::Float64 => builder.ins().f64const(0.0),
         IrType::Bool => builder.ins().iconst(types::I8, 0),

@@ -15,11 +15,7 @@ fn lower_and_verify(src: &str) -> pyc_ir::IrModule {
         parsed.diagnostics
     );
     let sema = analyze(&parsed.module, &parsed.interner);
-    assert!(
-        !sema.has_errors(),
-        "sema errors: {:?}",
-        sema.diagnostics
-    );
+    assert!(!sema.has_errors(), "sema errors: {:?}", sema.diagnostics);
     let ir = lower_module("test", &parsed.module, &parsed.interner, &sema);
     if let Err(errs) = verify_module(&ir) {
         panic!(
@@ -226,7 +222,12 @@ fn grand_lower_and_verify_python314_stdlib() {
         failures.is_empty(),
         "IR verification failed on {} stdlib files (first 5):\n{}",
         failures.len(),
-        failures.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert_eq!(lowered_files, files.len());
     eprintln!(

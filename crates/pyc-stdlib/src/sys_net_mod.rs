@@ -164,11 +164,7 @@ fn wrap_socket(inner: SockInner) -> PyVal {
 
     let s = Arc::clone(&st);
     let recv_fn = make_fn("recv", move |args, _| {
-        let bufsize = args
-            .first()
-            .and_then(|&v| as_i64(v))
-            .unwrap_or(4096)
-            .max(1) as usize;
+        let bufsize = args.first().and_then(|&v| as_i64(v)).unwrap_or(4096).max(1) as usize;
         let stream_res = {
             let Ok(g) = s.lock() else {
                 return raise_exc("RuntimeError", "socket lock poisoned");
@@ -328,10 +324,10 @@ pub(crate) fn build_subprocess_module() -> PyVal {
         let stdout_opt = kw_get(kw, "stdout").and_then(as_i64);
         let stderr_opt = kw_get(kw, "stderr").and_then(as_i64);
 
-        let is_str = with_rt(|rt| {
-            cmd_arg
-                .as_obj()
-                .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Str(_))))
+        let is_str = with_rt(|_rt| {
+            cmd_arg.as_obj().is_some_and(|id| {
+                pyc_rt::arena::with_obj(id, |o| matches!(o, PyObject::Str(_))).unwrap_or(false)
+            })
         });
 
         let mut cmd = if shell {
@@ -467,10 +463,22 @@ pub(crate) fn build_platform_module() -> PyVal {
     make_module(
         "platform",
         vec![
-            ("system".to_owned(), make_fn("system", |_, _| py_str_val("Linux"))),
-            ("machine".to_owned(), make_fn("machine", |_, _| py_str_val(std::env::consts::ARCH))),
-            ("python_version".to_owned(), make_fn("python_version", |_, _| py_str_val("3.14.0"))),
-            ("python_implementation".to_owned(), make_fn("python_implementation", |_, _| py_str_val("pyc"))),
+            (
+                "system".to_owned(),
+                make_fn("system", |_, _| py_str_val("Linux")),
+            ),
+            (
+                "machine".to_owned(),
+                make_fn("machine", |_, _| py_str_val(std::env::consts::ARCH)),
+            ),
+            (
+                "python_version".to_owned(),
+                make_fn("python_version", |_, _| py_str_val("3.14.0")),
+            ),
+            (
+                "python_implementation".to_owned(),
+                make_fn("python_implementation", |_, _| py_str_val("pyc")),
+            ),
         ],
     )
 }
@@ -635,11 +643,7 @@ pub(crate) fn build_unittest_module() -> PyVal {
                 if a.len() >= 2 && !ops::py_contains(a[0], a[1]) {
                     return raise_exc(
                         "AssertionError",
-                        format!(
-                            "{} not found in {}",
-                            fmt::py_repr(a[0]),
-                            fmt::py_repr(a[1])
-                        ),
+                        format!("{} not found in {}", fmt::py_repr(a[0]), fmt::py_repr(a[1])),
                     );
                 }
                 PyVal::NONE
@@ -750,7 +754,7 @@ pub(crate) fn build_unittest_module() -> PyVal {
                         );
                     }
                     let matched = ops::exc_matches(exc_val, expected)
-                        || with_rt(|rt| rt.is_subclass(exc_type, expected));
+                        || pyc_rt::heap::is_subclass_arena(exc_type, expected);
                     if matched {
                         if let Some(ctx) = sr_exit.lock().ok().and_then(|g| *g) {
                             ops::py_setattr(ctx, "exception", exc_val);

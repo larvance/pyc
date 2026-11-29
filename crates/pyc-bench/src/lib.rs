@@ -163,8 +163,7 @@ pub fn run_parity_gauntlet(python_bin: &str) -> Result<Vec<ParityResult>, String
         let sdir = root.join(suite.name);
         fs::create_dir_all(&sdir).map_err(|e| format!("mkdir {}: {e}", sdir.display()))?;
         let script = sdir.join(format!("{}.py", suite.name));
-        fs::write(&script, suite.source)
-            .map_err(|e| format!("write {}: {e}", script.display()))?;
+        fs::write(&script, suite.source).map_err(|e| format!("write {}: {e}", script.display()))?;
 
         let (expected, _) = run_cpython_once(python_bin, &script, &sdir)?;
 
@@ -247,8 +246,7 @@ pub fn run_benchmark_suite(python_bin: &str, runs: usize) -> Result<Vec<BenchRes
         let bdir = root.join(format!("b{idx}"));
         fs::create_dir_all(&bdir).map_err(|e| format!("mkdir {}: {e}", bdir.display()))?;
         let script = bdir.join("bench.py");
-        fs::write(&script, bench.source)
-            .map_err(|e| format!("write {}: {e}", script.display()))?;
+        fs::write(&script, bench.source).map_err(|e| format!("write {}: {e}", script.display()))?;
 
         // 1. CPython baseline
         let (expected, cpython_s) =

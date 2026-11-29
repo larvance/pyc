@@ -132,7 +132,9 @@ fn wrap_file_object(type_name: &str, state: Arc<Mutex<FileHandleState>>) -> PyVa
 
     let s_read = Arc::clone(&state);
     let read_fn = make_fn("read", move |args, _| {
-        let sz = args.first().and_then(|&v| if v.is_none() { None } else { as_i64(v) });
+        let sz = args
+            .first()
+            .and_then(|&v| if v.is_none() { None } else { as_i64(v) });
         let Ok(mut st) = s_read.lock() else {
             return raise_exc("RuntimeError", "file lock poisoned");
         };
@@ -354,7 +356,10 @@ fn wrap_file_object(type_name: &str, state: Arc<Mutex<FileHandleState>>) -> PyVa
             "closed" => PyVal::from_bool(matches!(st.inner, FileInner::Closed)),
             "name" => py_str_val(st.name.clone()),
             "mode" => py_str_val(st.mode.clone()),
-            _ => raise_exc("AttributeError", format!("file object has no attribute '{attr}'")),
+            _ => raise_exc(
+                "AttributeError",
+                format!("file object has no attribute '{attr}'"),
+            ),
         }
     });
 

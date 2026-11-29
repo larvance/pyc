@@ -73,7 +73,10 @@ mod tests {
                 name_range: TextRange::new(TextSize::new(4), TextSize::new(5)),
                 type_params: Vec::new(),
                 args: Box::default(),
-                body: vec![Stmt::Pass(TextRange::new(TextSize::new(13), TextSize::new(17)))],
+                body: vec![Stmt::Pass(TextRange::new(
+                    TextSize::new(13),
+                    TextSize::new(17),
+                ))],
                 decorator_list: Vec::new(),
                 returns: None,
                 type_comment: None,
@@ -85,15 +88,30 @@ mod tests {
         });
 
         assert_eq!(
-            dump_mod(&module, &interner, Some(&idx), AstDumpOptions::for_version(PythonVersion::Py310)),
+            dump_mod(
+                &module,
+                &interner,
+                Some(&idx),
+                AstDumpOptions::for_version(PythonVersion::Py310)
+            ),
             "Module(body=[FunctionDef(name='f', args=arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]), body=[Pass()], decorator_list=[])], type_ignores=[])"
         );
         assert_eq!(
-            dump_mod(&module, &interner, Some(&idx), AstDumpOptions::for_version(PythonVersion::Py312)),
+            dump_mod(
+                &module,
+                &interner,
+                Some(&idx),
+                AstDumpOptions::for_version(PythonVersion::Py312)
+            ),
             "Module(body=[FunctionDef(name='f', args=arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]), body=[Pass()], decorator_list=[], type_params=[])], type_ignores=[])"
         );
         assert_eq!(
-            dump_mod(&module, &interner, Some(&idx), AstDumpOptions::for_version(PythonVersion::Py314)),
+            dump_mod(
+                &module,
+                &interner,
+                Some(&idx),
+                AstDumpOptions::for_version(PythonVersion::Py314)
+            ),
             "Module(body=[FunctionDef(name='f', args=arguments(), body=[Pass()])])"
         );
     }

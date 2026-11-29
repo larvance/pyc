@@ -22,8 +22,14 @@ impl<'a> SpanChecker<'a> {
             "invalid AST span {s}..{e} for len {}",
             self.src.len()
         );
-        assert!(self.src.is_char_boundary(s), "span start {s} not UTF-8 boundary");
-        assert!(self.src.is_char_boundary(e), "span end {e} not UTF-8 boundary");
+        assert!(
+            self.src.is_char_boundary(s),
+            "span start {s} not UTF-8 boundary"
+        );
+        assert!(
+            self.src.is_char_boundary(e),
+            "span end {e} not UTF-8 boundary"
+        );
     }
 }
 

@@ -445,7 +445,8 @@ fn make_path_obj(pb: PathBuf) -> PyVal {
     });
     let p11 = pb.clone();
     let resolve = make_fn("resolve", move |_, _| {
-        let c = fs::canonicalize(&p11).unwrap_or_else(|_| PathBuf::from(normalize_path(&p11.to_string_lossy())));
+        let c = fs::canonicalize(&p11)
+            .unwrap_or_else(|_| PathBuf::from(normalize_path(&p11.to_string_lossy())));
         make_path_obj(c)
     });
     let p12 = pb.clone();
@@ -459,7 +460,9 @@ fn make_path_obj(pb: PathBuf) -> PyVal {
     let ps1 = p_str.clone();
     let str_fn = make_fn("__str__", move |_, _| py_str_val(ps1.clone()));
     let ps2 = p_str.clone();
-    let repr_fn = make_fn("__repr__", move |_, _| py_str_val(format!("PosixPath('{ps2}')")));
+    let repr_fn = make_fn("__repr__", move |_, _| {
+        py_str_val(format!("PosixPath('{ps2}')"))
+    });
     let ps3 = p_str.clone();
     let eq_fn = make_fn("__eq__", move |args, _| {
         let other = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
@@ -494,7 +497,10 @@ fn make_path_obj(pb: PathBuf) -> PyVal {
         if attr == "parent" {
             return make_path_obj(p_parent.clone());
         }
-        raise_exc("AttributeError", format!("'PosixPath' object has no attribute '{attr}'"))
+        raise_exc(
+            "AttributeError",
+            format!("'PosixPath' object has no attribute '{attr}'"),
+        )
     });
 
     make_native_obj(

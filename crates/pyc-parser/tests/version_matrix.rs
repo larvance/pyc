@@ -145,14 +145,46 @@ fn exhaustive_python_30_to_314_version_matrix() {
 
     // 3.7 transitions: `async` / `await` hard keywords everywhere
     // On 3.6, `await(2)` parses as `Call(Name('await'), [2])`; on 3.7+, as `Await(2)` (compile-error outside async def).
-    let p36_await = parse_str("async = 1\nawait(2)\n", ParseOptions::for_version(PythonVersion::Py36));
+    let p36_await = parse_str(
+        "async = 1\nawait(2)\n",
+        ParseOptions::for_version(PythonVersion::Py36),
+    );
     assert!(!p36_await.has_errors());
-    assert!(dump_mod(&p36_await.module, &p36_await.interner, None, AstDumpOptions::for_version(PythonVersion::Py36)).contains("Call(func=Name(id='await'"));
-    assert!(parse_str("async = 1\n", ParseOptions::for_version(PythonVersion::Py37)).has_errors());
+    assert!(
+        dump_mod(
+            &p36_await.module,
+            &p36_await.interner,
+            None,
+            AstDumpOptions::for_version(PythonVersion::Py36)
+        )
+        .contains("Call(func=Name(id='await'")
+    );
+    assert!(
+        parse_str(
+            "async = 1\n",
+            ParseOptions::for_version(PythonVersion::Py37)
+        )
+        .has_errors()
+    );
     let p37_await = parse_str("await(2)\n", ParseOptions::for_version(PythonVersion::Py37));
     assert!(!p37_await.has_errors());
-    assert!(dump_mod(&p37_await.module, &p37_await.interner, None, AstDumpOptions::for_version(PythonVersion::Py37)).contains("Await(value=Constant(value=2))"));
-    assert!(parse_str("await(2)\n", ParseOptions::for_version(PythonVersion::Py37).with_validation(ValidationLevel::CompileStrict)).has_errors());
+    assert!(
+        dump_mod(
+            &p37_await.module,
+            &p37_await.interner,
+            None,
+            AstDumpOptions::for_version(PythonVersion::Py37)
+        )
+        .contains("Await(value=Constant(value=2))")
+    );
+    assert!(
+        parse_str(
+            "await(2)\n",
+            ParseOptions::for_version(PythonVersion::Py37)
+                .with_validation(ValidationLevel::CompileStrict)
+        )
+        .has_errors()
+    );
 
     // 3.8 transitions
     assert_min_version(
@@ -294,18 +326,51 @@ fn exhaustive_python_30_to_314_version_matrix() {
 
     // 3.13 vs 3.12 parenthesized `with` + TYPE_COMMENT AST divergence
     let tc_with = "with (a, b): # type: int\n    pass\n";
-    let p312 = parse_str(tc_with, ParseOptions::for_version(PythonVersion::Py312).with_type_comments(true));
-    let p313 = parse_str(tc_with, ParseOptions::for_version(PythonVersion::Py313).with_type_comments(true));
-    let d312 = dump_mod(&p312.module, &p312.interner, Some(&LineIndex::new(tc_with)), AstDumpOptions::for_version(PythonVersion::Py312));
-    let d313 = dump_mod(&p313.module, &p313.interner, Some(&LineIndex::new(tc_with)), AstDumpOptions::for_version(PythonVersion::Py313));
-    assert!(d312.contains("Tuple("), "3.12 with (a, b): # type: int must be 1 Tuple item, got {d312}");
-    assert!(!d313.contains("Tuple("), "3.13 with (a, b): # type: int must be 2 items, got {d313}");
+    let p312 = parse_str(
+        tc_with,
+        ParseOptions::for_version(PythonVersion::Py312).with_type_comments(true),
+    );
+    let p313 = parse_str(
+        tc_with,
+        ParseOptions::for_version(PythonVersion::Py313).with_type_comments(true),
+    );
+    let d312 = dump_mod(
+        &p312.module,
+        &p312.interner,
+        Some(&LineIndex::new(tc_with)),
+        AstDumpOptions::for_version(PythonVersion::Py312),
+    );
+    let d313 = dump_mod(
+        &p313.module,
+        &p313.interner,
+        Some(&LineIndex::new(tc_with)),
+        AstDumpOptions::for_version(PythonVersion::Py313),
+    );
+    assert!(
+        d312.contains("Tuple("),
+        "3.12 with (a, b): # type: int must be 1 Tuple item, got {d312}"
+    );
+    assert!(
+        !d313.contains("Tuple("),
+        "3.13 with (a, b): # type: int must be 2 items, got {d313}"
+    );
 
     // CPython 3.14 `async with (a, b): # type: int` asymmetry preserved!
     let tc_awith = "async def f():\n    async with (a, b): # type: int\n        pass\n";
-    let p314a = parse_str(tc_awith, ParseOptions::for_version(PythonVersion::Py314).with_type_comments(true));
-    let d314a = dump_mod(&p314a.module, &p314a.interner, Some(&LineIndex::new(tc_awith)), AstDumpOptions::for_version(PythonVersion::Py314));
-    assert!(d314a.contains("Tuple("), "3.14 async with (a, b): # type: int keeps 1 Tuple item, got {d314a}");
+    let p314a = parse_str(
+        tc_awith,
+        ParseOptions::for_version(PythonVersion::Py314).with_type_comments(true),
+    );
+    let d314a = dump_mod(
+        &p314a.module,
+        &p314a.interner,
+        Some(&LineIndex::new(tc_awith)),
+        AstDumpOptions::for_version(PythonVersion::Py314),
+    );
+    assert!(
+        d314a.contains("Tuple("),
+        "3.14 async with (a, b): # type: int keeps 1 Tuple item, got {d314a}"
+    );
 
     // 3.14 transitions
     assert_min_version(
@@ -324,7 +389,14 @@ fn exhaustive_python_30_to_314_version_matrix() {
     let bad_future = "from __future__ import nonexistent_feature\n";
     assert!(!parse_str(bad_future, ParseOptions::for_version(PythonVersion::Py313)).has_errors());
     assert!(parse_str(bad_future, ParseOptions::for_version(PythonVersion::Py314)).has_errors());
-    assert!(parse_str(bad_future, ParseOptions::for_version(PythonVersion::Py313).with_validation(ValidationLevel::CompileStrict)).has_errors());
+    assert!(
+        parse_str(
+            bad_future,
+            ParseOptions::for_version(PythonVersion::Py313)
+                .with_validation(ValidationLevel::CompileStrict)
+        )
+        .has_errors()
+    );
 }
 
 #[test]
@@ -361,7 +433,8 @@ fn two_tier_ast_only_vs_compile_strict_parity() {
     for code in ast_ok_compile_err {
         let ast_only = parse_str(
             code,
-            ParseOptions::for_version(PythonVersion::Py314).with_validation(ValidationLevel::AstOnly),
+            ParseOptions::for_version(PythonVersion::Py314)
+                .with_validation(ValidationLevel::AstOnly),
         );
         assert!(
             !ast_only.has_errors(),
@@ -384,7 +457,8 @@ fn two_tier_ast_only_vs_compile_strict_parity() {
     let fin_ret = "def f():\n    try:\n        pass\n    finally:\n        return 1\n";
     let res = parse_str(
         fin_ret,
-        ParseOptions::for_version(PythonVersion::Py314).with_validation(ValidationLevel::CompileStrict),
+        ParseOptions::for_version(PythonVersion::Py314)
+            .with_validation(ValidationLevel::CompileStrict),
     );
     assert!(!res.has_errors());
     assert!(
@@ -449,6 +523,11 @@ fn compile_strict_zero_false_positives_on_all_2442_stdlib_files() {
         "CompileStrict false positives in {} of {} stdlib files:\n{}",
         failures.len(),
         total,
-        failures.iter().take(25).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }

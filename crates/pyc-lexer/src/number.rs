@@ -35,7 +35,11 @@ pub fn parse_int_literal(
     // Strip PEP 515 underscores only if present.
     let cleaned_owned: String;
     let digits_str = if body.as_bytes().contains(&b'_') {
-        cleaned_owned = body.bytes().filter(|&b| b != b'_').map(char::from).collect();
+        cleaned_owned = body
+            .bytes()
+            .filter(|&b| b != b'_')
+            .map(char::from)
+            .collect();
         cleaned_owned.as_str()
     } else {
         body
@@ -70,7 +74,9 @@ pub fn parse_int_literal(
 /// Parses a lexed Python float literal (stripping `_`; overflow saturates to `+inf` matching CPython).
 pub fn parse_float_literal(raw: &str) -> Result<f64, NumberParseError> {
     if !raw.as_bytes().contains(&b'_') {
-        return raw.parse::<f64>().map_err(|_| NumberParseError::InvalidLiteral);
+        return raw
+            .parse::<f64>()
+            .map_err(|_| NumberParseError::InvalidLiteral);
     }
     let cleaned: String = raw.bytes().filter(|&b| b != b'_').map(char::from).collect();
     cleaned

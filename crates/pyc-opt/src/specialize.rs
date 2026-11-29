@@ -120,7 +120,11 @@ pub fn specialize_module(module: &mut IrModule) {
             let caller_info = &infos[caller_idx];
             for bb in &func.blocks {
                 for inst in &bb.insts {
-                    if let IrOp::CallDirect { func: target_id, args } = &inst.op {
+                    if let IrOp::CallDirect {
+                        func: target_id,
+                        args,
+                    } = &inst.op
+                    {
                         let orig_id = origin_of.get(target_id).copied().unwrap_or(*target_id);
                         if orig_id == module.entry {
                             continue;
@@ -240,7 +244,10 @@ fn create_specialized_clone(
     let mut self_call_sites: Vec<(usize, usize)> = Vec::new();
     for (bb_idx, bb) in clone.blocks.iter().enumerate() {
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
-            if let IrOp::CallDirect { func: target_id, args } = &inst.op
+            if let IrOp::CallDirect {
+                func: target_id,
+                args,
+            } = &inst.op
                 && *target_id == orig_id
                 && args.len() == arg_sig.len()
             {
@@ -330,7 +337,11 @@ fn find_call_rewrites(
     let mut out = Vec::new();
     for (bb_idx, bb) in caller.blocks.iter().enumerate() {
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
-            if let IrOp::CallDirect { func: target_id, args } = &inst.op {
+            if let IrOp::CallDirect {
+                func: target_id,
+                args,
+            } = &inst.op
+            {
                 // Only rewrite calls still pointing to the unspecialized original function.
                 if origin_of.contains_key(target_id) {
                     continue;

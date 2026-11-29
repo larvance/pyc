@@ -202,7 +202,10 @@ except RuntimeError as e:
     let dir = fresh_dir("views_sets");
     let (py_out, _) = run_cpython_timed(src, &dir);
     let (aot_out, _) = run_aot_timed("views_sets", src, &dir, AotOptions::default());
-    assert_eq!(aot_out, py_out, "live dict views & set algebra parity mismatch");
+    assert_eq!(
+        aot_out, py_out,
+        "live dict views & set algebra parity mismatch"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -299,7 +302,10 @@ print('wide_order:', wkeys, Wide.a0 + Wide.a5)
     let dir = fresh_dir("custom_hash");
     let (py_out, _) = run_cpython_timed(src, &dir);
     let (aot_out, _) = run_aot_timed("custom_hash", src, &dir, AotOptions::default());
-    assert_eq!(aot_out, py_out, "custom __hash__/__eq__/unhashable parity mismatch");
+    assert_eq!(
+        aot_out, py_out,
+        "custom __hash__/__eq__/unhashable parity mismatch"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

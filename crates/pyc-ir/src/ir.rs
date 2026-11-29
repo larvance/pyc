@@ -287,7 +287,6 @@ impl NativeTy {
     }
 }
 
-
 /// All SSA operations supported across Phase 3 lowering, Phase 4 specialization, and Phase 5 codegen.
 #[derive(Clone, PartialEq, Debug)]
 pub enum IrOp {

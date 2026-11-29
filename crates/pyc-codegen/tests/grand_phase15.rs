@@ -142,9 +142,11 @@ print("res1:", round(res1, 3), "res2:", round(res2, 3), "cold:", cold)
         .unwrap_or_else(|e| panic!("PGO IR failed: {e}"));
     let has_pgo_clone = pgo_ir.functions.iter().any(|f| f.name.contains("$pgo_"));
     let has_devirt = pgo_ir.functions.iter().any(|f| {
-        f.blocks
-            .iter()
-            .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::ValEqBits(_, _))))
+        f.blocks.iter().any(|bb| {
+            bb.insts
+                .iter()
+                .any(|i| matches!(i.op, IrOp::ValEqBits(_, _)))
+        })
     });
     assert!(
         has_pgo_clone,
@@ -206,8 +208,7 @@ print("llvm_matmul:", round(res, 3))
 "#;
 
     let (expected, cpy_secs) = run_cpython_timed(src);
-    let (clif_out, clif_secs, _) =
-        run_aot_with_opts("llvm_cmp_clif", src, AotOptions::default());
+    let (clif_out, clif_secs, _) = run_aot_with_opts("llvm_cmp_clif", src, AotOptions::default());
     assert_eq!(clif_out, expected, "Cranelift matmul parity mismatch");
 
     let llvm_opts = AotOptions {

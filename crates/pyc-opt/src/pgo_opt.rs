@@ -8,9 +8,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use pyc_ir::{
-    BlockId, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, Terminator, ValueId,
-};
+use pyc_ir::{BlockId, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, Terminator, ValueId};
 use pyc_pgo::PgoProfile;
 
 use crate::specialize::{box_op, unbox_op};
@@ -216,9 +214,7 @@ pub fn apply_pgo_call_devirt(module: &mut IrModule, profile: &PgoProfile) {
         let mut sites: Vec<(usize, usize, String, FuncId)> = Vec::new();
         for (bi, bb) in func.blocks.iter().enumerate() {
             for (ii, inst) in bb.insts.iter().enumerate() {
-                if let IrOp::CallDyn {
-                    args, kw_names, ..
-                } = &inst.op
+                if let IrOp::CallDyn { args, kw_names, .. } = &inst.op
                     && kw_names.is_empty()
                 {
                     if let Some(tname) = profile.dominant_call_target(&fn_name, site_id, 5, 0.90)
@@ -475,121 +471,126 @@ pub(crate) fn param_guard_eligible(f: &IrFunction, entry_id: FuncId) -> bool {
 /// Clones `module.functions[idx]` with scalar parameter types `sig` (named `f$<tag>_<sig>`) and
 /// wraps the original entry in `IsInt`/`IsFloat`/`IsBool` guards that dispatch to the clone, falling
 /// through to the untouched generic body on any guard failure.
-pub(crate) fn install_param_guard(module: &mut IrModule, idx: usize, pgo_sig: &[IrType], tag: &str) {
-        // 1. Create PGO-specialized clone `f$pgo_<sig>` with native unboxed parameter types!
-        let new_id = FuncId(u32::try_from(module.functions.len()).unwrap_or(u32::MAX));
-        let mut clone = module.functions[idx].clone();
-        clone.id = new_id;
-        clone.is_specialized = true;
-        // Use CheckedInt overflow fallback rather than re-entering guarded `orig_id` (avoids recursion loop).
-        clone.deopt_fallback = None;
-        clone.global_name = None;
-        clone.name = format!("{}${}_{}", clone.name, tag, sig_suffix(pgo_sig));
-        clone.param_types = pgo_sig.to_vec();
+pub(crate) fn install_param_guard(
+    module: &mut IrModule,
+    idx: usize,
+    pgo_sig: &[IrType],
+    tag: &str,
+) {
+    // 1. Create PGO-specialized clone `f$pgo_<sig>` with native unboxed parameter types!
+    let new_id = FuncId(u32::try_from(module.functions.len()).unwrap_or(u32::MAX));
+    let mut clone = module.functions[idx].clone();
+    clone.id = new_id;
+    clone.is_specialized = true;
+    // Use CheckedInt overflow fallback rather than re-entering guarded `orig_id` (avoids recursion loop).
+    clone.deopt_fallback = None;
+    clone.global_name = None;
+    clone.name = format!("{}${}_{}", clone.name, tag, sig_suffix(pgo_sig));
+    clone.param_types = pgo_sig.to_vec();
 
-        for bb in &mut clone.blocks {
-            let old_insts = std::mem::take(&mut bb.insts);
-            let mut new_insts = Vec::with_capacity(old_insts.len() + pgo_sig.len());
-            for inst in old_insts {
-                if let IrOp::Param(pi) = inst.op
-                    && let Some(&pty) = pgo_sig.get(pi as usize)
-                    && pty != IrType::Dyn
-                {
-                    let raw = ValueId(clone.next_value);
-                    clone.next_value = clone.next_value.saturating_add(1);
-                    new_insts.push(IrInst {
-                        result: raw,
-                        ty: pty,
-                        op: IrOp::Param(pi),
-                    });
-                    new_insts.push(IrInst {
-                        result: inst.result,
-                        ty: IrType::Dyn,
-                        op: box_op(pty, raw),
-                    });
-                    continue;
-                }
-                new_insts.push(inst);
-            }
-            bb.insts = new_insts;
-        }
-        module.functions.push(clone);
-
-        // 2. Wrap original `f`'s entry block with 2-cycle inline `IsInt`/`IsFloat`/`IsBool` guards
-        //    dispatching directly to `new_id`, falling through cleanly to untouched `slow_entry`!
-        let orig = &mut module.functions[idx];
-        let old_bb0_insts = std::mem::take(&mut orig.blocks[0].insts);
-        let old_bb0_term = std::mem::replace(&mut orig.blocks[0].terminator, Terminator::Unreachable);
-
-        let slow_entry = orig.new_block();
-        let n_params = orig.param_types.len();
-
-        // Emit fresh `Param(i)` definitions in `bb0` so `Param` only ever lives in `bb0`!
-        let mut entry_params: Vec<ValueId> = Vec::with_capacity(n_params);
-        for pi in 0..n_params {
-            let pty = orig.param_types[pi];
-            let pv = orig.emit(BlockId(0), pty, IrOp::Param(u32::try_from(pi).unwrap_or(0)));
-            entry_params.push(pv);
-        }
-
-        // Move `old_bb0_insts` into `slow_entry`, rewriting `Param(i)` -> `Copy(entry_params[i])`!
-        let mut slow_insts = Vec::with_capacity(old_bb0_insts.len());
-        for mut inst in old_bb0_insts {
+    for bb in &mut clone.blocks {
+        let old_insts = std::mem::take(&mut bb.insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + pgo_sig.len());
+        for inst in old_insts {
             if let IrOp::Param(pi) = inst.op
-                && let Some(&pv) = entry_params.get(pi as usize)
+                && let Some(&pty) = pgo_sig.get(pi as usize)
+                && pty != IrType::Dyn
             {
-                inst.op = IrOp::Copy(pv);
-            }
-            slow_insts.push(inst);
-        }
-        orig.blocks[slow_entry.index()].insts = slow_insts;
-        orig.blocks[slow_entry.index()].terminator = old_bb0_term;
-
-        // Build guard chain starting from `BlockId(0)`.
-        let mut cur_bb = BlockId(0);
-        for (pi, &target_ty) in pgo_sig.iter().enumerate() {
-            if orig.param_types[pi] != IrType::Dyn || target_ty == IrType::Dyn {
+                let raw = ValueId(clone.next_value);
+                clone.next_value = clone.next_value.saturating_add(1);
+                new_insts.push(IrInst {
+                    result: raw,
+                    ty: pty,
+                    op: IrOp::Param(pi),
+                });
+                new_insts.push(IrInst {
+                    result: inst.result,
+                    ty: IrType::Dyn,
+                    op: box_op(pty, raw),
+                });
                 continue;
             }
-            let guard_op = match target_ty {
-                IrType::Int64 => IrOp::IsInt(entry_params[pi]),
-                IrType::Float64 => IrOp::IsFloat(entry_params[pi]),
-                IrType::Bool => IrOp::IsBool(entry_params[pi]),
-                IrType::Dyn => continue,
-            };
-            let ok = orig.emit(cur_bb, IrType::Bool, guard_op);
-            let next_bb = orig.new_block();
-            orig.terminate(
-                cur_bb,
-                Terminator::Branch {
-                    cond: ok,
-                    then_bb: next_bb,
-                    else_bb: slow_entry,
-                },
-            );
-            cur_bb = next_bb;
+            new_insts.push(inst);
         }
+        bb.insts = new_insts;
+    }
+    module.functions.push(clone);
 
-        // All guards passed! Unbox guarded params, call `new_id`, and return its result!
-        let mut fast_args = Vec::with_capacity(n_params);
-        for (pi, &target_ty) in pgo_sig.iter().enumerate() {
-            if orig.param_types[pi] == IrType::Dyn && target_ty != IrType::Dyn {
-                let raw = orig.emit(cur_bb, target_ty, unbox_op(target_ty, entry_params[pi]));
-                fast_args.push(raw);
-            } else {
-                fast_args.push(entry_params[pi]);
-            }
+    // 2. Wrap original `f`'s entry block with 2-cycle inline `IsInt`/`IsFloat`/`IsBool` guards
+    //    dispatching directly to `new_id`, falling through cleanly to untouched `slow_entry`!
+    let orig = &mut module.functions[idx];
+    let old_bb0_insts = std::mem::take(&mut orig.blocks[0].insts);
+    let old_bb0_term = std::mem::replace(&mut orig.blocks[0].terminator, Terminator::Unreachable);
+
+    let slow_entry = orig.new_block();
+    let n_params = orig.param_types.len();
+
+    // Emit fresh `Param(i)` definitions in `bb0` so `Param` only ever lives in `bb0`!
+    let mut entry_params: Vec<ValueId> = Vec::with_capacity(n_params);
+    for pi in 0..n_params {
+        let pty = orig.param_types[pi];
+        let pv = orig.emit(BlockId(0), pty, IrOp::Param(u32::try_from(pi).unwrap_or(0)));
+        entry_params.push(pv);
+    }
+
+    // Move `old_bb0_insts` into `slow_entry`, rewriting `Param(i)` -> `Copy(entry_params[i])`!
+    let mut slow_insts = Vec::with_capacity(old_bb0_insts.len());
+    for mut inst in old_bb0_insts {
+        if let IrOp::Param(pi) = inst.op
+            && let Some(&pv) = entry_params.get(pi as usize)
+        {
+            inst.op = IrOp::Copy(pv);
         }
-        let ret_ty = orig.return_type;
-        let res = orig.emit(
+        slow_insts.push(inst);
+    }
+    orig.blocks[slow_entry.index()].insts = slow_insts;
+    orig.blocks[slow_entry.index()].terminator = old_bb0_term;
+
+    // Build guard chain starting from `BlockId(0)`.
+    let mut cur_bb = BlockId(0);
+    for (pi, &target_ty) in pgo_sig.iter().enumerate() {
+        if orig.param_types[pi] != IrType::Dyn || target_ty == IrType::Dyn {
+            continue;
+        }
+        let guard_op = match target_ty {
+            IrType::Int64 => IrOp::IsInt(entry_params[pi]),
+            IrType::Float64 => IrOp::IsFloat(entry_params[pi]),
+            IrType::Bool => IrOp::IsBool(entry_params[pi]),
+            IrType::Dyn => continue,
+        };
+        let ok = orig.emit(cur_bb, IrType::Bool, guard_op);
+        let next_bb = orig.new_block();
+        orig.terminate(
             cur_bb,
-            ret_ty,
-            IrOp::CallDirect {
-                func: new_id,
-                args: fast_args,
+            Terminator::Branch {
+                cond: ok,
+                then_bb: next_bb,
+                else_bb: slow_entry,
             },
         );
-        orig.terminate(cur_bb, Terminator::Return(res));
+        cur_bb = next_bb;
+    }
+
+    // All guards passed! Unbox guarded params, call `new_id`, and return its result!
+    let mut fast_args = Vec::with_capacity(n_params);
+    for (pi, &target_ty) in pgo_sig.iter().enumerate() {
+        if orig.param_types[pi] == IrType::Dyn && target_ty != IrType::Dyn {
+            let raw = orig.emit(cur_bb, target_ty, unbox_op(target_ty, entry_params[pi]));
+            fast_args.push(raw);
+        } else {
+            fast_args.push(entry_params[pi]);
+        }
+    }
+    let ret_ty = orig.return_type;
+    let res = orig.emit(
+        cur_bb,
+        ret_ty,
+        IrOp::CallDirect {
+            func: new_id,
+            args: fast_args,
+        },
+    );
+    orig.terminate(cur_bb, Terminator::Return(res));
 }
 
 fn sig_suffix(sig: &[IrType]) -> String {

@@ -35,9 +35,25 @@ enum Coerce {
 }
 
 const INT_WORDS: &[&str] = &[
-    "unsigned", "signed", "short", "long", "int", "char", "size_t", "Py_ssize_t", "ssize_t",
-    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
-    "intptr_t", "uintptr_t",
+    "unsigned",
+    "signed",
+    "short",
+    "long",
+    "int",
+    "char",
+    "size_t",
+    "Py_ssize_t",
+    "ssize_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "intptr_t",
+    "uintptr_t",
 ];
 
 fn classify_type(ty: &str) -> Result<Coerce, String> {
@@ -170,7 +186,10 @@ fn is_ident(s: &str) -> bool {
 fn parse_typed_item(item: &str) -> Result<(String, String, Option<String>), String> {
     let parts = split_top(item, '=');
     let (decl, init) = if parts.len() >= 2 && !parts[1].trim().is_empty() && !item.contains("==") {
-        (parts[0].clone(), Some(parts[1..].join("=").trim().to_owned()))
+        (
+            parts[0].clone(),
+            Some(parts[1..].join("=").trim().to_owned()),
+        )
     } else {
         (item.to_owned(), None)
     };
@@ -192,7 +211,10 @@ fn rewrite_casts(line: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '<'
-            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == ')'))
+            && (i == 0
+                || !(chars[i - 1].is_ascii_alphanumeric()
+                    || chars[i - 1] == '_'
+                    || chars[i - 1] == ')'))
             && let Some(close) = chars[i + 1..].iter().position(|&c| c == '>')
         {
             let inner: String = chars[i + 1..i + 1 + close].iter().collect();
@@ -321,7 +343,8 @@ pub fn translate_pyx(src: &str) -> Result<PyxOutput, String> {
             out.push('\n');
             continue;
         }
-        if content.starts_with("@cython.") || content.starts_with("cimport cython")
+        if content.starts_with("@cython.")
+            || content.starts_with("cimport cython")
             || content == "import cython"
             || content.starts_with("from cython cimport")
         {
@@ -344,15 +367,26 @@ pub fn translate_pyx(src: &str) -> Result<PyxOutput, String> {
             return Err(err(format!("unsupported cimport `{content}`")));
         }
         for banned in [
-            "cdef class", "cdef struct", "cdef extern", "cdef enum", "cdef union", "cdef packed",
-            "ctypedef", "cdef inline class", "cdef public class",
+            "cdef class",
+            "cdef struct",
+            "cdef extern",
+            "cdef enum",
+            "cdef union",
+            "cdef packed",
+            "ctypedef",
+            "cdef inline class",
+            "cdef public class",
         ] {
             if content.starts_with(banned) {
-                return Err(err(format!("`{banned}` is not supported by the pyc Cython frontend")));
+                return Err(err(format!(
+                    "`{banned}` is not supported by the pyc Cython frontend"
+                )));
             }
         }
         if content.starts_with("for ") && content.contains(" from ") && content.ends_with(':') {
-            return Err(err("`for ... from ...` loops are not supported; use `range`".into()));
+            return Err(err(
+                "`for ... from ...` loops are not supported; use `range`".into(),
+            ));
         }
         if content.contains("prange(") {
             return Err(err("`prange` is not supported".into()));
@@ -382,14 +416,7 @@ pub fn translate_pyx(src: &str) -> Result<PyxOutput, String> {
                     }
                 }
                 let header = parse_function_header(r).map_err(&err)?;
-                emit_function(
-                    &mut out,
-                    indent,
-                    &header,
-                    &mut typed_functions,
-                    "",
-                )
-                .map_err(&err)?;
+                emit_function(&mut out, indent, &header, &mut typed_functions, "").map_err(&err)?;
             }
             ("def", Some(rest)) => {
                 let header = parse_function_header(rest.trim()).map_err(&err)?;

@@ -50,9 +50,11 @@ fn ingest_all_local_cpython_stdlibs() {
         match SourceText::from_bytes(&bytes) {
             Ok(src) => {
                 // Verify LineIndex consistency on every decoded file.
-                let lc = src.line_index().line_col(pyc_source::TextSize::from_usize_saturating(
-                    src.as_str().len(),
-                ));
+                let lc = src
+                    .line_index()
+                    .line_col(pyc_source::TextSize::from_usize_saturating(
+                        src.as_str().len(),
+                    ));
                 assert!(lc.line >= 1);
             }
             Err(err) => {
@@ -69,5 +71,9 @@ fn ingest_all_local_cpython_stdlibs() {
         total_bytes,
         failures.join("\n")
     );
-    assert!(files.len() >= 500, "expected local stdlib files, found {}", files.len());
+    assert!(
+        files.len() >= 500,
+        "expected local stdlib files, found {}",
+        files.len()
+    );
 }

@@ -182,7 +182,10 @@ pub fn emit_sub_module_llvm_ir(
         }
     }
 
-    let _ = writeln!(ctx.body, "define void @{sym_prefix}register_thunks() {{\nentry:");
+    let _ = writeln!(
+        ctx.body,
+        "define void @{sym_prefix}register_thunks() {{\nentry:"
+    );
     for (fid, tsym) in &thunk_entries {
         let _ = writeln!(
             ctx.body,
@@ -271,7 +274,10 @@ pub fn emit_llvm_stage(
             }
 
             let emitted = std::fs::read_to_string(&out_path).map_err(|e| {
-                format!("failed to read emitted LLVM output {}: {e}", out_path.display())
+                format!(
+                    "failed to read emitted LLVM output {}: {e}",
+                    out_path.display()
+                )
             })?;
             let _ = std::fs::remove_file(&out_path);
 
@@ -839,7 +845,11 @@ impl ModuleEmitter {
         );
 
         for spec in sub_modules {
-            let _ = writeln!(self.globals, "declare void @{}register_thunks()", spec.sym_prefix);
+            let _ = writeln!(
+                self.globals,
+                "declare void @{}register_thunks()",
+                spec.sym_prefix
+            );
             let _ = writeln!(self.globals, "declare i64 @{}entry()", spec.sym_prefix);
         }
         self.globals.push('\n');
@@ -908,11 +918,18 @@ impl ModuleEmitter {
         }
 
         for (fid, tsym) in thunk_entries {
-            let _ = writeln!(self.body, "  call void @pyc_rt_register_fn(i32 {fid}, ptr @{tsym})");
+            let _ = writeln!(
+                self.body,
+                "  call void @pyc_rt_register_fn(i32 {fid}, ptr @{tsym})"
+            );
         }
 
         for spec in sub_modules {
-            let _ = writeln!(self.body, "  call void @{}register_thunks()", spec.sym_prefix);
+            let _ = writeln!(
+                self.body,
+                "  call void @{}register_thunks()",
+                spec.sym_prefix
+            );
             let (np, nl) = self.intern_bytes(spec.module_name.as_bytes());
             let (fp, fl) = self.intern_bytes(spec.file_path.as_bytes());
             let (pp, pl) = self.intern_bytes(spec.package.as_bytes());
@@ -1014,7 +1031,10 @@ impl ModuleEmitter {
         // Max stack array length needed for MakeList / MakeTuple / CallDyn / MakeFunc / etc.
         let max_pack = compute_max_pack_len(ir_fn);
         if max_pack > 0 {
-            let _ = writeln!(self.body, "  %pack_buf = alloca [{max_pack} x i64], align 8");
+            let _ = writeln!(
+                self.body,
+                "  %pack_buf = alloca [{max_pack} x i64], align 8"
+            );
         }
 
         if uses_dyn {
@@ -1242,25 +1262,40 @@ impl ModuleEmitter {
             }
             IrOp::ConstBigInt(dec) => {
                 let (p, l) = self.intern_bytes(dec.as_bytes());
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_const_bigint(ptr {p}, i64 {l})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_const_bigint(ptr {p}, i64 {l})"
+                );
             }
             IrOp::ConstStr(s) => {
                 let (p, l) = self.intern_bytes(s.as_bytes());
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_const_str(ptr {p}, i64 {l})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_const_str(ptr {p}, i64 {l})"
+                );
             }
             IrOp::ConstBytes(bs) => {
                 let (p, l) = self.intern_bytes(bs);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_const_bytes(ptr {p}, i64 {l})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_const_bytes(ptr {p}, i64 {l})"
+                );
             }
             IrOp::ConstComplex(im) => {
                 let hex = format_f64_hex(*im);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_const_complex(double {hex})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_const_complex(double {hex})"
+                );
             }
             IrOp::Param(idx) => {
                 let lty = llvm_ty(inst.ty);
                 match inst.ty {
                     IrType::Float64 => {
-                        let _ = writeln!(self.body, "  {r} = fadd double %arg_{idx}, 0x0000000000000000");
+                        let _ = writeln!(
+                            self.body,
+                            "  {r} = fadd double %arg_{idx}, 0x0000000000000000"
+                        );
                     }
                     _ => {
                         let _ = writeln!(self.body, "  {r} = add {lty} %arg_{idx}, 0");
@@ -1438,11 +1473,17 @@ impl ModuleEmitter {
             }
             IrOp::IntFloorDiv(a, b) => {
                 let (x, y) = (get(*a, IrType::Int64), get(*b, IrType::Int64));
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_int_floordiv(i64 {x}, i64 {y})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_int_floordiv(i64 {x}, i64 {y})"
+                );
             }
             IrOp::IntMod(a, b) => {
                 let (x, y) = (get(*a, IrType::Int64), get(*b, IrType::Int64));
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_int_mod(i64 {x}, i64 {y})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_int_mod(i64 {x}, i64 {y})"
+                );
             }
             IrOp::IntBitAnd(a, b) => {
                 let (x, y) = (get(*a, IrType::Int64), get(*b, IrType::Int64));
@@ -1514,7 +1555,10 @@ impl ModuleEmitter {
             }
             IrOp::FloatDiv(a, b) => {
                 let (x, y) = (get(*a, IrType::Float64), get(*b, IrType::Float64));
-                let _ = writeln!(self.body, "  {r} = call double @pyc_rt_float_div(double {x}, double {y})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call double @pyc_rt_float_div(double {x}, double {y})"
+                );
             }
             IrOp::FloatNeg(a) => {
                 let x = get(*a, IrType::Float64);
@@ -1610,7 +1654,10 @@ impl ModuleEmitter {
             }
             IrOp::LoadGlobal(name) => {
                 let (p, l) = self.intern_bytes(name.as_bytes());
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_load_global(ptr {p}, i64 {l})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_load_global(ptr {p}, i64 {l})"
+                );
             }
             IrOp::StoreGlobal(name, v) => {
                 let (p, l) = self.intern_bytes(name.as_bytes());
@@ -1629,7 +1676,10 @@ impl ModuleEmitter {
             }
             IrOp::ImportModule(name) => {
                 let (p, l) = self.intern_bytes(name.as_bytes());
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_import_module(ptr {p}, i64 {l})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_import_module(ptr {p}, i64 {l})"
+                );
             }
             IrOp::ImportFromAttr(mv, attr) => {
                 let m = get(*mv, IrType::Dyn);
@@ -1718,14 +1768,7 @@ impl ModuleEmitter {
             // --- Calls ---
             IrOp::CallDirect { func, args } => {
                 self.emit_call_direct(
-                    &r,
-                    *func,
-                    args,
-                    inst.ty,
-                    ir_module,
-                    need_deopt,
-                    val_tys,
-                    tmp,
+                    &r, *func, args, inst.ty, ir_module, need_deopt, val_tys, tmp,
                 );
             }
             IrOp::CallDyn {
@@ -1782,17 +1825,26 @@ impl ModuleEmitter {
             IrOp::MakeList(vs) => {
                 let vals: Vec<String> = vs.iter().map(|&v| get(v, IrType::Dyn)).collect();
                 let (ptr, len) = self.emit_pack_u64(&vals, tmp);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_make_list(ptr {ptr}, i32 {len})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_make_list(ptr {ptr}, i32 {len})"
+                );
             }
             IrOp::MakeTuple(vs) => {
                 let vals: Vec<String> = vs.iter().map(|&v| get(v, IrType::Dyn)).collect();
                 let (ptr, len) = self.emit_pack_u64(&vals, tmp);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_make_tuple(ptr {ptr}, i32 {len})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_make_tuple(ptr {ptr}, i32 {len})"
+                );
             }
             IrOp::MakeSet(vs) => {
                 let vals: Vec<String> = vs.iter().map(|&v| get(v, IrType::Dyn)).collect();
                 let (ptr, len) = self.emit_pack_u64(&vals, tmp);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_make_set(ptr {ptr}, i32 {len})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_make_set(ptr {ptr}, i32 {len})"
+                );
             }
             IrOp::MakeDict(pairs) => {
                 let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_make_dict()");
@@ -1852,7 +1904,10 @@ impl ModuleEmitter {
             }
             IrOp::GetItem(a, i) => {
                 let (x, y) = (get(*a, IrType::Dyn), get(*i, IrType::Dyn));
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_getitem(i64 {x}, i64 {y})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_getitem(i64 {x}, i64 {y})"
+                );
             }
             IrOp::SetItem(a, i, v) => {
                 let (x, y, z) = (
@@ -1889,7 +1944,10 @@ impl ModuleEmitter {
             }
             IrOp::UnpackGet(v, idx) => {
                 let x = get(*v, IrType::Dyn);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_unpack_get(i64 {x}, i64 {idx})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_unpack_get(i64 {x}, i64 {idx})"
+                );
             }
             IrOp::UnpackSlice(v, lo, hi) => {
                 let x = get(*v, IrType::Dyn);
@@ -2043,7 +2101,10 @@ impl ModuleEmitter {
             }
             IrOp::ExcMatches(a, b) => {
                 let (x, y) = (get(*a, IrType::Dyn), get(*b, IrType::Dyn));
-                let _ = writeln!(self.body, "  {r} = call i8 @pyc_rt_exc_matches(i64 {x}, i64 {y})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i8 @pyc_rt_exc_matches(i64 {x}, i64 {y})"
+                );
             }
             IrOp::ExcGroupSplit(a, b) => {
                 let (x, y) = (get(*a, IrType::Dyn), get(*b, IrType::Dyn));
@@ -2082,7 +2143,10 @@ impl ModuleEmitter {
             }
             IrOp::GenGetState(g) => {
                 let gv = get(*g, IrType::Dyn);
-                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_gen_get_state(i64 {gv})");
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_gen_get_state(i64 {gv})"
+                );
             }
             IrOp::GenSetState(g, st) => {
                 let gv = get(*g, IrType::Dyn);
@@ -2462,10 +2526,8 @@ impl ModuleEmitter {
                         let wide = match aty {
                             IrType::Int64 => raw.clone(),
                             IrType::Bool => {
-                                let _ = writeln!(
-                                    self.body,
-                                    "  %nw_{id}_{i} = zext i8 {raw} to i64"
-                                );
+                                let _ =
+                                    writeln!(self.body, "  %nw_{id}_{i} = zext i8 {raw} to i64");
                                 format!("%nw_{id}_{i}")
                             }
                             _ => {
@@ -2486,17 +2548,28 @@ impl ModuleEmitter {
                                 typed_args.push(format!("i8 zeroext %na_{id}_{i}"));
                             }
                             NativeTy::I8 | NativeTy::U8 => {
-                                let _ = writeln!(self.body, "  %na_{id}_{i} = trunc i64 {wide} to i8");
-                                let attr = if pty == NativeTy::I8 { "signext" } else { "zeroext" };
+                                let _ =
+                                    writeln!(self.body, "  %na_{id}_{i} = trunc i64 {wide} to i8");
+                                let attr = if pty == NativeTy::I8 {
+                                    "signext"
+                                } else {
+                                    "zeroext"
+                                };
                                 typed_args.push(format!("i8 {attr} %na_{id}_{i}"));
                             }
                             NativeTy::I16 | NativeTy::U16 => {
-                                let _ = writeln!(self.body, "  %na_{id}_{i} = trunc i64 {wide} to i16");
-                                let attr = if pty == NativeTy::I16 { "signext" } else { "zeroext" };
+                                let _ =
+                                    writeln!(self.body, "  %na_{id}_{i} = trunc i64 {wide} to i16");
+                                let attr = if pty == NativeTy::I16 {
+                                    "signext"
+                                } else {
+                                    "zeroext"
+                                };
                                 typed_args.push(format!("i16 {attr} %na_{id}_{i}"));
                             }
                             NativeTy::I32 | NativeTy::U32 => {
-                                let _ = writeln!(self.body, "  %na_{id}_{i} = trunc i64 {wide} to i32");
+                                let _ =
+                                    writeln!(self.body, "  %na_{id}_{i} = trunc i64 {wide} to i32");
                                 typed_args.push(format!("i32 %na_{id}_{i}"));
                             }
                             _ => typed_args.push(format!("i64 {wide}")),
@@ -2521,7 +2594,10 @@ impl ModuleEmitter {
                             }
                         };
                         if pty == NativeTy::F32 {
-                            let _ = writeln!(self.body, "  %na_{id}_{i} = fptrunc double {wide} to float");
+                            let _ = writeln!(
+                                self.body,
+                                "  %na_{id}_{i} = fptrunc double {wide} to float"
+                            );
                             typed_args.push(format!("float %na_{id}_{i}"));
                         } else {
                             typed_args.push(format!("double {wide}"));
@@ -2569,10 +2645,7 @@ impl ModuleEmitter {
                 };
                 let arg_list = typed_args.join(", ");
                 let (nres, has_val) = if *ret == NativeTy::Void {
-                    let _ = writeln!(
-                        self.body,
-                        "  call void %nfpp_{id}({arg_list})"
-                    );
+                    let _ = writeln!(self.body, "  call void %nfpp_{id}({arg_list})");
                     (none_bits.to_string(), false)
                 } else {
                     let _ = writeln!(
@@ -2607,10 +2680,8 @@ impl ModuleEmitter {
                             format!("%nrv_{id}")
                         }
                         NativeTy::F32 => {
-                            let _ = writeln!(
-                                self.body,
-                                "  %nrv_{id} = fpext float {nres} to double"
-                            );
+                            let _ =
+                                writeln!(self.body, "  %nrv_{id} = fpext float {nres} to double");
                             format!("%nrv_{id}")
                         }
                         NativeTy::CStr => {
@@ -2870,15 +2941,24 @@ impl ModuleEmitter {
         match ty {
             IrType::Dyn => val.to_owned(),
             IrType::Int64 => {
-                let _ = writeln!(self.body, "  %sb_{id} = call i64 @pyc_rt_box_int(i64 {val})");
+                let _ = writeln!(
+                    self.body,
+                    "  %sb_{id} = call i64 @pyc_rt_box_int(i64 {val})"
+                );
                 format!("%sb_{id}")
             }
             IrType::Float64 => {
-                let _ = writeln!(self.body, "  %sb_{id} = call i64 @pyc_rt_box_float(double {val})");
+                let _ = writeln!(
+                    self.body,
+                    "  %sb_{id} = call i64 @pyc_rt_box_float(double {val})"
+                );
                 format!("%sb_{id}")
             }
             IrType::Bool => {
-                let _ = writeln!(self.body, "  %sb_{id} = call i64 @pyc_rt_box_bool(i8 {val})");
+                let _ = writeln!(
+                    self.body,
+                    "  %sb_{id} = call i64 @pyc_rt_box_bool(i8 {val})"
+                );
                 format!("%sb_{id}")
             }
         }
@@ -2889,15 +2969,24 @@ impl ModuleEmitter {
         match ty {
             IrType::Dyn => val.to_owned(),
             IrType::Int64 => {
-                let _ = writeln!(self.body, "  %su_{id} = call i64 @pyc_rt_unbox_int(i64 {val})");
+                let _ = writeln!(
+                    self.body,
+                    "  %su_{id} = call i64 @pyc_rt_unbox_int(i64 {val})"
+                );
                 format!("%su_{id}")
             }
             IrType::Float64 => {
-                let _ = writeln!(self.body, "  %su_{id} = call double @pyc_rt_unbox_float(i64 {val})");
+                let _ = writeln!(
+                    self.body,
+                    "  %su_{id} = call double @pyc_rt_unbox_float(i64 {val})"
+                );
                 format!("%su_{id}")
             }
             IrType::Bool => {
-                let _ = writeln!(self.body, "  %su_{id} = call i8 @pyc_rt_unbox_bool(i64 {val})");
+                let _ = writeln!(
+                    self.body,
+                    "  %su_{id} = call i8 @pyc_rt_unbox_bool(i64 {val})"
+                );
                 format!("%su_{id}")
             }
         }
@@ -2989,10 +3078,9 @@ fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
     for bb in &ir_fn.blocks {
         for inst in &bb.insts {
             let n = match &inst.op {
-                IrOp::MakeList(v)
-                | IrOp::MakeTuple(v)
-                | IrOp::MakeSet(v)
-                | IrOp::StrConcat(v) => v.len(),
+                IrOp::MakeList(v) | IrOp::MakeTuple(v) | IrOp::MakeSet(v) | IrOp::StrConcat(v) => {
+                    v.len()
+                }
                 IrOp::CallDyn { args, .. } => args.len(),
                 IrOp::CallDirect { args, .. } => args.len(),
                 IrOp::MakeFunc {

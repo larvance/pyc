@@ -60,10 +60,7 @@ fn discover_value_classes(module: &IrModule) -> FxHashMap<String, ValueClass> {
                     dict_body_fn.insert(args[0], *func);
                 }
                 IrOp::MakeClass {
-                    name,
-                    bases,
-                    dict,
-                    ..
+                    name, bases, dict, ..
                 } if bases.is_empty() => {
                     class_defs.insert(inst.result, (name.clone(), *dict));
                 }
@@ -185,7 +182,9 @@ fn discover_value_classes(module: &IrModule) -> FxHashMap<String, ValueClass> {
     for vc in out.values_mut() {
         let mut ret_map = FxHashMap::default();
         for (mname, &fid) in &vc.methods {
-            if let Some(ret_cls) = infer_method_return_class(&module.functions[fid.index()], &known_arities) {
+            if let Some(ret_cls) =
+                infer_method_return_class(&module.functions[fid.index()], &known_arities)
+            {
                 ret_map.insert(mname.clone(), ret_cls);
             }
         }
@@ -576,7 +575,10 @@ impl LatticeCls {
 fn infer_value_class_types(
     func: &IrFunction,
     classes: &FxHashMap<String, ValueClass>,
-) -> (FxHashMap<ValueId, String>, FxHashMap<LocalId, Option<String>>) {
+) -> (
+    FxHashMap<ValueId, String>,
+    FxHashMap<LocalId, Option<String>>,
+) {
     let mut global_cls_name: FxHashMap<ValueId, String> = FxHashMap::default();
     let mut getattr_defs: FxHashMap<ValueId, (ValueId, String)> = FxHashMap::default();
     for bb in &func.blocks {
@@ -679,7 +681,10 @@ fn infer_value_class_types(
                 };
 
                 if let Some(nv) = next_val {
-                    let cur = val_lat.get(&inst.result).cloned().unwrap_or(LatticeCls::Unseen);
+                    let cur = val_lat
+                        .get(&inst.result)
+                        .cloned()
+                        .unwrap_or(LatticeCls::Unseen);
                     let joined = cur.join(&nv);
                     if joined != cur {
                         val_lat.insert(inst.result, joined);
@@ -788,14 +793,11 @@ fn splice_method_inline(
     let _removed = caller.blocks[bb_idx].insts.pop();
 
     let caller_exc_target = match (&tail_insts[..], &orig_term) {
-        (
-            [only],
-            Terminator::Branch {
-                cond,
-                then_bb,
-                ..
-            },
-        ) if matches!(only.op, IrOp::CheckExc) && *cond == only.result => Some(*then_bb),
+        ([only], Terminator::Branch { cond, then_bb, .. })
+            if matches!(only.op, IrOp::CheckExc) && *cond == only.result =>
+        {
+            Some(*then_bb)
+        }
         _ => None,
     };
 
@@ -945,10 +947,7 @@ fn splice_method_inline(
 }
 
 /// Performs escape analysis and scalar replacement of non-escaping `ValueClass` allocations & locals!
-fn run_scalar_replacement(
-    func: &mut IrFunction,
-    classes: &FxHashMap<String, ValueClass>,
-) -> bool {
+fn run_scalar_replacement(func: &mut IrFunction, classes: &FxHashMap<String, ValueClass>) -> bool {
     let (val_cls, loc_cls) = infer_value_class_types(func, classes);
     if val_cls.is_empty() {
         return false;
@@ -1010,10 +1009,8 @@ fn run_scalar_replacement(
                 }
                 IrOp::StoreLocal(loc, val) => {
                     if let Some(cname) = val_cls.get(val) {
-                        let loc_matches = loc_cls
-                            .get(loc)
-                            .and_then(|o| o.as_deref())
-                            == Some(cname.as_str());
+                        let loc_matches =
+                            loc_cls.get(loc).and_then(|o| o.as_deref()) == Some(cname.as_str());
                         if !loc_matches {
                             escaped_vals.insert(*val);
                             escaped_locs.insert(*loc);

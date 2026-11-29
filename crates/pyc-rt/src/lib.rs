@@ -2,6 +2,8 @@
 //! PEP 703-style biased reference counting, trial-deletion cycle GC, `weakref`,
 //! OS multi-threading (`threading`/`queue`), and thin C-ABI linkage shim.
 
+#[deny(unsafe_code)]
+pub mod arena;
 pub mod buffer_ops;
 pub mod builtins;
 pub mod codecs;
@@ -10,6 +12,7 @@ pub mod dict_storage;
 pub mod ffi;
 pub mod fmt;
 pub mod gc;
+#[deny(unsafe_code)]
 pub mod heap;
 pub mod hooks;
 pub mod ic;

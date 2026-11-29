@@ -20,7 +20,13 @@ fn pyc_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pyc-cli")
 }
 
-fn run_cmd(bin: &str, args: &[&str], cwd: &Path, envs: &[(&str, &str)], remove_envs: &[&str]) -> Output {
+fn run_cmd(
+    bin: &str,
+    args: &[&str],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+) -> Output {
     let mut cmd = Command::new(bin);
     cmd.args(args).current_dir(cwd);
     for k in remove_envs {
@@ -96,11 +102,14 @@ fn phase19_dropin_cli_flags_c_m_o_u_i_v_and_pythonpath() {
     )
     .unwrap_or_else(|e| panic!("write __main__: {e}"));
 
-    for args in [
-        &["-m", "solo_mod", "x", "y"][..],
-        &["-m", "mypkg", "z"][..],
-    ] {
-        let cpy_m = run_cmd("/usr/bin/python3.14", args, &root, &[], &["PYTHONPATH", "VIRTUAL_ENV"]);
+    for args in [&["-m", "solo_mod", "x", "y"][..], &["-m", "mypkg", "z"][..]] {
+        let cpy_m = run_cmd(
+            "/usr/bin/python3.14",
+            args,
+            &root,
+            &[],
+            &["PYTHONPATH", "VIRTUAL_ENV"],
+        );
         let pyc_m = run_cmd(pyc_bin(), args, &root, &[], &["PYTHONPATH", "VIRTUAL_ENV"]);
         assert!(
             pyc_m.status.success(),
@@ -139,21 +148,41 @@ check()
             Some(f) => vec![f, &opt_s],
             None => vec![&opt_s],
         };
-        let cpy_o = run_cmd("/usr/bin/python3.14", &argv, &root, &[], &["PYTHONPATH", "VIRTUAL_ENV"]);
+        let cpy_o = run_cmd(
+            "/usr/bin/python3.14",
+            &argv,
+            &root,
+            &[],
+            &["PYTHONPATH", "VIRTUAL_ENV"],
+        );
         let pyc_o = run_cmd(pyc_bin(), &argv, &root, &[], &["PYTHONPATH", "VIRTUAL_ENV"]);
         assert!(
             pyc_o.status.success(),
             "pyc {argv:?} failed:\n{}",
             stderr_str(&pyc_o)
         );
-        assert_eq!(stdout_str(&pyc_o), stdout_str(&cpy_o), "flag {flag:?} mismatch");
+        assert_eq!(
+            stdout_str(&pyc_o),
+            stdout_str(&cpy_o),
+            "flag {flag:?} mismatch"
+        );
     }
 
     // 5. `-u` (unbuffered stdout/stderr + `print(..., file=sys.stderr, flush=True)`)
     let u_code = "import sys; print('out1'); sys.stdout.write('out2\\n'); print('err1', file=sys.stderr, flush=True)";
-    let cpy_u = run_cmd("/usr/bin/python3.14", &["-u", "-c", u_code], &root, &[], &[]);
+    let cpy_u = run_cmd(
+        "/usr/bin/python3.14",
+        &["-u", "-c", u_code],
+        &root,
+        &[],
+        &[],
+    );
     let pyc_u = run_cmd(pyc_bin(), &["-u", "-c", u_code], &root, &[], &[]);
-    assert!(pyc_u.status.success(), "pyc -u failed: {}", stderr_str(&pyc_u));
+    assert!(
+        pyc_u.status.success(),
+        "pyc -u failed: {}",
+        stderr_str(&pyc_u)
+    );
     assert_eq!(stdout_str(&pyc_u), stdout_str(&cpy_u), "-u stdout mismatch");
     assert_eq!(stderr_str(&pyc_u), stderr_str(&cpy_u), "-u stderr mismatch");
 
@@ -179,8 +208,16 @@ check()
         &[("PYTHONPATH", &extra_s)],
         &["VIRTUAL_ENV"],
     );
-    assert!(pyc_pp.status.success(), "PYTHONPATH failed: {}", stderr_str(&pyc_pp));
-    assert_eq!(stdout_str(&pyc_pp), stdout_str(&cpy_pp), "PYTHONPATH mismatch");
+    assert!(
+        pyc_pp.status.success(),
+        "PYTHONPATH failed: {}",
+        stderr_str(&pyc_pp)
+    );
+    assert_eq!(
+        stdout_str(&pyc_pp),
+        stdout_str(&cpy_pp),
+        "PYTHONPATH mismatch"
+    );
 
     // Under `-I`, `PYTHONPATH` MUST be ignored and `sys.flags.isolated == 1` and `""` absent from `sys.path`.
     let iso_code = "import sys\nfound = True\ntry:\n    import ext_helper\nexcept ModuleNotFoundError:\n    found = False\nprint(sys.flags.isolated, '' in sys.path, found)\n";
@@ -198,13 +235,31 @@ check()
         &[("PYTHONPATH", &extra_s)],
         &["VIRTUAL_ENV"],
     );
-    assert!(pyc_i.status.success(), "pyc -I failed: {}", stderr_str(&pyc_i));
-    assert_eq!(stdout_str(&pyc_i), stdout_str(&cpy_i), "-I isolated mismatch");
+    assert!(
+        pyc_i.status.success(),
+        "pyc -I failed: {}",
+        stderr_str(&pyc_i)
+    );
+    assert_eq!(
+        stdout_str(&pyc_i),
+        stdout_str(&cpy_i),
+        "-I isolated mismatch"
+    );
 
     // 7. `sys.exit(code)` returns exact exit status with zero spurious traceback.
-    let ex42 = run_cmd(pyc_bin(), &["-c", "import sys; sys.exit(42)"], &root, &[], &[]);
+    let ex42 = run_cmd(
+        pyc_bin(),
+        &["-c", "import sys; sys.exit(42)"],
+        &root,
+        &[],
+        &[],
+    );
     assert_eq!(ex42.status.code(), Some(42), "sys.exit(42) code mismatch");
-    assert!(stderr_str(&ex42).is_empty(), "unexpected stderr on sys.exit(42): {}", stderr_str(&ex42));
+    assert!(
+        stderr_str(&ex42).is_empty(),
+        "unexpected stderr on sys.exit(42): {}",
+        stderr_str(&ex42)
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -216,15 +271,19 @@ fn phase19_pep405_venv_pyvenv_cfg_site_packages_and_pth_discovery() {
     let site_pkg = venv.join("lib").join("python3.14").join("site-packages");
     let editable_src = root.join("editable_repo");
     fs::create_dir_all(site_pkg.join("vpkg")).unwrap_or_else(|e| panic!("mkdir vpkg: {e}"));
-    fs::create_dir_all(editable_src.join("editmod")).unwrap_or_else(|e| panic!("mkdir editmod: {e}"));
+    fs::create_dir_all(editable_src.join("editmod"))
+        .unwrap_or_else(|e| panic!("mkdir editmod: {e}"));
 
     fs::write(
         venv.join("pyvenv.cfg"),
         "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.14.0\n",
     )
     .unwrap_or_else(|e| panic!("write pyvenv.cfg: {e}"));
-    fs::write(site_pkg.join("vpkg").join("__init__.py"), "def double(n):\n    return n * 2\n")
-        .unwrap_or_else(|e| panic!("write vpkg: {e}"));
+    fs::write(
+        site_pkg.join("vpkg").join("__init__.py"),
+        "def double(n):\n    return n * 2\n",
+    )
+    .unwrap_or_else(|e| panic!("write vpkg: {e}"));
     fs::write(
         site_pkg.join("editable.pth"),
         format!("# editable install\n{}\n", editable_src.display()),
@@ -317,7 +376,13 @@ print(res, h)
     .unwrap_or_else(|e| panic!("write dwarf_app: {e}"));
 
     let main_s = main_py.to_string_lossy().into_owned();
-    let cpy = run_cmd("/usr/bin/python3.14", &[&main_s], &root, &[], &["PYTHONPATH"]);
+    let cpy = run_cmd(
+        "/usr/bin/python3.14",
+        &[&main_s],
+        &root,
+        &[],
+        &["PYTHONPATH"],
+    );
     assert!(cpy.status.success(), "CPython failed: {}", stderr_str(&cpy));
     let expected = stdout_str(&cpy);
     assert_eq!(expected, "145 25\n");
@@ -357,7 +422,10 @@ print(res, h)
             &[],
             &[],
         );
-        assert!(dl.status.success(), "readelf --debug-dump=decodedline failed");
+        assert!(
+            dl.status.success(),
+            "readelf --debug-dump=decodedline failed"
+        );
         let dl_out = stdout_str(&dl);
         assert!(
             dl_out.contains("dwarf_app.py"),
@@ -414,8 +482,11 @@ fn phase19_standalone_bundle_zero_runtime_so_and_embedded_assets() {
     )
     .unwrap_or_else(|e| panic!("write calc: {e}"));
 
-    fs::write(proj.join("config.json"), "{\"mode\":\"standalone\",\"k\":7}")
-        .unwrap_or_else(|e| panic!("write config.json: {e}"));
+    fs::write(
+        proj.join("config.json"),
+        "{\"mode\":\"standalone\",\"k\":7}",
+    )
+    .unwrap_or_else(|e| panic!("write config.json: {e}"));
     fs::write(templates.join("banner.txt"), "PYC-BUNDLE-OK")
         .unwrap_or_else(|e| panic!("write banner.txt: {e}"));
 
@@ -452,16 +523,7 @@ print(
     let bundle = run_cmd(
         pyc_bin(),
         &[
-            "bundle",
-            &app_s,
-            "-o",
-            &exe_s,
-            "--venv",
-            &venv_s,
-            "--asset",
-            &cfg_s,
-            "--asset",
-            &tpl_s,
+            "bundle", &app_s, "-o", &exe_s, "--venv", &venv_s, "--asset", &cfg_s, "--asset", &tpl_s,
         ],
         &proj,
         &[],

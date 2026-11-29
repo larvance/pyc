@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use encoding_rs::Encoding;
 
-use crate::heap::{PyObject, with_rt, with_rt_mut};
+use crate::heap::{PyObject, with_rt};
 use crate::ops;
 use crate::str_storage::PyStr;
 
@@ -87,21 +87,26 @@ pub fn resolve_builtin_codec(name: &str) -> Option<BuiltinCodec> {
         "utf_32_be" | "utf32_be" | "utf_32be" | "utf32be" => Some(BuiltinCodec::Utf32Be),
         "raw_unicode_escape" => Some(BuiltinCodec::RawUnicodeEscape),
         "unicode_escape" => Some(BuiltinCodec::UnicodeEscape),
-        "cp1252" | "windows_1252" | "1252" => {
-            Some(BuiltinCodec::EncodingRs("cp1252", encoding_rs::WINDOWS_1252))
-        }
-        "cp1250" | "windows_1250" | "1250" => {
-            Some(BuiltinCodec::EncodingRs("cp1250", encoding_rs::WINDOWS_1250))
-        }
-        "cp1251" | "windows_1251" | "1251" => {
-            Some(BuiltinCodec::EncodingRs("cp1251", encoding_rs::WINDOWS_1251))
-        }
-        "cp1254" | "windows_1254" | "1254" => {
-            Some(BuiltinCodec::EncodingRs("cp1254", encoding_rs::WINDOWS_1254))
-        }
-        "iso_8859_2" | "iso8859_2" | "latin_2" | "latin2" => {
-            Some(BuiltinCodec::EncodingRs("iso8859-2", encoding_rs::ISO_8859_2))
-        }
+        "cp1252" | "windows_1252" | "1252" => Some(BuiltinCodec::EncodingRs(
+            "cp1252",
+            encoding_rs::WINDOWS_1252,
+        )),
+        "cp1250" | "windows_1250" | "1250" => Some(BuiltinCodec::EncodingRs(
+            "cp1250",
+            encoding_rs::WINDOWS_1250,
+        )),
+        "cp1251" | "windows_1251" | "1251" => Some(BuiltinCodec::EncodingRs(
+            "cp1251",
+            encoding_rs::WINDOWS_1251,
+        )),
+        "cp1254" | "windows_1254" | "1254" => Some(BuiltinCodec::EncodingRs(
+            "cp1254",
+            encoding_rs::WINDOWS_1254,
+        )),
+        "iso_8859_2" | "iso8859_2" | "latin_2" | "latin2" => Some(BuiltinCodec::EncodingRs(
+            "iso8859-2",
+            encoding_rs::ISO_8859_2,
+        )),
         "iso_8859_15" | "iso8859_15" | "latin_9" | "latin9" => Some(BuiltinCodec::EncodingRs(
             "iso8859-15",
             encoding_rs::ISO_8859_15,
@@ -172,18 +177,18 @@ pub fn encode_pystr(s: &PyStr, encoding: &str, errors: &str) -> Option<Vec<u8>> 
             if let Some(res) = try_custom_codec_encode(s, encoding, errors) {
                 return res;
             }
-            with_rt_mut(|rt| {
-                rt.raise_msg("LookupError", format!("unknown encoding: {encoding}"));
-            });
+            {
+                crate::heap::raise_msg("LookupError", format!("unknown encoding: {encoding}"));
+            };
             return None;
         }
     };
     let mode = match classify_error_mode(errors) {
         Ok(m) => m,
         Err(msg) => {
-            with_rt_mut(|rt| {
-                rt.raise_msg("LookupError", msg);
-            });
+            {
+                crate::heap::raise_msg("LookupError", msg);
+            };
             return None;
         }
     };
@@ -199,18 +204,18 @@ pub fn decode_bytes(data: &[u8], encoding: &str, errors: &str) -> Option<PyStr> 
             if let Some(res) = try_custom_codec_decode(data, encoding, errors) {
                 return res;
             }
-            with_rt_mut(|rt| {
-                rt.raise_msg("LookupError", format!("unknown encoding: {encoding}"));
-            });
+            {
+                crate::heap::raise_msg("LookupError", format!("unknown encoding: {encoding}"));
+            };
             return None;
         }
     };
     let mode = match classify_error_mode(errors) {
         Ok(m) => m,
         Err(msg) => {
-            with_rt_mut(|rt| {
-                rt.raise_msg("LookupError", msg);
-            });
+            {
+                crate::heap::raise_msg("LookupError", msg);
+            };
             return None;
         }
     };
@@ -223,7 +228,7 @@ fn try_custom_codec_encode(s: &PyStr, encoding: &str, errors: &str) -> Option<Op
         return None;
     }
     let norm = normalize_encoding(encoding);
-    let norm_val = with_rt_mut(|rt| rt.make_str(norm));
+    let norm_val = crate::heap::make_str(norm);
     for sfn in search_fns {
         let ci = ops::call_value(sfn, &[norm_val], &[]);
         if ops::has_exc() {
@@ -234,24 +239,25 @@ fn try_custom_codec_encode(s: &PyStr, encoding: &str, errors: &str) -> Option<Op
             if ops::has_exc() {
                 return Some(None);
             }
-            let (sv, ev) = with_rt_mut(|rt| {
-                let sv = rt.alloc(PyObject::Str(s.clone()));
-                let ev = rt.make_str(errors);
+            let (sv, ev) = {
+                let sv = crate::heap::alloc(PyObject::Str(s.clone()));
+                let ev = crate::heap::make_str(errors);
                 (sv, ev)
-            });
+            };
             let tup = ops::call_value(enc_fn, &[sv, ev], &[]);
             if ops::has_exc() {
                 return Some(None);
             }
-            let first = ops::py_getitem(tup, with_rt_mut(|rt| rt.make_int(0)));
+            let first = ops::py_getitem(tup, crate::heap::make_int(0));
             if ops::has_exc() {
                 return Some(None);
             }
-            let bytes = with_rt(|rt| {
-                first.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Bytes(b)) => Some(b.clone()),
+            let bytes = first.as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Bytes(b) => Some(b.clone()),
                     _ => None,
-                })
+                }))
+                .flatten()
             });
             return Some(bytes);
         }
@@ -265,7 +271,7 @@ fn try_custom_codec_decode(data: &[u8], encoding: &str, errors: &str) -> Option<
         return None;
     }
     let norm = normalize_encoding(encoding);
-    let norm_val = with_rt_mut(|rt| rt.make_str(norm));
+    let norm_val = crate::heap::make_str(norm);
     for sfn in search_fns {
         let ci = ops::call_value(sfn, &[norm_val], &[]);
         if ops::has_exc() {
@@ -276,24 +282,25 @@ fn try_custom_codec_decode(data: &[u8], encoding: &str, errors: &str) -> Option<
             if ops::has_exc() {
                 return Some(None);
             }
-            let (bv, ev) = with_rt_mut(|rt| {
-                let bv = rt.alloc(PyObject::Bytes(data.to_vec()));
-                let ev = rt.make_str(errors);
+            let (bv, ev) = {
+                let bv = crate::heap::alloc(PyObject::Bytes(data.to_vec()));
+                let ev = crate::heap::make_str(errors);
                 (bv, ev)
-            });
+            };
             let tup = ops::call_value(dec_fn, &[bv, ev], &[]);
             if ops::has_exc() {
                 return Some(None);
             }
-            let first = ops::py_getitem(tup, with_rt_mut(|rt| rt.make_int(0)));
+            let first = ops::py_getitem(tup, crate::heap::make_int(0));
             if ops::has_exc() {
                 return Some(None);
             }
-            let ps = with_rt(|rt| {
-                first.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(ps)) => Some(ps.clone()),
+            let ps = first.as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(ps) => Some(ps.clone()),
                     _ => None,
-                })
+                }))
+                .flatten()
             });
             return Some(ps);
         }
@@ -302,21 +309,23 @@ fn try_custom_codec_decode(data: &[u8], encoding: &str, errors: &str) -> Option<
 }
 
 fn raise_encode_error(codec: &str, cp: u32, pos: usize, reason: &str) {
-    with_rt_mut(|rt| {
-        rt.raise_msg(
+    {
+        crate::heap::raise_msg(
             "UnicodeEncodeError",
-            format!("'{codec}' codec can't encode character '\\u{cp:04x}' in position {pos}: {reason}"),
+            format!(
+                "'{codec}' codec can't encode character '\\u{cp:04x}' in position {pos}: {reason}"
+            ),
         );
-    });
+    };
 }
 
 fn raise_decode_error(codec: &str, byte: u8, pos: usize, reason: &str) {
-    with_rt_mut(|rt| {
-        rt.raise_msg(
+    {
+        crate::heap::raise_msg(
             "UnicodeDecodeError",
             format!("'{codec}' codec can't decode byte 0x{byte:02x} in position {pos}: {reason}"),
         );
-    });
+    };
 }
 
 /// Handles an unencodable Unicode code point `cp` at `pos` according to `mode`.
@@ -385,13 +394,13 @@ fn handle_encode_err(
         }
         ErrorMode::Custom => {
             let handler = with_rt(|rt| rt.custom_error_handlers.get(errors_name).copied())?;
-            let exc = with_rt_mut(|rt| {
-                let enc_v = rt.make_str(codec_name);
-                let obj_v = rt.alloc(PyObject::Str(s.clone()));
-                let st_v = rt.make_int(pos as i64);
-                let en_v = rt.make_int((pos + 1) as i64);
-                let rs_v = rt.make_str(reason);
-                rt.alloc(PyObject::NativeObj {
+            let exc = {
+                let enc_v = crate::heap::make_str(codec_name);
+                let obj_v = crate::heap::alloc(PyObject::Str(s.clone()));
+                let st_v = crate::heap::make_int(pos as i64);
+                let en_v = crate::heap::make_int((pos + 1) as i64);
+                let rs_v = crate::heap::make_str(reason);
+                crate::heap::alloc(PyObject::NativeObj {
                     type_name: "UnicodeEncodeError".to_owned(),
                     attrs: vec![
                         ("encoding".to_owned(), enc_v),
@@ -402,26 +411,26 @@ fn handle_encode_err(
                     ],
                     payload: crate::heap::NativePayload(std::sync::Arc::new(())),
                 })
-            });
+            };
             let res = ops::call_value(handler, &[exc], &[]);
             if ops::has_exc() {
                 return None;
             }
-            let repl = ops::py_getitem(res, with_rt_mut(|rt| rt.make_int(0)));
-            let next_v = ops::py_getitem(res, with_rt_mut(|rt| rt.make_int(1)));
+            let repl = ops::py_getitem(res, crate::heap::make_int(0));
+            let next_v = ops::py_getitem(res, crate::heap::make_int(1));
             if ops::has_exc() {
                 return None;
             }
-            with_rt(|rt| {
-                if let Some(id) = repl.as_obj() {
-                    match rt.get(id) {
-                        Some(PyObject::Str(rs)) => out.extend_from_slice(rs.as_bytes()),
-                        Some(PyObject::Bytes(rb)) => out.extend_from_slice(rb),
-                        _ => {}
-                    }
-                }
+            (if let Some(id) = repl.as_obj()
+                && let Some(__r) = crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(rs) => out.extend_from_slice(rs.as_bytes()),
+                    PyObject::Bytes(rb) => out.extend_from_slice(rb),
+                    _ => {}
+                })
+            {
+                __r
             });
-            let next_idx = with_rt(|rt| rt.as_i64(next_v)).unwrap_or((pos + 1) as i64);
+            let next_idx = crate::heap::as_i64(next_v).unwrap_or((pos + 1) as i64);
             Some(next_idx.max(0) as usize)
         }
     }
@@ -478,13 +487,13 @@ fn handle_decode_err(
         }
         ErrorMode::Custom => {
             let handler = with_rt(|rt| rt.custom_error_handlers.get(errors_name).copied())?;
-            let exc = with_rt_mut(|rt| {
-                let enc_v = rt.make_str(codec_name);
-                let obj_v = rt.alloc(PyObject::Bytes(data.to_vec()));
-                let st_v = rt.make_int(pos as i64);
-                let en_v = rt.make_int(err_end as i64);
-                let rs_v = rt.make_str(reason);
-                rt.alloc(PyObject::NativeObj {
+            let exc = {
+                let enc_v = crate::heap::make_str(codec_name);
+                let obj_v = crate::heap::alloc(PyObject::Bytes(data.to_vec()));
+                let st_v = crate::heap::make_int(pos as i64);
+                let en_v = crate::heap::make_int(err_end as i64);
+                let rs_v = crate::heap::make_str(reason);
+                crate::heap::alloc(PyObject::NativeObj {
                     type_name: "UnicodeDecodeError".to_owned(),
                     attrs: vec![
                         ("encoding".to_owned(), enc_v),
@@ -495,24 +504,22 @@ fn handle_decode_err(
                     ],
                     payload: crate::heap::NativePayload(std::sync::Arc::new(())),
                 })
-            });
+            };
             let res = ops::call_value(handler, &[exc], &[]);
             if ops::has_exc() {
                 return None;
             }
-            let repl = ops::py_getitem(res, with_rt_mut(|rt| rt.make_int(0)));
-            let next_v = ops::py_getitem(res, with_rt_mut(|rt| rt.make_int(1)));
+            let repl = ops::py_getitem(res, crate::heap::make_int(0));
+            let next_v = ops::py_getitem(res, crate::heap::make_int(1));
             if ops::has_exc() {
                 return None;
             }
-            with_rt(|rt| {
-                if let Some(id) = repl.as_obj()
-                    && let Some(PyObject::Str(rs)) = rt.get(id)
-                {
-                    out_units.extend(rs.to_codepoints());
-                }
+            (if let Some(id) = repl.as_obj()
+                && let Some(PyObject::Str(rs)) = &crate::arena::snap(id)
+            {
+                out_units.extend(rs.to_codepoints());
             });
-            let next_idx = with_rt(|rt| rt.as_i64(next_v)).unwrap_or(err_end as i64);
+            let next_idx = crate::heap::as_i64(next_v).unwrap_or(err_end as i64);
             Some(next_idx.max(0) as usize)
         }
     }
@@ -633,7 +640,11 @@ fn encode_with_codec(
             let mut out = Vec::with_capacity(units.len() * 2 + 2);
             if codec == BuiltinCodec::Utf16 {
                 let bom: u16 = 0xFEFF;
-                out.extend_from_slice(&if le { bom.to_le_bytes() } else { bom.to_be_bytes() });
+                out.extend_from_slice(&if le {
+                    bom.to_le_bytes()
+                } else {
+                    bom.to_be_bytes()
+                });
             }
             let push_u16 = |out: &mut Vec<u8>, u: u16| {
                 out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
@@ -684,7 +695,11 @@ fn encode_with_codec(
             let mut out = Vec::with_capacity(units.len() * 4 + 4);
             if codec == BuiltinCodec::Utf32 {
                 let bom: u32 = 0x0000_FEFF;
-                out.extend_from_slice(&if le { bom.to_le_bytes() } else { bom.to_be_bytes() });
+                out.extend_from_slice(&if le {
+                    bom.to_le_bytes()
+                } else {
+                    bom.to_be_bytes()
+                });
             }
             let push_u32 = |out: &mut Vec<u8>, u: u32| {
                 out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
@@ -949,8 +964,8 @@ fn decode_with_codec(
                             u16::from_be_bytes([slice[pos + 2], slice[pos + 3]])
                         };
                         if (0xDC00..=0xDFFF).contains(&u2) {
-                            let cp =
-                                0x10000 + (((u32::from(u) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+                            let cp = 0x10000
+                                + (((u32::from(u) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
                             units.push(cp);
                             pos += 4;
                             continue;
@@ -1029,7 +1044,8 @@ fn decode_with_codec(
                 } else {
                     u32::from_be_bytes([slice[pos], slice[pos + 1], slice[pos + 2], slice[pos + 3]])
                 };
-                if cp > 0x10_FFFF || ((0xD800..=0xDFFF).contains(&cp) && mode != ErrorMode::SurrogatePass)
+                if cp > 0x10_FFFF
+                    || ((0xD800..=0xDFFF).contains(&cp) && mode != ErrorMode::SurrogatePass)
                 {
                     pos = handle_decode_err(
                         cname,
@@ -1065,11 +1081,8 @@ fn decode_with_codec(
             let mut tmp = String::with_capacity(16);
             while pos < data.len() {
                 tmp.clear();
-                let (res, read) = decoder.decode_to_string_without_replacement(
-                    &data[pos..],
-                    &mut tmp,
-                    true,
-                );
+                let (res, read) =
+                    decoder.decode_to_string_without_replacement(&data[pos..], &mut tmp, true);
                 for ch in tmp.chars() {
                     units.push(ch as u32);
                 }

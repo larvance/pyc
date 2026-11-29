@@ -49,9 +49,15 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
     let bb_count = func.blocks.len();
     let local_count = func.locals.len();
 
-    let check_val = |v: ValueId, expected: Option<IrType>, ctx: &str, errs: &mut Vec<String>| {
-        match val_types.get(&v).copied() {
-            None => errs.push(format!("fn {}: undefined value v{} in {ctx}", func.name, v.0)),
+    let check_val =
+        |v: ValueId, expected: Option<IrType>, ctx: &str, errs: &mut Vec<String>| match val_types
+            .get(&v)
+            .copied()
+        {
+            None => errs.push(format!(
+                "fn {}: undefined value v{} in {ctx}",
+                func.name, v.0
+            )),
             Some(actual) => {
                 if let Some(exp) = expected
                     && actual != exp
@@ -62,8 +68,7 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                     ));
                 }
             }
-        }
-    };
+        };
 
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -157,7 +162,10 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                     } else if func.locals[loc.index()].ty != inst.ty {
                         errors.push(format!(
                             "fn {}: LoadLocal(l{}) type mismatch: local is {}, inst is {}",
-                            func.name, loc.0, func.locals[loc.index()].ty, inst.ty
+                            func.name,
+                            loc.0,
+                            func.locals[loc.index()].ty,
+                            inst.ty
                         ));
                     }
                 }
@@ -390,7 +398,12 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                     }
                 }
                 IrOp::IsInt(v) | IrOp::IsFloat(v) | IrOp::IsBool(v) => {
-                    check_val(*v, Some(IrType::Dyn), "IsInt/IsFloat/IsBool operand", errors);
+                    check_val(
+                        *v,
+                        Some(IrType::Dyn),
+                        "IsInt/IsFloat/IsBool operand",
+                        errors,
+                    );
                 }
                 IrOp::ValEqBits(a, b) => {
                     check_val(*a, Some(IrType::Dyn), "ValEqBits lhs", errors);
@@ -456,10 +469,16 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
             } => {
                 check_val(cond, Some(IrType::Bool), "Branch cond", errors);
                 if then_bb.index() >= bb_count {
-                    errors.push(format!("fn {}: Branch to invalid then bb{}", func.name, then_bb.0));
+                    errors.push(format!(
+                        "fn {}: Branch to invalid then bb{}",
+                        func.name, then_bb.0
+                    ));
                 }
                 if else_bb.index() >= bb_count {
-                    errors.push(format!("fn {}: Branch to invalid else bb{}", func.name, else_bb.0));
+                    errors.push(format!(
+                        "fn {}: Branch to invalid else bb{}",
+                        func.name, else_bb.0
+                    ));
                 }
             }
             Terminator::Return(v) => {

@@ -64,7 +64,10 @@ impl NativeStubTable {
         let mut out = String::new();
         for (module, funcs) in &self.modules {
             for (name, s) in funcs {
-                out.push_str(&format!("{module}.{name}={}|{}|{};", s.lib, s.sym, s.signature));
+                out.push_str(&format!(
+                    "{module}.{name}={}|{}|{};",
+                    s.lib, s.sym, s.signature
+                ));
             }
         }
         out

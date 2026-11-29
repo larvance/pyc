@@ -244,7 +244,11 @@ fn make_deque_obj(init: Vec<PyVal>, maxlen: Option<usize>) -> PyVal {
         if mine.len() != theirs.len() {
             return PyVal::FALSE;
         }
-        PyVal::from_bool(mine.iter().zip(theirs.iter()).all(|(&a, &b)| ops::py_eq(a, b)))
+        PyVal::from_bool(
+            mine.iter()
+                .zip(theirs.iter())
+                .all(|(&a, &b)| ops::py_eq(a, b)),
+        )
     });
 
     let ml_val = maxlen.map_or(PyVal::NONE, |m| py_int_val(m as i64));
@@ -322,7 +326,9 @@ fn make_counter_obj(pairs: Vec<(PyVal, i64)>) -> PyVal {
 
     let m = Arc::clone(&map);
     let most_common = make_fn("most_common", move |args, _| {
-        let n = args.first().and_then(|&v| if v.is_none() { None } else { as_i64(v) });
+        let n = args
+            .first()
+            .and_then(|&v| if v.is_none() { None } else { as_i64(v) });
         let mut entries = m.lock().map_or_else(|_| Vec::new(), |g| g.clone());
         entries.sort_by_key(|a| std::cmp::Reverse(a.1));
         if let Some(lim) = n {
@@ -339,10 +345,13 @@ fn make_counter_obj(pairs: Vec<(PyVal, i64)>) -> PyVal {
     let update = make_fn("update", move |args, kw| {
         let mut cur = m.lock().map_or_else(|_| Vec::new(), |g| g.clone());
         if let Some(&src) = args.first() {
-            let as_dict = with_rt(|rt| {
-                src.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                    _ => None,
+            let as_dict = with_rt(|_rt| {
+                src.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Dict(d) => Some(d.pairs_vec()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             });
             if let Some(ps) = as_dict {
@@ -366,9 +375,7 @@ fn make_counter_obj(pairs: Vec<(PyVal, i64)>) -> PyVal {
 
     let m = Arc::clone(&map);
     let total = make_fn("total", move |_, _| {
-        let sum: i64 = m
-            .lock()
-            .map_or(0, |g| g.iter().map(|(_, c)| *c).sum());
+        let sum: i64 = m.lock().map_or(0, |g| g.iter().map(|(_, c)| *c).sum());
         py_int_val(sum)
     });
 
@@ -382,13 +389,14 @@ fn make_counter_obj(pairs: Vec<(PyVal, i64)>) -> PyVal {
 
     let m = Arc::clone(&map);
     let items = make_fn("items", move |_, _| {
-        let its: Vec<PyVal> = m
-            .lock()
-            .map_or_else(|_| Vec::new(), |g| {
+        let its: Vec<PyVal> = m.lock().map_or_else(
+            |_| Vec::new(),
+            |g| {
                 g.iter()
                     .map(|&(k, c)| py_tuple_val(vec![k, py_int_val(c)]))
                     .collect()
-            });
+            },
+        );
         py_list_val(its)
     });
 
@@ -502,7 +510,11 @@ fn make_defaultdict_obj(factory: PyVal, init_pairs: Vec<(PyVal, PyVal)>) -> PyVa
     let e = Arc::clone(&entries);
     let items_fn = make_fn("items", move |_, _| {
         let snap = e.lock().map_or_else(|_| Vec::new(), |g| g.clone());
-        py_list_val(snap.into_iter().map(|(k, v)| py_tuple_val(vec![k, v])).collect())
+        py_list_val(
+            snap.into_iter()
+                .map(|(k, v)| py_tuple_val(vec![k, v]))
+                .collect(),
+        )
     });
 
     let e = Arc::clone(&entries);
@@ -703,10 +715,13 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
             }
         };
         if let Some(&src) = args.first() {
-            let as_dict = with_rt(|rt| {
-                src.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                    _ => None,
+            let as_dict = with_rt(|_rt| {
+                src.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Dict(d) => Some(d.pairs_vec()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             });
             if let Some(ps) = as_dict {
@@ -737,10 +752,13 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
     let ordered_dict_ctor = make_fn("OrderedDict", |args, kw| {
         let mut pairs = Vec::new();
         if let Some(&src) = args.first() {
-            let as_dict = with_rt(|rt| {
-                src.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
-                    _ => None,
+            let as_dict = with_rt(|_rt| {
+                src.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Dict(d) => Some(d.pairs_vec()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             });
             if let Some(ps) = as_dict {
@@ -762,19 +780,25 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
 
     let namedtuple_fn = make_fn("namedtuple", |args, _| {
         if args.len() < 2 {
-            return raise_exc("TypeError", "namedtuple() requires typename and field_names");
+            return raise_exc(
+                "TypeError",
+                "namedtuple() requires typename and field_names",
+            );
         }
         let typename = fmt::py_str(args[0]);
-        let field_names: Vec<String> = with_rt(|rt| {
-            args[1].as_obj().and_then(|id| match rt.get(id) {
-                Some(PyObject::Str(s)) => Some(
-                    s.as_str()
-                        .replace(',', " ")
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect(),
-                ),
-                _ => None,
+        let field_names: Vec<String> = with_rt(|_rt| {
+            args[1].as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(
+                        s.as_str()
+                            .replace(',', " ")
+                            .split_whitespace()
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    _ => None,
+                }))
+                .flatten()
             })
         })
         .unwrap_or_else(|| collect_seq(args[1]).into_iter().map(fmt::py_str).collect());
@@ -858,7 +882,10 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
                     }
                     PyVal::from_bool(
                         va5.len() == theirs.len()
-                            && va5.iter().zip(theirs.iter()).all(|(&a, &b)| ops::py_eq(a, b)),
+                            && va5
+                                .iter()
+                                .zip(theirs.iter())
+                                .all(|(&a, &b)| ops::py_eq(a, b)),
                     )
                 }),
             ));

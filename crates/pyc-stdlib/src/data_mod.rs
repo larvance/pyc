@@ -287,17 +287,18 @@ fn json_dump_val(
     }
     let kind = with_rt_mut(|rt| {
         let id = v.as_obj()?;
-        if matches!(rt.get(id), Some(PyObject::List(_))) {
+        if pyc_rt::arena::with_obj(id, |o| matches!(o, PyObject::List(_))).unwrap_or(false) {
             let xs = rt.list_to_vals(id).unwrap_or_default();
             return Some((2u8, None, xs, Vec::new()));
         }
-        match rt.get(id) {
-            Some(PyObject::BigInt(bi)) => Some((0u8, Some(bi.to_string()), Vec::new(), Vec::new())),
-            Some(PyObject::Str(s)) => Some((1u8, Some(s.to_owned_string()), Vec::new(), Vec::new())),
-            Some(PyObject::Tuple(xs)) => Some((2u8, None, xs.clone(), Vec::new())),
-            Some(PyObject::Dict(d)) => Some((3u8, None, Vec::new(), d.pairs_vec())),
+        (pyc_rt::arena::with_obj(id, |__o| match __o {
+            PyObject::BigInt(bi) => Some((0u8, Some(bi.to_string()), Vec::new(), Vec::new())),
+            PyObject::Str(s) => Some((1u8, Some(s.to_owned_string()), Vec::new(), Vec::new())),
+            PyObject::Tuple(xs) => Some((2u8, None, xs.clone(), Vec::new())),
+            PyObject::Dict(d) => Some((3u8, None, Vec::new(), d.pairs_vec())),
             _ => None,
-        }
+        }))
+        .flatten()
     });
     match kind {
         Some((0, Some(s), _, _)) => {
@@ -453,7 +454,12 @@ pub(crate) fn build_json_module(name: &str) -> PyVal {
         PyVal::NONE
     });
 
-    let err_cls = with_rt(|rt| rt.exc_classes.get("ValueError").copied().unwrap_or(PyVal::NONE));
+    let err_cls = with_rt(|rt| {
+        rt.exc_classes
+            .get("ValueError")
+            .copied()
+            .unwrap_or(PyVal::NONE)
+    });
     make_module(
         name,
         vec![
@@ -589,37 +595,74 @@ pub(crate) fn build_struct_module(name: &str) -> PyVal {
                     'B' => out.push(as_i64(v).unwrap_or(0) as u8),
                     'h' => {
                         let n = as_i64(v).unwrap_or(0) as i16;
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'H' => {
                         let n = as_i64(v).unwrap_or(0) as u16;
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'i' => {
                         let n = as_i64(v).unwrap_or(0) as i32;
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'I' => {
                         let n = as_i64(v).unwrap_or(0) as u32;
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'l' | 'q' => {
                         let n = as_i64(v).unwrap_or(0);
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'L' | 'Q' => {
                         let n = as_i64(v).unwrap_or(0) as u64;
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'f' => {
                         let n = as_f64(v).unwrap_or(0.0) as f32;
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
                     'd' => {
                         let n = as_f64(v).unwrap_or(0.0);
-                        out.extend_from_slice(&if is_big { n.to_be_bytes() } else { n.to_le_bytes() });
+                        out.extend_from_slice(&if is_big {
+                            n.to_be_bytes()
+                        } else {
+                            n.to_le_bytes()
+                        });
                     }
-                    _ => return raise_exc("ValueError", format!("unsupported struct code '{code}'")),
+                    _ => {
+                        return raise_exc(
+                            "ValueError",
+                            format!("unsupported struct code '{code}'"),
+                        );
+                    }
                 }
             }
         }
@@ -683,9 +726,17 @@ pub(crate) fn build_struct_module(name: &str) -> PyVal {
                         };
                         let arr: [u8; 2] = [sl[0], sl[1]];
                         let v = if code == 'h' {
-                            i64::from(if is_big { i16::from_be_bytes(arr) } else { i16::from_le_bytes(arr) })
+                            i64::from(if is_big {
+                                i16::from_be_bytes(arr)
+                            } else {
+                                i16::from_le_bytes(arr)
+                            })
                         } else {
-                            i64::from(if is_big { u16::from_be_bytes(arr) } else { u16::from_le_bytes(arr) })
+                            i64::from(if is_big {
+                                u16::from_be_bytes(arr)
+                            } else {
+                                u16::from_le_bytes(arr)
+                            })
                         };
                         out.push(py_int_val(v));
                         pos += 2;
@@ -696,9 +747,21 @@ pub(crate) fn build_struct_module(name: &str) -> PyVal {
                         };
                         let arr: [u8; 4] = [sl[0], sl[1], sl[2], sl[3]];
                         let val = match code {
-                            'i' => py_int_val(i64::from(if is_big { i32::from_be_bytes(arr) } else { i32::from_le_bytes(arr) })),
-                            'I' => py_int_val(i64::from(if is_big { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) })),
-                            _ => PyVal::from_float(f64::from(if is_big { f32::from_be_bytes(arr) } else { f32::from_le_bytes(arr) })),
+                            'i' => py_int_val(i64::from(if is_big {
+                                i32::from_be_bytes(arr)
+                            } else {
+                                i32::from_le_bytes(arr)
+                            })),
+                            'I' => py_int_val(i64::from(if is_big {
+                                u32::from_be_bytes(arr)
+                            } else {
+                                u32::from_le_bytes(arr)
+                            })),
+                            _ => PyVal::from_float(f64::from(if is_big {
+                                f32::from_be_bytes(arr)
+                            } else {
+                                f32::from_le_bytes(arr)
+                            })),
                         };
                         out.push(val);
                         pos += 4;
@@ -709,14 +772,33 @@ pub(crate) fn build_struct_module(name: &str) -> PyVal {
                         };
                         let arr: [u8; 8] = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
                         let val = match code {
-                            'l' | 'q' => py_int_val(if is_big { i64::from_be_bytes(arr) } else { i64::from_le_bytes(arr) }),
-                            'L' | 'Q' => py_int_val((if is_big { u64::from_be_bytes(arr) } else { u64::from_le_bytes(arr) }) as i64),
-                            _ => PyVal::from_float(if is_big { f64::from_be_bytes(arr) } else { f64::from_le_bytes(arr) }),
+                            'l' | 'q' => py_int_val(if is_big {
+                                i64::from_be_bytes(arr)
+                            } else {
+                                i64::from_le_bytes(arr)
+                            }),
+                            'L' | 'Q' => py_int_val(
+                                (if is_big {
+                                    u64::from_be_bytes(arr)
+                                } else {
+                                    u64::from_le_bytes(arr)
+                                }) as i64,
+                            ),
+                            _ => PyVal::from_float(if is_big {
+                                f64::from_be_bytes(arr)
+                            } else {
+                                f64::from_le_bytes(arr)
+                            }),
                         };
                         out.push(val);
                         pos += 8;
                     }
-                    _ => return raise_exc("ValueError", format!("unsupported struct code '{code}'")),
+                    _ => {
+                        return raise_exc(
+                            "ValueError",
+                            format!("unsupported struct code '{code}'"),
+                        );
+                    }
                 }
             }
         }
@@ -749,8 +831,16 @@ fn b64_enc(data: &[u8], table: &[u8; 64]) -> Vec<u8> {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(table[((n >> 18) & 63) as usize]);
         out.push(table[((n >> 12) & 63) as usize]);
-        out.push(if chunk.len() > 1 { table[((n >> 6) & 63) as usize] } else { b'=' });
-        out.push(if chunk.len() > 2 { table[(n & 63) as usize] } else { b'=' });
+        out.push(if chunk.len() > 1 {
+            table[((n >> 6) & 63) as usize]
+        } else {
+            b'='
+        });
+        out.push(if chunk.len() > 2 {
+            table[(n & 63) as usize]
+        } else {
+            b'='
+        });
     }
     out
 }
@@ -832,18 +922,20 @@ pub(crate) fn build_base64_module() -> PyVal {
 
 fn sha256_bytes(data: &[u8]) -> Vec<u8> {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64) * 8;
     let mut msg = data.to_vec();
@@ -866,13 +958,20 @@ fn sha256_bytes(data: &[u8]) -> Vec<u8> {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -908,7 +1007,12 @@ fn sha1_bytes(data: &[u8]) -> Vec<u8> {
     for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+            w[i] = u32::from_be_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -921,7 +1025,12 @@ fn sha1_bytes(data: &[u8]) -> Vec<u8> {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
                 _ => (b ^ c ^ d, 0xca62c1d6u32),
             };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -941,20 +1050,21 @@ fn sha1_bytes(data: &[u8]) -> Vec<u8> {
 
 fn md5_bytes(data: &[u8]) -> Vec<u8> {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
     ];
     let mut a0: u32 = 0x67452301;
     let mut b0: u32 = 0xefcdab89;
@@ -970,7 +1080,12 @@ fn md5_bytes(data: &[u8]) -> Vec<u8> {
     for block in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
-            m[i] = u32::from_le_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+            m[i] = u32::from_le_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -1062,15 +1177,23 @@ pub(crate) fn build_hashlib_module(name: &str) -> PyVal {
                 None => Vec::new(),
                 Some(&v) => match as_bytes_exact(v) {
                     Some(b) => b,
-                    None => return raise_exc("TypeError", "Strings must be encoded before hashing"),
+                    None => {
+                        return raise_exc("TypeError", "Strings must be encoded before hashing");
+                    }
                 },
             };
             make_hash_obj(algo, init)
         })
     };
     let new_fn = make_fn("new", |args, _| {
-        let algo = args.first().map_or_else(String::new, |&v| fmt::py_str(v)).to_lowercase();
-        let init = args.get(1).and_then(|&v| as_bytes_exact(v)).unwrap_or_default();
+        let algo = args
+            .first()
+            .map_or_else(String::new, |&v| fmt::py_str(v))
+            .to_lowercase();
+        let init = args
+            .get(1)
+            .and_then(|&v| as_bytes_exact(v))
+            .unwrap_or_default();
         match algo.as_str() {
             "sha256" | "sha-256" => make_hash_obj("sha256", init),
             "sha1" | "sha-1" => make_hash_obj("sha1", init),
@@ -1172,7 +1295,9 @@ pub(crate) fn build_random_module(name: &str) -> PyVal {
         if seq.is_empty() {
             return raise_exc("IndexError", "Cannot choose from an empty sequence");
         }
-        let idx = s.lock().map_or(0, |mut g| (g.next_u64() as usize) % seq.len());
+        let idx = s
+            .lock()
+            .map_or(0, |mut g| (g.next_u64() as usize) % seq.len());
         seq[idx]
     });
 
@@ -1184,11 +1309,9 @@ pub(crate) fn build_random_module(name: &str) -> PyVal {
         let Some(id) = lst.as_obj() else {
             return PyVal::NONE;
         };
-        with_rt_mut(|rt| {
-            if matches!(rt.get(id), Some(PyObject::List(_))) {
-                rt.list_widen_dyn(id);
-            }
-            if let Some(PyObject::List(pl)) = rt.get_mut(id)
+        pyc_rt::heap::list_widen_dyn(id);
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PyObject::List(pl) = o
                 && let pyc_rt::ListStorage::Dyn(xs) = &mut pl.storage
                 && let Ok(mut g) = s.lock()
             {
@@ -1242,8 +1365,8 @@ pub(crate) fn build_random_module(name: &str) -> PyVal {
 pub(crate) fn build_csv_module() -> PyVal {
     let reader_fn = make_fn("reader", |args, kw| {
         let lines = args.first().map_or_else(Vec::new, |&a| collect_seq(a));
-        let delim = kw_get(kw, "delimiter")
-            .map_or(',', |v| fmt::py_str(v).chars().next().unwrap_or(','));
+        let delim =
+            kw_get(kw, "delimiter").map_or(',', |v| fmt::py_str(v).chars().next().unwrap_or(','));
         let mut rows = Vec::new();
         for lv in lines {
             let line = fmt::py_str(lv);
@@ -1283,8 +1406,7 @@ pub(crate) fn build_csv_module() -> PyVal {
 
     let writer_fn = make_fn("writer", |args, kw| {
         let fp = args.first().copied().unwrap_or(PyVal::NONE);
-        let delim = kw_get(kw, "delimiter")
-            .map_or_else(|| ",".to_owned(), fmt::py_str);
+        let delim = kw_get(kw, "delimiter").map_or_else(|| ",".to_owned(), fmt::py_str);
         let d1 = delim.clone();
         let writerow = make_fn("writerow", move |wargs, _| {
             let items = wargs.first().map_or_else(Vec::new, |&a| collect_seq(a));
@@ -1338,13 +1460,19 @@ pub(crate) fn build_string_module() -> PyVal {
         vec![
             ("ascii_lowercase".to_owned(), py_str_val(lower)),
             ("ascii_uppercase".to_owned(), py_str_val(upper)),
-            ("ascii_letters".to_owned(), py_str_val(format!("{lower}{upper}"))),
+            (
+                "ascii_letters".to_owned(),
+                py_str_val(format!("{lower}{upper}")),
+            ),
             ("digits".to_owned(), py_str_val(digits)),
             ("hexdigits".to_owned(), py_str_val("0123456789abcdefABCDEF")),
             ("octdigits".to_owned(), py_str_val("01234567")),
             ("punctuation".to_owned(), py_str_val(punct)),
             ("whitespace".to_owned(), py_str_val(ws)),
-            ("printable".to_owned(), py_str_val(format!("{digits}{lower}{upper}{punct}{ws}"))),
+            (
+                "printable".to_owned(),
+                py_str_val(format!("{digits}{lower}{upper}{punct}{ws}")),
+            ),
         ],
     )
 }
@@ -1361,15 +1489,16 @@ fn deep_clone_val(v: PyVal) -> PyVal {
         let Some(id) = v.as_obj() else {
             return Kind::Leaf;
         };
-        if matches!(rt.get(id), Some(PyObject::List(_))) {
+        if pyc_rt::arena::with_obj(id, |o| matches!(o, PyObject::List(_))).unwrap_or(false) {
             return Kind::List(rt.list_to_vals(id).unwrap_or_default());
         }
-        match rt.get(id) {
-            Some(PyObject::Tuple(xs)) => Kind::Tuple(xs.clone()),
-            Some(PyObject::Dict(d)) => Kind::Dict(d.pairs_vec()),
-            Some(PyObject::Set(s)) => Kind::Set(s.items_vec()),
+        (pyc_rt::arena::with_obj(id, |__o| match __o {
+            PyObject::Tuple(xs) => Kind::Tuple(xs.clone()),
+            PyObject::Dict(d) => Kind::Dict(d.pairs_vec()),
+            PyObject::Set(s) => Kind::Set(s.items_vec()),
             _ => Kind::Leaf,
-        }
+        }))
+        .unwrap_or(Kind::Leaf)
     });
     match k {
         Kind::Leaf => v,
@@ -1392,15 +1521,13 @@ pub(crate) fn build_copy_module() -> PyVal {
         let Some(&v) = a.first() else {
             return PyVal::NONE;
         };
-        with_rt_mut(|rt| {
-            let Some(id) = v.as_obj() else { return v };
-            match rt.get(id).cloned() {
-                Some(PyObject::List(xs)) => rt.alloc(PyObject::List(xs)),
-                Some(PyObject::Dict(d)) => rt.alloc(PyObject::Dict(d)),
-                Some(PyObject::Set(s)) => rt.alloc(PyObject::Set(s)),
-                _ => v,
-            }
-        })
+        let Some(id) = v.as_obj() else { return v };
+        match pyc_rt::arena::snap(id) {
+            Some(PyObject::List(xs)) => pyc_rt::heap::alloc(PyObject::List(xs)),
+            Some(PyObject::Dict(d)) => pyc_rt::heap::alloc(PyObject::Dict(d)),
+            Some(PyObject::Set(s)) => pyc_rt::heap::alloc(PyObject::Set(s)),
+            _ => v,
+        }
     });
     let deepcopy_fn = make_fn("deepcopy", |a, _| {
         a.first().map_or(PyVal::NONE, |&v| deep_clone_val(v))
@@ -1531,11 +1658,11 @@ pub(crate) fn build_enum_module() -> PyVal {
         let Some(&cls_val) = args.first() else {
             return PyVal::NONE;
         };
-        let raw_members: Vec<(String, PyVal)> = with_rt(|rt| {
+        let raw_members: Vec<(String, PyVal)> = with_rt(|_rt| {
             let Some(cid) = cls_val.as_obj() else {
                 return Vec::new();
             };
-            let Some(PyObject::Class(c)) = rt.get(cid) else {
+            let Some(PyObject::Class(c)) = &pyc_rt::arena::snap(cid) else {
                 return Vec::new();
             };
             let mut members = Vec::new();
@@ -1544,9 +1671,9 @@ pub(crate) fn build_enum_module() -> PyVal {
                     continue;
                 }
                 let is_callable_or_desc = v.as_obj().is_some_and(|oid| {
-                    matches!(
-                        rt.get(oid),
-                        Some(
+                    pyc_rt::arena::with_obj(oid, |o| {
+                        matches!(
+                            o,
                             PyObject::Func(_)
                                 | PyObject::BuiltinFn(_)
                                 | PyObject::NativeFn { .. }
@@ -1555,7 +1682,8 @@ pub(crate) fn build_enum_module() -> PyVal {
                                 | PyObject::ClassMethod(_)
                                 | PyObject::Property { .. }
                         )
-                    )
+                    })
+                    .unwrap_or(false)
                 });
                 if !is_callable_or_desc {
                     members.push((k.clone(), *v));
@@ -1582,14 +1710,18 @@ pub(crate) fn build_enum_module() -> PyVal {
         let Some(&self_v) = args.first() else {
             return py_str_val("<Enum>");
         };
-        let cname = with_rt(|rt| {
+        let cname = with_rt(|_rt| {
             self_v
                 .as_obj()
-                .and_then(|oid| match rt.get(oid) {
-                    Some(PyObject::Instance(inst)) => inst.class.as_obj().and_then(|cid| match rt.get(cid) {
-                        Some(PyObject::Class(c)) => Some(c.name.clone()),
-                        _ => None,
-                    }),
+                .and_then(|oid| match &pyc_rt::arena::snap(oid) {
+                    Some(PyObject::Instance(inst)) => {
+                        inst.class
+                            .as_obj()
+                            .and_then(|cid| match &pyc_rt::arena::snap(cid) {
+                                Some(PyObject::Class(c)) => Some(c.name.clone()),
+                                _ => None,
+                            })
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| "Enum".to_owned())
@@ -1607,14 +1739,18 @@ pub(crate) fn build_enum_module() -> PyVal {
         let Some(&self_v) = args.first() else {
             return py_str_val("Enum");
         };
-        let cname = with_rt(|rt| {
+        let cname = with_rt(|_rt| {
             self_v
                 .as_obj()
-                .and_then(|oid| match rt.get(oid) {
-                    Some(PyObject::Instance(inst)) => inst.class.as_obj().and_then(|cid| match rt.get(cid) {
-                        Some(PyObject::Class(c)) => Some(c.name.clone()),
-                        _ => None,
-                    }),
+                .and_then(|oid| match &pyc_rt::arena::snap(oid) {
+                    Some(PyObject::Instance(inst)) => {
+                        inst.class
+                            .as_obj()
+                            .and_then(|cid| match &pyc_rt::arena::snap(cid) {
+                                Some(PyObject::Class(c)) => Some(c.name.clone()),
+                                _ => None,
+                            })
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| "Enum".to_owned())
@@ -1652,7 +1788,10 @@ pub(crate) fn build_enum_module() -> PyVal {
         }
         let lv = ops::py_getattr(args[0], "value");
         let rv = if args[1].as_obj().is_some_and(|oid| {
-            with_rt(|rt| matches!(rt.get(oid), Some(PyObject::Instance(_))))
+            with_rt(|_rt| {
+                pyc_rt::arena::with_obj(oid, |o| matches!(o, PyObject::Instance(_)))
+                    .unwrap_or(false)
+            })
         }) {
             let v = ops::py_getattr(args[1], "value");
             if ops::has_exc() {
@@ -1683,7 +1822,8 @@ pub(crate) fn build_enum_module() -> PyVal {
         (py_str_val("__hash__"), int_enum_hash),
         (py_str_val("__int__"), int_enum_int),
     ]);
-    let int_enum_cls = pyc_rt::object_model::build_class("IntEnum", &[enum_cls], int_enum_dict, &[]);
+    let int_enum_cls =
+        pyc_rt::object_model::build_class("IntEnum", &[enum_cls], int_enum_dict, &[]);
     let flag_cls =
         pyc_rt::object_model::build_class("Flag", &[enum_cls], py_dict_val(Vec::new()), &[]);
 
@@ -1703,11 +1843,11 @@ pub(crate) fn build_dataclasses_module() -> PyVal {
     let dataclass_fn = make_fn("dataclass", |args, _| {
         let decorate = |cls: PyVal| -> PyVal {
             // Synthesize `__init__`, `__repr__`, and `__eq__` from `__annotations__` if not already defined.
-            let (cls_name, field_names, defaults, has_init, has_repr, has_eq) = with_rt(|rt| {
+            let (cls_name, field_names, defaults, has_init, has_repr, has_eq) = with_rt(|_rt| {
                 let Some(cid) = cls.as_obj() else {
                     return (String::new(), Vec::new(), Vec::new(), true, true, true);
                 };
-                let Some(PyObject::Class(c)) = rt.get(cid) else {
+                let Some(PyObject::Class(c)) = &pyc_rt::arena::snap(cid) else {
                     return (String::new(), Vec::new(), Vec::new(), true, true, true);
                 };
                 let has_init = c.attrs.contains_key("__init__");
@@ -1716,11 +1856,11 @@ pub(crate) fn build_dataclasses_module() -> PyVal {
                 let mut fnames = Vec::new();
                 if let Some(ann) = c.attrs.get("__annotations__")
                     && let Some(aid) = ann.as_obj()
-                    && let Some(PyObject::Dict(d)) = rt.get(aid)
+                    && let Some(PyObject::Dict(d)) = &pyc_rt::arena::snap(aid)
                 {
                     for k in d.iter_keys() {
                         if let Some(kid) = k.as_obj()
-                            && let Some(PyObject::Str(s)) = rt.get(kid)
+                            && let Some(PyObject::Str(s)) = &pyc_rt::arena::snap(kid)
                         {
                             fnames.push(s.to_owned_string());
                         }
@@ -1792,14 +1932,20 @@ pub(crate) fn build_dataclasses_module() -> PyVal {
                     if eargs.len() < 2 {
                         return not_impl();
                     }
-                    let same_cls = with_rt(|rt| {
-                        let c1 = eargs[0].as_obj().and_then(|id| match rt.get(id) {
-                            Some(PyObject::Instance(i)) => Some(i.class),
-                            _ => None,
+                    let same_cls = with_rt(|_rt| {
+                        let c1 = eargs[0].as_obj().and_then(|id| {
+                            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                                PyObject::Instance(i) => Some(i.class),
+                                _ => None,
+                            }))
+                            .flatten()
                         });
-                        let c2 = eargs[1].as_obj().and_then(|id| match rt.get(id) {
-                            Some(PyObject::Instance(i)) => Some(i.class),
-                            _ => None,
+                        let c2 = eargs[1].as_obj().and_then(|id| {
+                            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                                PyObject::Instance(i) => Some(i.class),
+                                _ => None,
+                            }))
+                            .flatten()
                         });
                         c1.is_some() && c1 == c2
                     });

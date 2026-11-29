@@ -116,7 +116,9 @@ fn parse_mode_arg(val: &str) -> Result<ParseMode, String> {
         "eval" => Ok(ParseMode::Eval),
         "single" => Ok(ParseMode::Single),
         "func_type" => Ok(ParseMode::FuncType),
-        _ => Err(format!("unsupported parse mode '{val}' (expected exec|eval|single|func_type)")),
+        _ => Err(format!(
+            "unsupported parse mode '{val}' (expected exec|eval|single|func_type)"
+        )),
     }
 }
 
@@ -170,20 +172,17 @@ fn cmd_lex(args: &[String]) -> ExitCode {
     for tok in &res.tokens {
         let lc = src.line_index().line_col(tok.range.start());
         let snippet = tok.range.slice(src.as_str()).unwrap_or("");
-        println!(
-            "{}:{} {:?} {:?}",
-            lc.line,
-            lc.col,
-            tok.kind,
-            snippet
-        );
+        println!("{}:{} {:?} {:?}", lc.line, lc.col, tok.kind, snippet);
     }
     let mut had_err = false;
     for diag in &res.diagnostics {
         if diag.is_error() {
             had_err = true;
         }
-        eprint!("{}", render_diagnostic(diag, path, src.as_str(), src.line_index()));
+        eprint!(
+            "{}",
+            render_diagnostic(diag, path, src.as_str(), src.line_index())
+        );
     }
     if had_err {
         ExitCode::FAILURE
@@ -258,7 +257,10 @@ fn cmd_parse(args: &[String]) -> ExitCode {
     let elapsed = t0.elapsed();
 
     for diag in &parsed.diagnostics {
-        eprint!("{}", render_diagnostic(diag, path, src.as_str(), src.line_index()));
+        eprint!(
+            "{}",
+            render_diagnostic(diag, path, src.as_str(), src.line_index())
+        );
     }
 
     if parsed.has_errors() {
@@ -338,7 +340,10 @@ fn cmd_dump_ast(args: &[String]) -> ExitCode {
     };
     let parsed = pyc_parser::parse_source(&src, opts);
     for diag in &parsed.diagnostics {
-        eprint!("{}", render_diagnostic(diag, path, src.as_str(), src.line_index()));
+        eprint!(
+            "{}",
+            render_diagnostic(diag, path, src.as_str(), src.line_index())
+        );
     }
     let mut dump_opts = AstDumpOptions::for_version(opts.version);
     dump_opts.include_attributes = include_attributes;
@@ -667,7 +672,10 @@ for line in sys.stdin:\n\
 
     if mismatches > 0 || checked != files.len() {
         if checked != files.len() {
-            eprintln!("error: worker checked only {checked} of {} files", files.len());
+            eprintln!(
+                "error: worker checked only {checked} of {} files",
+                files.len()
+            );
         }
         ExitCode::FAILURE
     } else {

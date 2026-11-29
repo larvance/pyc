@@ -104,7 +104,10 @@ print("ascii_char_eq:", c1 == c2, ord(c1), ord(b"A"))
     let dir = fresh_dir("pystr_intern");
     let (py_out, _) = run_cpython_timed(src, &dir);
     let (aot_out, _) = run_aot_timed("pystr_intern", src, &dir, AotOptions::default());
-    assert_eq!(aot_out, py_out, "PyStr indexing/slicing/intern parity mismatch");
+    assert_eq!(
+        aot_out, py_out,
+        "PyStr indexing/slicing/intern parity mismatch"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -257,7 +260,10 @@ print("fmt_map:", "{a}-{b:03d}".format_map({"a": "id", "b": 9}))
     let dir = fresh_dir("str_bytes_fmt");
     let (py_out, _) = run_cpython_timed(src, &dir);
     let (aot_out, _) = run_aot_timed("str_bytes_fmt", src, &dir, AotOptions::default());
-    assert_eq!(aot_out, py_out, "str/bytes methods & formatting parity mismatch");
+    assert_eq!(
+        aot_out, py_out,
+        "str/bytes methods & formatting parity mismatch"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -309,7 +315,10 @@ print(bench_str_and_dict())
             ..AotOptions::default()
         },
     );
-    assert_eq!(aot_out, py_out, "1M str-index + dict-lookup benchmark parity mismatch");
+    assert_eq!(
+        aot_out, py_out,
+        "1M str-index + dict-lookup benchmark parity mismatch"
+    );
     println!(
         "[Phase 23] 500K str-index (10KB ASCII+UTF8) + 500K cached-hash dict lookup: CPython={py_secs:.4}s, pyc(LLVM -O3)={aot_secs:.4}s (ratio={:.2}x)",
         py_secs / aot_secs.max(1e-9)

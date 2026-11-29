@@ -228,9 +228,7 @@ impl<'a> SourceText<'a> {
         if is_ascii_alias(&normalized) {
             if let Some(pos) = rest.iter().position(|&b| b >= 0x80) {
                 return Err(SourceDecodeError {
-                    kind: SourceDecodeErrorKind::InvalidBytes {
-                        encoding: declared,
-                    },
+                    kind: SourceDecodeErrorKind::InvalidBytes { encoding: declared },
                     range: TextRange::from_usize(pos, pos.saturating_add(1)),
                     message: format!(
                         "encoding problem: non-ASCII byte 0x{:02x} at offset {pos}",
@@ -242,7 +240,10 @@ impl<'a> SourceText<'a> {
                 kind: SourceDecodeErrorKind::InvalidBytes {
                     encoding: declared.clone(),
                 },
-                range: TextRange::from_usize(err.valid_up_to(), err.valid_up_to().saturating_add(1)),
+                range: TextRange::from_usize(
+                    err.valid_up_to(),
+                    err.valid_up_to().saturating_add(1),
+                ),
                 message: "invalid ASCII sequence".to_owned(),
             })?;
             let line_index = LineIndex::new(decoded);

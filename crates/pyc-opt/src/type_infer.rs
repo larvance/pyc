@@ -2,7 +2,10 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use pyc_ir::{BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrModule, IrOp, IrType, LocalId, Terminator, UnaryOpKind, ValueId};
+use pyc_ir::{
+    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrModule, IrOp, IrType, LocalId, Terminator,
+    UnaryOpKind, ValueId,
+};
 
 /// 5-point abstract type lattice (`Bot < {Int64, Float64, Bool} < Dyn`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -124,10 +127,7 @@ pub fn find_unwind_blocks(func: &IrFunction) -> FxHashSet<BlockId> {
         let is_dummy_ret = bb.insts.len() == 1
             && matches!(
                 bb.insts[0].op,
-                IrOp::ConstNone
-                    | IrOp::ConstInt(0)
-                    | IrOp::ConstFloat(_)
-                    | IrOp::ConstBool(false)
+                IrOp::ConstNone | IrOp::ConstInt(0) | IrOp::ConstFloat(_) | IrOp::ConstBool(false)
             )
             && matches!(bb.terminator, Terminator::Return(v) if v == bb.insts[0].result);
         if !is_dummy_ret {
@@ -335,7 +335,10 @@ pub fn infer_function(
                     self_return,
                     &coercions,
                 );
-                let prev = val_types.get(&inst.result).copied().unwrap_or(LatticeType::Bot);
+                let prev = val_types
+                    .get(&inst.result)
+                    .copied()
+                    .unwrap_or(LatticeType::Bot);
                 let next = prev.join(inferred);
                 if next != prev {
                     val_types.insert(inst.result, next);
@@ -567,7 +570,12 @@ fn infer_op(
         IrOp::DynCmp(kind, a, b) => match (kind, vt(*a), vt(*b)) {
             (_, LatticeType::Bot, _) | (_, _, LatticeType::Bot) => LatticeType::Bot,
             (
-                CmpKind::Eq | CmpKind::NotEq | CmpKind::Lt | CmpKind::LtE | CmpKind::Gt | CmpKind::GtE,
+                CmpKind::Eq
+                | CmpKind::NotEq
+                | CmpKind::Lt
+                | CmpKind::LtE
+                | CmpKind::Gt
+                | CmpKind::GtE,
                 LatticeType::Int64 | LatticeType::Float64,
                 LatticeType::Int64 | LatticeType::Float64,
             ) => LatticeType::Bool,
@@ -587,11 +595,9 @@ fn infer_op(
             args,
             kw_names,
             ..
-        } if kw_names.is_empty() && args.len() == 1 && coercions.contains_key(callee) => {
-            coercions
-                .get(callee)
-                .map_or(LatticeType::Dyn, |c| coercion_result(*c, vt(args[0])))
-        }
+        } if kw_names.is_empty() && args.len() == 1 && coercions.contains_key(callee) => coercions
+            .get(callee)
+            .map_or(LatticeType::Dyn, |c| coercion_result(*c, vt(args[0]))),
 
         IrOp::CallDirect { func: target, .. } => {
             if *target == func.id {

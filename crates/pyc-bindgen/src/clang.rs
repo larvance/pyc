@@ -110,8 +110,13 @@ struct Api {
     cursor_extent: unsafe extern "C" fn(CxCursor) -> CxSourceRange,
     range_start: unsafe extern "C" fn(CxSourceRange) -> CxSourceLocation,
     range_end: unsafe extern "C" fn(CxSourceRange) -> CxSourceLocation,
-    file_location:
-        unsafe extern "C" fn(CxSourceLocation, *mut *mut c_void, *mut c_uint, *mut c_uint, *mut c_uint),
+    file_location: unsafe extern "C" fn(
+        CxSourceLocation,
+        *mut *mut c_void,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+    ),
     cursor_kind_spelling: unsafe extern "C" fn(c_int) -> CxString,
     cursor_referenced: unsafe extern "C" fn(CxCursor) -> CxCursor,
 }
@@ -398,7 +403,9 @@ pub(crate) fn parse_header(
                 continue;
             }
             if (api.diagnostic_severity)(diag) >= DIAG_ERROR {
-                result.errors.push(api.string((api.format_diagnostic)(diag, 0)));
+                result
+                    .errors
+                    .push(api.string((api.format_diagnostic)(diag, 0)));
             }
             (api.dispose_diagnostic)(diag);
         }
@@ -597,7 +604,9 @@ pub fn parse_function_definitions(source: &Path, args: &[String]) -> Result<AstF
                 continue;
             }
             if (api.diagnostic_severity)(diag) >= DIAG_ERROR {
-                result.errors.push(api.string((api.format_diagnostic)(diag, 0)));
+                result
+                    .errors
+                    .push(api.string((api.format_diagnostic)(diag, 0)));
             }
             (api.dispose_diagnostic)(diag);
         }

@@ -33,7 +33,11 @@ fn check_token_stream_invariants(src: &str, tokens: &[pyc_lexer::Token]) {
     for tok in tokens {
         let s = tok.range.start().to_usize();
         let e = tok.range.end().to_usize();
-        assert!(s <= e && e <= src.len(), "range out of bounds: {s}..{e} > {}", src.len());
+        assert!(
+            s <= e && e <= src.len(),
+            "range out of bounds: {s}..{e} > {}",
+            src.len()
+        );
         assert!(src.is_char_boundary(s), "start {s} not UTF-8 char boundary");
         assert!(src.is_char_boundary(e), "end {e} not UTF-8 char boundary");
         match tok.kind {
@@ -103,71 +107,138 @@ fn lex_all_local_cpython_stdlibs_zero_errors() {
         failures.len(),
         total_files,
         total_tokens,
-        failures.iter().take(25).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
-    assert!(total_files >= 500, "expected >=500 stdlib files, got {total_files}");
-    assert!(total_tokens > 1_000_000, "expected >1M tokens, got {total_tokens}");
+    assert!(
+        total_files >= 500,
+        "expected >=500 stdlib files, got {total_files}"
+    );
+    assert!(
+        total_tokens > 1_000_000,
+        "expected >1M tokens, got {total_tokens}"
+    );
 }
 
 #[test]
 fn lexical_version_gates_and_limits() {
     // u"" and rb"" rejected on 3.0-3.2, accepted on 3.3+
-    for v in [PythonVersion::Py30, PythonVersion::Py31, PythonVersion::Py32] {
+    for v in [
+        PythonVersion::Py30,
+        PythonVersion::Py31,
+        PythonVersion::Py32,
+    ] {
         let r1 = tokenize("u'hi'\n", v, ParseMode::Exec, false);
-        assert!(r1.diagnostics.iter().any(|d| d.is_error()), "u'' should error on {v}");
+        assert!(
+            r1.diagnostics.iter().any(|d| d.is_error()),
+            "u'' should error on {v}"
+        );
         let r2 = tokenize("rb'hi'\n", v, ParseMode::Exec, false);
-        assert!(r2.diagnostics.iter().any(|d| d.is_error()), "rb'' should error on {v}");
+        assert!(
+            r2.diagnostics.iter().any(|d| d.is_error()),
+            "rb'' should error on {v}"
+        );
     }
-    let r33 = tokenize("u'hi'\nrb'hi'\n", PythonVersion::Py33, ParseMode::Exec, false);
+    let r33 = tokenize(
+        "u'hi'\nrb'hi'\n",
+        PythonVersion::Py33,
+        ParseMode::Exec,
+        false,
+    );
     assert!(r33.diagnostics.iter().all(|d| !d.is_error()));
 
     // 1_000 rejected on 3.5, accepted on 3.6+
-    assert!(tokenize("1_000\n", PythonVersion::Py35, ParseMode::Exec, false)
-        .diagnostics
-        .iter()
-        .any(|d| d.is_error()));
-    assert!(tokenize("1_000\n", PythonVersion::Py36, ParseMode::Exec, false)
-        .diagnostics
-        .iter()
-        .all(|d| !d.is_error()));
+    assert!(
+        tokenize("1_000\n", PythonVersion::Py35, ParseMode::Exec, false)
+            .diagnostics
+            .iter()
+            .any(|d| d.is_error())
+    );
+    assert!(
+        tokenize("1_000\n", PythonVersion::Py36, ParseMode::Exec, false)
+            .diagnostics
+            .iter()
+            .all(|d| !d.is_error())
+    );
 
     // Leading zeros
-    assert!(tokenize("000\n0_0\n007.5\n007j\n", PythonVersion::Py314, ParseMode::Exec, false)
+    assert!(
+        tokenize(
+            "000\n0_0\n007.5\n007j\n",
+            PythonVersion::Py314,
+            ParseMode::Exec,
+            false
+        )
         .diagnostics
         .iter()
-        .all(|d| !d.is_error()));
-    assert!(tokenize("007\n", PythonVersion::Py314, ParseMode::Exec, false)
-        .diagnostics
-        .iter()
-        .any(|d| d.is_error()));
+        .all(|d| !d.is_error())
+    );
+    assert!(
+        tokenize("007\n", PythonVersion::Py314, ParseMode::Exec, false)
+            .diagnostics
+            .iter()
+            .any(|d| d.is_error())
+    );
 
     // verify_end_of_number
     let w = tokenize("1and 2\n", PythonVersion::Py314, ParseMode::Exec, false);
     assert!(w.diagnostics.iter().all(|d| !d.is_error()));
     assert!(w.diagnostics.iter().any(|d| d.is_warning()));
-    assert!(tokenize("1foo\n", PythonVersion::Py314, ParseMode::Exec, false)
-        .diagnostics
-        .iter()
-        .any(|d| d.is_error()));
-    assert!(tokenize("1.real\n", PythonVersion::Py314, ParseMode::Exec, false)
-        .diagnostics
-        .iter()
-        .any(|d| d.is_error()));
+    assert!(
+        tokenize("1foo\n", PythonVersion::Py314, ParseMode::Exec, false)
+            .diagnostics
+            .iter()
+            .any(|d| d.is_error())
+    );
+    assert!(
+        tokenize("1.real\n", PythonVersion::Py314, ParseMode::Exec, false)
+            .diagnostics
+            .iter()
+            .any(|d| d.is_error())
+    );
 
     // TabError & IndentationError
-    let tab_err = tokenize("if x:\n    a = 1\n\tb = 2\n", PythonVersion::Py314, ParseMode::Exec, false);
-    assert!(tab_err.diagnostics.iter().any(|d| d.code == pyc_diagnostics::DiagnosticCode::TabError));
-    let dedent_err = tokenize("if x:\n    a = 1\n  b = 2\n", PythonVersion::Py314, ParseMode::Exec, false);
-    assert!(dedent_err
-        .diagnostics
-        .iter()
-        .any(|d| d.code == pyc_diagnostics::DiagnosticCode::IndentationError));
+    let tab_err = tokenize(
+        "if x:\n    a = 1\n\tb = 2\n",
+        PythonVersion::Py314,
+        ParseMode::Exec,
+        false,
+    );
+    assert!(
+        tab_err
+            .diagnostics
+            .iter()
+            .any(|d| d.code == pyc_diagnostics::DiagnosticCode::TabError)
+    );
+    let dedent_err = tokenize(
+        "if x:\n    a = 1\n  b = 2\n",
+        PythonVersion::Py314,
+        ParseMode::Exec,
+        false,
+    );
+    assert!(
+        dedent_err
+            .diagnostics
+            .iter()
+            .any(|d| d.code == pyc_diagnostics::DiagnosticCode::IndentationError)
+    );
 
     // Leading U+FEFF on str rejected as non-printable
-    assert!(tokenize("\u{feff}x = 1\n", PythonVersion::Py314, ParseMode::Exec, false)
+    assert!(
+        tokenize(
+            "\u{feff}x = 1\n",
+            PythonVersion::Py314,
+            ParseMode::Exec,
+            false
+        )
         .diagnostics
         .iter()
-        .any(|d| d.is_error()));
+        .any(|d| d.is_error())
+    );
 
     // Extreme nesting does not panic or stack overflow
     let deep_parens = format!("{}{}", "(".repeat(400), ")".repeat(400));
@@ -220,7 +291,12 @@ for tok in tokenize.tokenize(io.BytesIO(data).readline):
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(sample.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(sample.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
 
@@ -265,7 +341,10 @@ for tok in tokenize.tokenize(io.BytesIO(data).readline):
             | TokenKind::None => "NAME",
             _ => "OP",
         };
-        assert_eq!(expected_cat, cpy_name, "token mismatch at {tok:?} vs {cpy_line}");
+        assert_eq!(
+            expected_cat, cpy_name,
+            "token mismatch at {tok:?} vs {cpy_line}"
+        );
     }
 }
 

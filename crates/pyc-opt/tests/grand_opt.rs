@@ -10,7 +10,11 @@ use pyc_source::PythonVersion;
 
 fn compile_and_optimize(src: &str) -> pyc_ir::IrModule {
     let parsed = parse_str(src, ParseOptions::for_version(PythonVersion::Py314));
-    assert!(!parsed.has_errors(), "parse errors: {:?}", parsed.diagnostics);
+    assert!(
+        !parsed.has_errors(),
+        "parse errors: {:?}",
+        parsed.diagnostics
+    );
     let sema = analyze(&parsed.module, &parsed.interner);
     assert!(!sema.has_errors(), "sema errors: {:?}", sema.diagnostics);
     let mut ir = lower_module("opt_test", &parsed.module, &parsed.interner, &sema);
@@ -88,15 +92,24 @@ print(add("hello ", "world"))
         .iter()
         .filter(|f| f.is_specialized && f.name.starts_with("add$"))
         .collect();
-    assert!(!specs.is_empty(), "expected at least one add$ specialization");
+    assert!(
+        !specs.is_empty(),
+        "expected at least one add$ specialization"
+    );
     assert!(
         specs.len() <= MAX_SPECIALIZATIONS_PER_FN,
         "exceeded MAX_SPECIALIZATIONS_PER_FN: {}",
         specs.len()
     );
-    let int_spec = specs.iter().find(|f| f.name == "add$i64_i64").expect("add$i64_i64");
+    let int_spec = specs
+        .iter()
+        .find(|f| f.name == "add$i64_i64")
+        .expect("add$i64_i64");
     assert_eq!(int_spec.return_type, IrType::Int64);
-    let flt_spec = specs.iter().find(|f| f.name == "add$f64_f64").expect("add$f64_f64");
+    let flt_spec = specs
+        .iter()
+        .find(|f| f.name == "add$f64_f64")
+        .expect("add$f64_f64");
     assert_eq!(flt_spec.return_type, IrType::Float64);
 }
 
@@ -122,7 +135,12 @@ print(mandelbrot_point(-0.5, 0.25, 100))
         .functions
         .iter()
         .find(|f| f.name == "mandelbrot_point$f64_f64_i64")
-        .unwrap_or_else(|| panic!("expected mandelbrot_point$f64_f64_i64:\n{}", dump_module(&ir)));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected mandelbrot_point$f64_f64_i64:\n{}",
+                dump_module(&ir)
+            )
+        });
     assert_eq!(spec.return_type, IrType::Int64);
     let dyn_ops = spec
         .blocks
@@ -166,7 +184,11 @@ print(fact(100))
         "res *= i must stay Dyn for arbitrary-precision BigInt safety!"
     );
     let i_local = spec.locals.iter().find(|l| l.name == "i").expect("i local");
-    assert_eq!(i_local.ty, IrType::Int64, "loop counter i should unbox to Int64");
+    assert_eq!(
+        i_local.ty,
+        IrType::Int64,
+        "loop counter i should unbox to Int64"
+    );
 }
 
 #[test]
@@ -255,7 +277,12 @@ fn grand_optimize_and_verify_all_python314_stdlib() {
         failures.is_empty(),
         "Post-opt IR verification failed on {} stdlib files (first 5):\n{}",
         failures.len(),
-        failures.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert_eq!(verified, files.len());
     eprintln!(

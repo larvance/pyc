@@ -118,35 +118,34 @@ pub(crate) fn make_native_obj_with<T: Send + Sync + 'static>(
 }
 
 pub(crate) fn extract_payload<T: Send + Sync + 'static>(v: PyVal) -> Option<Arc<T>> {
-    with_rt(|rt| {
+    with_rt(|_rt| {
         let id = v.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::NativeObj { payload, .. }) => {
-                Arc::clone(&payload.0).downcast::<T>().ok()
-            }
+        (pyc_rt::arena::with_obj(id, |__o| match __o {
+            PyObject::NativeObj { payload, .. } => Arc::clone(&payload.0).downcast::<T>().ok(),
             _ => None,
-        }
+        }))
+        .flatten()
     })
 }
 
 pub(crate) fn py_str_val(s: impl Into<String>) -> PyVal {
-    with_rt_mut(|rt| rt.make_str(s))
+    pyc_rt::heap::make_str(s)
 }
 
 pub(crate) fn py_bytes_val(b: Vec<u8>) -> PyVal {
-    with_rt_mut(|rt| rt.alloc(PyObject::Bytes(b)))
+    pyc_rt::heap::alloc(PyObject::Bytes(b))
 }
 
 pub(crate) fn py_int_val(n: i64) -> PyVal {
-    with_rt_mut(|rt| rt.make_int(n))
+    pyc_rt::heap::make_int(n)
 }
 
 pub(crate) fn py_list_val(xs: Vec<PyVal>) -> PyVal {
-    with_rt_mut(|rt| rt.make_list(xs))
+    pyc_rt::heap::make_list(xs)
 }
 
 pub(crate) fn py_tuple_val(xs: Vec<PyVal>) -> PyVal {
-    with_rt_mut(|rt| rt.alloc(PyObject::Tuple(xs)))
+    pyc_rt::heap::alloc(PyObject::Tuple(xs))
 }
 
 pub(crate) fn py_dict_val(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
@@ -154,33 +153,39 @@ pub(crate) fn py_dict_val(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
 }
 
 pub(crate) fn raise_exc(kind: &str, msg: impl Into<String>) -> PyVal {
-    with_rt_mut(|rt| rt.raise_msg(kind, msg))
+    pyc_rt::heap::raise_msg(kind, msg)
 }
 
 pub(crate) fn as_str_exact(v: PyVal) -> Option<String> {
-    with_rt(|rt| {
-        v.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-            _ => None,
+    with_rt(|_rt| {
+        v.as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PyObject::Str(s) => Some(s.to_owned_string()),
+                _ => None,
+            }))
+            .flatten()
         })
     })
 }
 
 pub(crate) fn as_bytes_exact(v: PyVal) -> Option<Vec<u8>> {
-    with_rt(|rt| {
-        v.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Bytes(b)) => Some(b.clone()),
-            _ => None,
+    with_rt(|_rt| {
+        v.as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PyObject::Bytes(b) => Some(b.clone()),
+                _ => None,
+            }))
+            .flatten()
         })
     })
 }
 
 pub(crate) fn as_i64(v: PyVal) -> Option<i64> {
-    with_rt(|rt| rt.as_i64(v))
+    pyc_rt::heap::as_i64(v)
 }
 
 pub(crate) fn as_f64(v: PyVal) -> Option<f64> {
-    with_rt(|rt| rt.as_f64(v))
+    pyc_rt::heap::as_f64(v)
 }
 
 pub(crate) fn kw_get(kw: &[(String, PyVal)], name: &str) -> Option<PyVal> {
@@ -216,11 +221,7 @@ where
     let obj_holder: Arc<std::sync::Mutex<Option<PyVal>>> = Arc::new(std::sync::Mutex::new(None));
     let holder_c = Arc::clone(&obj_holder);
     let iter_val = make_fn("__iter__", move |_, _| {
-        holder_c
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .unwrap_or(PyVal::NONE)
+        holder_c.lock().ok().and_then(|g| *g).unwrap_or(PyVal::NONE)
     });
     let obj = make_native_obj(
         name,

@@ -72,10 +72,7 @@ fn fuse_operator_trees(func: &mut IrFunction, info: &crate::type_infer::FnTypeIn
     changed
 }
 
-fn try_fuse_one_operator_tree(
-    func: &mut IrFunction,
-    info: &crate::type_infer::FnTypeInfo,
-) -> bool {
+fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::FnTypeInfo) -> bool {
     // Build use counts, def locations `(BlockId, inst_idx)`, constant float map, and predecessor counts.
     let mut use_count: FxHashMap<ValueId, u32> = FxHashMap::default();
     let mut def_loc: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
@@ -144,8 +141,13 @@ fn try_fuse_one_operator_tree(
     {
         let mut stack: Vec<BlockId> = Vec::new();
         for bb in &func.blocks {
-            if bb.insts.iter().any(|i| matches!(i.op, IrOp::FusedBufEval { .. }))
-                && let Terminator::Branch { then_bb, else_bb, .. } = bb.terminator
+            if bb
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, IrOp::FusedBufEval { .. }))
+                && let Terminator::Branch {
+                    then_bb, else_bb, ..
+                } = bb.terminator
             {
                 // `then_bb` is the slow fallback chain (when `IsStopIter` is true), `else_bb` is fast merge!
                 // Walk from `then_bb` until reaching `else_bb`'s successor merge block.
@@ -198,7 +200,8 @@ fn try_fuse_one_operator_tree(
                 continue;
             }
             // Only fuse at the ROOT of a chain (either used by non-DynBinOp or used >1 times).
-            let is_root = !is_consumed_by_fusible_binop(func, inst.result, &use_count, &skip_blocks);
+            let is_root =
+                !is_consumed_by_fusible_binop(func, inst.result, &use_count, &skip_blocks);
             if !is_root {
                 continue;
             }
@@ -351,8 +354,10 @@ fn try_fuse_one_operator_tree(
 
     // Move tail of `start_bb` (`>= start_ii`) into `slow_entry_bb`.
     let tail_start = func.blocks[start_bb.index()].insts.split_off(start_ii);
-    let orig_start_term =
-        std::mem::replace(&mut func.blocks[start_bb.index()].terminator, Terminator::Unreachable);
+    let orig_start_term = std::mem::replace(
+        &mut func.blocks[start_bb.index()].terminator,
+        Terminator::Unreachable,
+    );
     func.blocks[slow_entry_bb.index()].insts = tail_start;
     func.blocks[slow_entry_bb.index()].terminator = orig_start_term;
 
@@ -432,7 +437,11 @@ fn try_fuse_one_operator_tree(
     );
 
     // `fast_store_bb` -> store `fused_v` into `res_slot` -> `merge_bb`!
-    func.emit(fast_store_bb, IrType::Dyn, IrOp::StoreLocal(res_slot, fused_v));
+    func.emit(
+        fast_store_bb,
+        IrType::Dyn,
+        IrOp::StoreLocal(res_slot, fused_v),
+    );
     func.terminate(fast_store_bb, Terminator::Jump(merge_bb));
 
     // Rename `end_val`'s definition inside the slow chain (`actual_end_bb`) to a fresh `slow_end_v`
@@ -611,9 +620,7 @@ fn collect_linear(
         && let Some(inst) = def_inst.get(&v)
         && let Some(&(bid, _)) = def_loc.get(&v)
         && !skip_blocks.contains(&bid)
-        && (is_root
-            || pred_count.get(&bid).copied().unwrap_or(0) == 1
-            || bid == BlockId(0))
+        && (is_root || pred_count.get(&bid).copied().unwrap_or(0) == 1 || bid == BlockId(0))
     {
         match inst.op {
             IrOp::DynBinOp(BinOpKind::Add, a, b) => {
@@ -935,10 +942,12 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
         // Verify `header_bb` is a simple `cur < stop` loop with a single `ListAppend(LoadLocal(out_loc), val)`
         // in its loop body and NO nested loops or other calls!
         let hbb = &func.blocks[header_bb.index()];
-        let has_lt = hbb
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, IrOp::IntCmp(CmpKind::Lt, _, _) | IrOp::DynCmp(CmpKind::Lt, _, _)));
+        let has_lt = hbb.insts.iter().any(|i| {
+            matches!(
+                i.op,
+                IrOp::IntCmp(CmpKind::Lt, _, _) | IrOp::DynCmp(CmpKind::Lt, _, _)
+            )
+        });
         if !has_lt {
             continue;
         }
@@ -970,7 +979,10 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                         }
                     }
                     IrOp::GetItem(_, _) => has_getitem = true,
-                    IrOp::ConstFloat(_) | IrOp::BoxFloat(_) | IrOp::FloatAdd(_, _) | IrOp::FloatMul(_, _) => {
+                    IrOp::ConstFloat(_)
+                    | IrOp::BoxFloat(_)
+                    | IrOp::FloatAdd(_, _)
+                    | IrOp::FloatMul(_, _) => {
                         has_float_hint = true;
                     }
                     IrOp::StoreLocal(loc, _) if *loc == out_loc => {
@@ -1059,7 +1071,11 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
         };
 
         let z0 = func.emit(cur_g, IrType::Int64, IrOp::ConstInt(0));
-        let ge0 = func.emit(cur_g, IrType::Bool, IrOp::IntCmp(CmpKind::GtE, stop_i64_v, z0));
+        let ge0 = func.emit(
+            cur_g,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::GtE, stop_i64_v, z0),
+        );
         let chk_hi = func.new_block();
         func.terminate(
             cur_g,
@@ -1072,7 +1088,11 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
         cur_g = chk_hi;
 
         let max_v = func.emit(cur_g, IrType::Int64, IrOp::ConstInt(SAFE_COMP_LEN));
-        let le_max = func.emit(cur_g, IrType::Bool, IrOp::IntCmp(CmpKind::LtE, stop_i64_v, max_v));
+        let le_max = func.emit(
+            cur_g,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::LtE, stop_i64_v, max_v),
+        );
         let alloc_bb = func.new_block();
         func.terminate(
             cur_g,

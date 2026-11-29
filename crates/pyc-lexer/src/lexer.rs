@@ -185,12 +185,7 @@ struct Lexer<'src> {
 }
 
 impl<'src> Lexer<'src> {
-    fn new(
-        src: &'src str,
-        version: PythonVersion,
-        mode: ParseMode,
-        type_comments: bool,
-    ) -> Self {
+    fn new(src: &'src str, version: PythonVersion, mode: ParseMode, type_comments: bool) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
@@ -326,7 +321,8 @@ impl<'src> Lexer<'src> {
                     if let Some(m) = self.ft_stack.last_mut() {
                         m.sub_mode = FtSubMode::Middle;
                         m.after_conversion = false;
-                        if let Some(slot) = m.in_format_spec.get_mut((m.expr_nesting - 1) as usize) {
+                        if let Some(slot) = m.in_format_spec.get_mut((m.expr_nesting - 1) as usize)
+                        {
                             *slot = true;
                         }
                     }
@@ -1108,7 +1104,11 @@ impl<'src> Lexer<'src> {
                 m.expr_nesting = m.expr_nesting.saturating_sub(1);
                 m.sub_mode = FtSubMode::Middle;
                 m.after_conversion = false;
-                if self.paren_stack.last().is_some_and(|o| o.kind == BracketKind::Brace) {
+                if self
+                    .paren_stack
+                    .last()
+                    .is_some_and(|o| o.kind == BracketKind::Brace)
+                {
                     self.paren_stack.pop();
                 }
                 self.tokens.push(Token::new(TokenKind::RBrace, range));
@@ -1405,8 +1405,7 @@ impl<'src> Lexer<'src> {
                 open_range,
             ));
         }
-        if flags.contains(TokenFlags::RAW_BEFORE_BYTES)
-            && !self.version.supports_rb_string_prefix()
+        if flags.contains(TokenFlags::RAW_BEFORE_BYTES) && !self.version.supports_rb_string_prefix()
         {
             self.diagnostics.push(Diagnostic::version_mismatch(
                 "Raw bytes 'rb' string prefix",
@@ -2029,7 +2028,9 @@ impl<'src> Lexer<'src> {
             if self.version >= PythonVersion::Py310 {
                 self.diagnostics.push(Diagnostic::syntax_warning(
                     DiagnosticCode::InvalidNumericLiteralWarning,
-                    format!("invalid numeric literal immediately followed by keyword '{next_word}'"),
+                    format!(
+                        "invalid numeric literal immediately followed by keyword '{next_word}'"
+                    ),
                     range,
                 ));
             }
@@ -2071,16 +2072,15 @@ pub fn is_python_ident_continue(ch: char) -> bool {
     unicode_ident::is_xid_continue(ch)
         || matches!(
             ch,
-            '\u{00B7}'
-                | '\u{0387}'
-                | '\u{1369}'..='\u{1371}'
-                | '\u{19DA}'
-                | '\u{1885}'
-                | '\u{1886}'
-                | '\u{2118}'
-                | '\u{212E}'
-                | '\u{309B}'
-                | '\u{309C}'
+            '\u{00B7}' | '\u{0387}' | '\u{1369}'
+                ..='\u{1371}'
+                    | '\u{19DA}'
+                    | '\u{1885}'
+                    | '\u{1886}'
+                    | '\u{2118}'
+                    | '\u{212E}'
+                    | '\u{309B}'
+                    | '\u{309C}'
         )
 }
 

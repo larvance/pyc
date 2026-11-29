@@ -303,7 +303,15 @@ pub(crate) fn cmd_python(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let status = run_with_argv0(&exe_path, &argv0, &script_args, venv_dir.as_deref(), eff_isolated, unbuffered, optimize_level);
+    let status = run_with_argv0(
+        &exe_path,
+        &argv0,
+        &script_args,
+        venv_dir.as_deref(),
+        eff_isolated,
+        unbuffered,
+        optimize_level,
+    );
     let _ = fs::remove_dir_all(&work_dir);
 
     match status {
@@ -353,6 +361,8 @@ fn parse_backend(s: &str) -> Result<CodegenBackend, String> {
     match s {
         "cranelift" => Ok(CodegenBackend::Cranelift),
         "llvm" => Ok(CodegenBackend::Llvm),
-        other => Err(format!("unknown backend '{other}' (expected cranelift|llvm)")),
+        other => Err(format!(
+            "unknown backend '{other}' (expected cranelift|llvm)"
+        )),
     }
 }

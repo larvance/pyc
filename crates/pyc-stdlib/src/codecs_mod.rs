@@ -21,11 +21,11 @@ use crate::{as_str_exact, make_fn, make_module, make_native_obj, make_native_obj
 
 /// Builds the Python `codecs` / `_codecs` module.
 pub(crate) fn build_codecs_module(name: &str) -> PyVal {
-    let bom_utf8 = with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0xEF, 0xBB, 0xBF])));
-    let bom_utf16_le = with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0xFF, 0xFE])));
-    let bom_utf16_be = with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0xFE, 0xFF])));
-    let bom_utf32_le = with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0xFF, 0xFE, 0x00, 0x00])));
-    let bom_utf32_be = with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0x00, 0x00, 0xFE, 0xFF])));
+    let bom_utf8 = pyc_rt::heap::alloc(PyObject::Bytes(vec![0xEF, 0xBB, 0xBF]));
+    let bom_utf16_le = pyc_rt::heap::alloc(PyObject::Bytes(vec![0xFF, 0xFE]));
+    let bom_utf16_be = pyc_rt::heap::alloc(PyObject::Bytes(vec![0xFE, 0xFF]));
+    let bom_utf32_le = pyc_rt::heap::alloc(PyObject::Bytes(vec![0xFF, 0xFE, 0x00, 0x00]));
+    let bom_utf32_be = pyc_rt::heap::alloc(PyObject::Bytes(vec![0x00, 0x00, 0xFE, 0xFF]));
     let (bom_utf16, bom_utf32) = if cfg!(target_endian = "little") {
         (bom_utf16_le, bom_utf32_le)
     } else {
@@ -120,38 +120,14 @@ pub(crate) fn build_codecs_module(name: &str) -> PyVal {
             }),
         ),
         ("open".to_owned(), make_fn("open", codecs_open)),
-        (
-            "utf_8_encode".to_owned(),
-            make_pair_encoder("utf-8"),
-        ),
-        (
-            "utf_8_decode".to_owned(),
-            make_pair_decoder("utf-8"),
-        ),
-        (
-            "ascii_encode".to_owned(),
-            make_pair_encoder("ascii"),
-        ),
-        (
-            "ascii_decode".to_owned(),
-            make_pair_decoder("ascii"),
-        ),
-        (
-            "latin_1_encode".to_owned(),
-            make_pair_encoder("latin-1"),
-        ),
-        (
-            "latin_1_decode".to_owned(),
-            make_pair_decoder("latin-1"),
-        ),
-        (
-            "utf_16_encode".to_owned(),
-            make_pair_encoder("utf-16"),
-        ),
-        (
-            "utf_16_decode".to_owned(),
-            make_pair_decoder("utf-16"),
-        ),
+        ("utf_8_encode".to_owned(), make_pair_encoder("utf-8")),
+        ("utf_8_decode".to_owned(), make_pair_decoder("utf-8")),
+        ("ascii_encode".to_owned(), make_pair_encoder("ascii")),
+        ("ascii_decode".to_owned(), make_pair_decoder("ascii")),
+        ("latin_1_encode".to_owned(), make_pair_encoder("latin-1")),
+        ("latin_1_decode".to_owned(), make_pair_decoder("latin-1")),
+        ("utf_16_encode".to_owned(), make_pair_encoder("utf-16")),
+        ("utf_16_decode".to_owned(), make_pair_decoder("utf-16")),
         (
             "utf_16_le_encode".to_owned(),
             make_pair_encoder("utf-16-le"),
@@ -168,14 +144,8 @@ pub(crate) fn build_codecs_module(name: &str) -> PyVal {
             "utf_16_be_decode".to_owned(),
             make_pair_decoder("utf-16-be"),
         ),
-        (
-            "utf_32_encode".to_owned(),
-            make_pair_encoder("utf-32"),
-        ),
-        (
-            "utf_32_decode".to_owned(),
-            make_pair_decoder("utf-32"),
-        ),
+        ("utf_32_encode".to_owned(), make_pair_encoder("utf-32")),
+        ("utf_32_decode".to_owned(), make_pair_decoder("utf-32")),
         (
             "raw_unicode_escape_encode".to_owned(),
             make_pair_encoder("raw-unicode-escape"),
@@ -209,7 +179,7 @@ fn rot13_str(s: &str) -> String {
 
 fn codecs_encode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let Some(&obj) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "encode() missing required argument 'obj'"));
+        return pyc_rt::heap::raise_msg("TypeError", "encode() missing required argument 'obj'");
     };
     let enc = args
         .get(1)
@@ -225,19 +195,22 @@ fn codecs_encode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let norm = normalize_encoding(&enc);
     if matches!(norm.as_str(), "rot_13" | "rot13") {
         let Some(s) = as_str_exact(obj) else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "rot_13 requires str input"));
+            return pyc_rt::heap::raise_msg("TypeError", "rot_13 requires str input");
         };
-        return with_rt_mut(|rt| rt.make_str(rot13_str(&s)));
+        return pyc_rt::heap::make_str(rot13_str(&s));
     }
     if matches!(norm.as_str(), "hex" | "hex_codec") {
-        let bs = with_rt(|rt| {
-            obj.as_obj().and_then(|id| match rt.get(id) {
-                Some(PyObject::Bytes(b)) => Some(b.clone()),
-                _ => None,
+        let bs = with_rt(|_rt| {
+            obj.as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PyObject::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
         });
         let Some(bs) = bs else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "hex codec requires bytes"));
+            return pyc_rt::heap::raise_msg("TypeError", "hex codec requires bytes");
         };
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = Vec::with_capacity(bs.len() * 2);
@@ -245,27 +218,30 @@ fn codecs_encode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
             out.push(HEX[(b >> 4) as usize]);
             out.push(HEX[(b & 0x0f) as usize]);
         }
-        return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)));
+        return pyc_rt::heap::alloc(PyObject::Bytes(out));
     }
 
-    let maybe_ps = with_rt(|rt| {
-        obj.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Str(s)) => Some(s.clone()),
-            _ => None,
+    let maybe_ps = with_rt(|_rt| {
+        obj.as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PyObject::Str(s) => Some(s.clone()),
+                _ => None,
+            }))
+            .flatten()
         })
     });
     let Some(ps) = maybe_ps else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "encode() argument 1 must be str"));
+        return pyc_rt::heap::raise_msg("TypeError", "encode() argument 1 must be str");
     };
     match encode_pystr(&ps, &enc, &err) {
-        Some(bs) => with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs))),
+        Some(bs) => pyc_rt::heap::alloc(PyObject::Bytes(bs)),
         None => PyVal::NONE,
     }
 }
 
 fn codecs_decode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let Some(&obj) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "decode() missing required argument 'obj'"));
+        return pyc_rt::heap::raise_msg("TypeError", "decode() missing required argument 'obj'");
     };
     let enc = args
         .get(1)
@@ -281,22 +257,25 @@ fn codecs_decode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let norm = normalize_encoding(&enc);
     if matches!(norm.as_str(), "rot_13" | "rot13") {
         let Some(s) = as_str_exact(obj) else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "rot_13 requires str input"));
+            return pyc_rt::heap::raise_msg("TypeError", "rot_13 requires str input");
         };
-        return with_rt_mut(|rt| rt.make_str(rot13_str(&s)));
+        return pyc_rt::heap::make_str(rot13_str(&s));
     }
     if matches!(norm.as_str(), "hex" | "hex_codec") {
-        let bs = with_rt(|rt| {
-            obj.as_obj().and_then(|id| match rt.get(id) {
-                Some(PyObject::Bytes(b)) => Some(b.clone()),
-                _ => None,
+        let bs = with_rt(|_rt| {
+            obj.as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PyObject::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
         });
         let Some(bs) = bs else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "hex codec requires bytes"));
+            return pyc_rt::heap::raise_msg("TypeError", "hex codec requires bytes");
         };
         if bs.len() % 2 != 0 {
-            return with_rt_mut(|rt| rt.raise_msg("ValueError", "Odd-length string"));
+            return pyc_rt::heap::raise_msg("ValueError", "Odd-length string");
         }
         let mut out = Vec::with_capacity(bs.len() / 2);
         let hex_val = |b: u8| -> Option<u8> {
@@ -309,24 +288,27 @@ fn codecs_decode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
         };
         for pair in bs.as_chunks::<2>().0 {
             let (Some(hi), Some(lo)) = (hex_val(pair[0]), hex_val(pair[1])) else {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "Non-hexadecimal digit found"));
+                return pyc_rt::heap::raise_msg("ValueError", "Non-hexadecimal digit found");
             };
             out.push((hi << 4) | lo);
         }
-        return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)));
+        return pyc_rt::heap::alloc(PyObject::Bytes(out));
     }
 
-    let bs = with_rt(|rt| {
-        obj.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Bytes(b)) => Some(b.clone()),
-            _ => None,
+    let bs = with_rt(|_rt| {
+        obj.as_obj().and_then(|id| {
+            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                PyObject::Bytes(b) => Some(b.clone()),
+                _ => None,
+            }))
+            .flatten()
         })
     });
     let Some(bs) = bs else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "decode() argument 1 must be bytes"));
+        return pyc_rt::heap::raise_msg("TypeError", "decode() argument 1 must be bytes");
     };
     match decode_bytes(&bs, &enc, &err) {
-        Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+        Some(ps) => pyc_rt::heap::make_pystr(ps),
         None => PyVal::NONE,
     }
 }
@@ -334,19 +316,22 @@ fn codecs_decode(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
 fn make_pair_encoder(enc_name: &'static str) -> PyVal {
     make_fn("encode", move |args, _| {
         let Some(&sval) = args.first() else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "encode() requires a str argument"));
+            return pyc_rt::heap::raise_msg("TypeError", "encode() requires a str argument");
         };
         let err = args
             .get(1)
             .map_or_else(|| "strict".to_owned(), |&v| fmt::py_str(v));
-        let ps = with_rt(|rt| {
-            sval.as_obj().and_then(|id| match rt.get(id) {
-                Some(PyObject::Str(s)) => Some(s.clone()),
-                _ => None,
+        let ps = with_rt(|_rt| {
+            sval.as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(s.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
         });
         let Some(ps) = ps else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "encode() requires a str argument"));
+            return pyc_rt::heap::raise_msg("TypeError", "encode() requires a str argument");
         };
         let char_len = ps.char_len() as i64;
         match encode_pystr(&ps, enc_name, &err) {
@@ -363,19 +348,22 @@ fn make_pair_encoder(enc_name: &'static str) -> PyVal {
 fn make_pair_decoder(enc_name: &'static str) -> PyVal {
     make_fn("decode", move |args, _| {
         let Some(&bval) = args.first() else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "decode() requires bytes"));
+            return pyc_rt::heap::raise_msg("TypeError", "decode() requires bytes");
         };
         let err = args
             .get(1)
             .map_or_else(|| "strict".to_owned(), |&v| fmt::py_str(v));
-        let bs = with_rt(|rt| {
-            bval.as_obj().and_then(|id| match rt.get(id) {
-                Some(PyObject::Bytes(b)) => Some(b.clone()),
-                _ => None,
+        let bs = with_rt(|_rt| {
+            bval.as_obj().and_then(|id| {
+                (pyc_rt::arena::with_obj(id, |__o| match __o {
+                    PyObject::Bytes(b) => Some(b.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
         });
         let Some(bs) = bs else {
-            return with_rt_mut(|rt| rt.raise_msg("TypeError", "decode() requires bytes"));
+            return pyc_rt::heap::raise_msg("TypeError", "decode() requires bytes");
         };
         let blen = bs.len() as i64;
         match decode_bytes(&bs, enc_name, &err) {
@@ -401,17 +389,20 @@ fn make_incremental_encoder_ctor(enc_name: &'static str) -> PyVal {
         let st_rst = Arc::clone(&state);
         let encode_m = make_fn("encode", move |a, kw| {
             let Some(&sval) = a.first() else {
-                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(Vec::new())));
+                return pyc_rt::heap::alloc(PyObject::Bytes(Vec::new()));
             };
             let _final = a
                 .get(1)
                 .copied()
                 .or_else(|| kw.iter().find(|(k, _)| k == "final").map(|(_, v)| *v))
                 .is_some_and(ops::py_truthy);
-            let ps = with_rt(|rt| {
-                sval.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
-                    _ => None,
+            let ps = with_rt(|_rt| {
+                sval.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.clone()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             })
             .unwrap_or_else(PyStr::empty);
@@ -447,7 +438,7 @@ fn make_incremental_encoder_ctor(enc_name: &'static str) -> PyVal {
                 enc_name
             };
             match encode_pystr(&ps, eff_enc, &errors) {
-                Some(bs) => with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs))),
+                Some(bs) => pyc_rt::heap::alloc(PyObject::Bytes(bs)),
                 None => PyVal::NONE,
             }
         });
@@ -491,10 +482,13 @@ fn make_incremental_decoder_ctor(enc_name: &'static str) -> PyVal {
             let chunk = a
                 .first()
                 .and_then(|&v| {
-                    with_rt(|rt| {
-                        v.as_obj().and_then(|id| match rt.get(id) {
-                            Some(PyObject::Bytes(b)) => Some(b.clone()),
-                            _ => None,
+                    with_rt(|_rt| {
+                        v.as_obj().and_then(|id| {
+                            (pyc_rt::arena::with_obj(id, |__o| match __o {
+                                PyObject::Bytes(b) => Some(b.clone()),
+                                _ => None,
+                            }))
+                            .flatten()
                         })
                     })
                 })
@@ -513,7 +507,7 @@ fn make_incremental_decoder_ctor(enc_name: &'static str) -> PyVal {
                 .unwrap_or_else(|_| ("strict".to_owned(), chunk, false));
 
             if buf.is_empty() {
-                return with_rt_mut(|rt| rt.make_str(""));
+                return pyc_rt::heap::make_str("");
             }
 
             // Buffer incomplete trailing UTF-8 / UTF-16 / UTF-32 code units until `final=True`.
@@ -547,7 +541,7 @@ fn make_incremental_decoder_ctor(enc_name: &'static str) -> PyVal {
                 }
             }
             if to_decode.is_empty() {
-                return with_rt_mut(|rt| rt.make_str(""));
+                return pyc_rt::heap::make_str("");
             }
             let eff_enc = if bom_done && enc_name == "utf-8-sig" {
                 "utf-8"
@@ -555,7 +549,7 @@ fn make_incremental_decoder_ctor(enc_name: &'static str) -> PyVal {
                 enc_name
             };
             match decode_bytes(to_decode, eff_enc, &errors) {
-                Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+                Some(ps) => pyc_rt::heap::make_pystr(ps),
                 None => PyVal::NONE,
             }
         });
@@ -600,19 +594,22 @@ fn make_stream_reader_ctor(enc_name: &'static str) -> PyVal {
             if ops::has_exc() {
                 return PyVal::NONE;
             }
-            let bs = with_rt(|rt| {
-                raw.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Bytes(b)) => Some(b.clone()),
-                    _ => None,
+            let bs = with_rt(|_rt| {
+                raw.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Bytes(b) => Some(b.clone()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             })
             .unwrap_or_default();
             match decode_bytes(&bs, enc_name, &err_for_read) {
-                Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+                Some(ps) => pyc_rt::heap::make_pystr(ps),
                 None => PyVal::NONE,
             }
         });
-        let err_val = with_rt_mut(|rt| rt.make_str(errors));
+        let err_val = pyc_rt::heap::make_str(errors);
         make_native_obj(
             "StreamReader",
             vec![
@@ -635,24 +632,27 @@ fn make_stream_writer_ctor(enc_name: &'static str) -> PyVal {
             let Some(&sval) = a.first() else {
                 return PyVal::NONE;
             };
-            let ps = with_rt(|rt| {
-                sval.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
-                    _ => None,
+            let ps = with_rt(|_rt| {
+                sval.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.clone()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             })
             .unwrap_or_else(PyStr::empty);
             let Some(bs) = encode_pystr(&ps, enc_name, &err_for_write) else {
                 return PyVal::NONE;
             };
-            let bv = with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)));
+            let bv = pyc_rt::heap::alloc(PyObject::Bytes(bs));
             let wfn = ops::py_getattr(stream, "write");
             if ops::has_exc() {
                 return PyVal::NONE;
             }
             ops::call_value(wfn, &[bv], &[])
         });
-        let err_val = with_rt_mut(|rt| rt.make_str(errors));
+        let err_val = pyc_rt::heap::make_str(errors);
         make_native_obj(
             "StreamWriter",
             vec![
@@ -694,12 +694,12 @@ fn make_codec_info_ctor(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
 
 fn codecs_lookup(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     let Some(&enc_v) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "lookup() takes exactly 1 argument"));
+        return pyc_rt::heap::raise_msg("TypeError", "lookup() takes exactly 1 argument");
     };
     let encoding = fmt::py_str(enc_v);
     if let Some(codec) = resolve_builtin_codec(&encoding) {
         let cname = codec.canonical_name();
-        let name_v = with_rt_mut(|rt| rt.make_str(cname));
+        let name_v = pyc_rt::heap::make_str(cname);
         return make_native_obj(
             "CodecInfo",
             vec![
@@ -723,7 +723,7 @@ fn codecs_lookup(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     // Query registered custom search functions.
     let norm = normalize_encoding(&encoding);
     let search_fns = with_rt(|rt| rt.custom_codec_search.clone());
-    let norm_val = with_rt_mut(|rt| rt.make_str(norm));
+    let norm_val = pyc_rt::heap::make_str(norm);
     for sfn in search_fns {
         let res = ops::call_value(sfn, &[norm_val], &[]);
         if ops::has_exc() {
@@ -733,12 +733,12 @@ fn codecs_lookup(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
             return res;
         }
     }
-    with_rt_mut(|rt| rt.raise_msg("LookupError", format!("unknown encoding: {encoding}")))
+    pyc_rt::heap::raise_msg("LookupError", format!("unknown encoding: {encoding}"))
 }
 
 fn codecs_lookup_error(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     let Some(&name_v) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "lookup_error() takes 1 argument"));
+        return pyc_rt::heap::raise_msg("TypeError", "lookup_error() takes 1 argument");
     };
     let name = fmt::py_str(name_v);
     if let Some(custom) = with_rt(|rt| rt.custom_error_handlers.get(&name).copied()) {
@@ -746,18 +746,19 @@ fn codecs_lookup_error(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     }
     if is_known_error_handler(&name) {
         let hname = name.clone();
-        return make_fn(&name, move |_, _| {
-            with_rt_mut(|rt| rt.make_str(hname.clone()))
-        });
+        return make_fn(&name, move |_, _| pyc_rt::heap::make_str(hname.clone()));
     }
     with_rt_mut(|rt| {
-        rt.raise_msg("LookupError", format!("unknown error handler name '{name}'"))
+        rt.raise_msg(
+            "LookupError",
+            format!("unknown error handler name '{name}'"),
+        )
     })
 }
 
 fn codecs_register(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     let Some(&search_fn) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "register() takes 1 argument"));
+        return pyc_rt::heap::raise_msg("TypeError", "register() takes 1 argument");
     };
     with_rt_mut(|rt| {
         rt.inc_ref_val(search_fn);
@@ -768,7 +769,7 @@ fn codecs_register(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
 
 fn codecs_register_error(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     if args.len() < 2 {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "register_error() takes 2 arguments"));
+        return pyc_rt::heap::raise_msg("TypeError", "register_error() takes 2 arguments");
     }
     let name = fmt::py_str(args[0]);
     let handler = args[1];
@@ -788,7 +789,7 @@ struct CodecFileState {
 
 fn codecs_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     let Some(&path_v) = args.first() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "codecs.open() requires filename"));
+        return pyc_rt::heap::raise_msg("TypeError", "codecs.open() requires filename");
     };
     let path = fmt::py_str(path_v);
     let mode = args
@@ -826,7 +827,7 @@ fn codecs_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     }
     let file = match opts.open(&path) {
         Ok(f) => f,
-        Err(e) => return with_rt_mut(|rt| rt.raise_msg("OSError", format!("{path}: {e}"))),
+        Err(e) => return pyc_rt::heap::raise_msg("OSError", format!("{path}: {e}")),
     };
 
     let state = Arc::new(Mutex::new(CodecFileState {
@@ -846,25 +847,25 @@ fn codecs_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
                 return PyVal::NONE;
             };
             let Some(ref mut f) = g.file else {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "I/O operation on closed file"));
+                return pyc_rt::heap::raise_msg("ValueError", "I/O operation on closed file");
             };
             if let Err(e) = f.read_to_end(&mut buf) {
-                return with_rt_mut(|rt| rt.raise_msg("OSError", e.to_string()));
+                return pyc_rt::heap::raise_msg("OSError", e.to_string());
             }
             (g.encoding.clone(), g.errors.clone(), g.binary)
         };
         if bin {
-            return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(buf)));
+            return pyc_rt::heap::alloc(PyObject::Bytes(buf));
         }
         match decode_bytes(&buf, &enc, &err) {
-            Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+            Some(ps) => pyc_rt::heap::make_pystr(ps),
             None => PyVal::NONE,
         }
     });
 
     let write_fn = make_fn("write", move |a, _| {
         let Some(&data_v) = a.first() else {
-            return with_rt_mut(|rt| rt.make_int(0));
+            return pyc_rt::heap::make_int(0);
         };
         let (enc, err, bin) = {
             let Ok(g) = st_write.lock() else {
@@ -873,18 +874,24 @@ fn codecs_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
             (g.encoding.clone(), g.errors.clone(), g.binary)
         };
         let bytes = if bin {
-            with_rt(|rt| {
-                data_v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Bytes(b)) => Some(b.clone()),
-                    _ => None,
+            with_rt(|_rt| {
+                data_v.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Bytes(b) => Some(b.clone()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             })
             .unwrap_or_default()
         } else {
-            let ps = with_rt(|rt| {
-                data_v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
-                    _ => None,
+            let ps = with_rt(|_rt| {
+                data_v.as_obj().and_then(|id| {
+                    (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.clone()),
+                        _ => None,
+                    }))
+                    .flatten()
                 })
             })
             .unwrap_or_else(PyStr::empty);
@@ -896,13 +903,13 @@ fn codecs_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
         let written = bytes.len() as i64;
         if let Ok(mut g) = st_write.lock() {
             let Some(ref mut f) = g.file else {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "I/O operation on closed file"));
+                return pyc_rt::heap::raise_msg("ValueError", "I/O operation on closed file");
             };
             if let Err(e) = f.write_all(&bytes) {
-                return with_rt_mut(|rt| rt.raise_msg("OSError", e.to_string()));
+                return pyc_rt::heap::raise_msg("OSError", e.to_string());
             }
         }
-        with_rt_mut(|rt| rt.make_int(written))
+        pyc_rt::heap::make_int(written)
     });
 
     let close_fn = make_fn("close", move |_, _| {
@@ -916,7 +923,7 @@ fn codecs_open(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
         let _ = ops::call_value(close_for_exit, &[], &[]);
         PyVal::FALSE
     });
-    let enc_val = with_rt_mut(|rt| rt.make_str(enc));
+    let enc_val = pyc_rt::heap::make_str(enc);
     let obj_holder: Arc<Mutex<PyVal>> = Arc::new(Mutex::new(PyVal::NONE));
     let holder_enter = Arc::clone(&obj_holder);
     let enter_fn = make_fn("__enter__", move |_, _| {

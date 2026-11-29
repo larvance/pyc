@@ -45,10 +45,12 @@ pub fn init_builtins() {
             builtin_type: Some(BuiltinType::Object),
             is_exception: false,
         }));
-        if let Some(oid) = obj_cls.as_obj()
-            && let Some(PyObject::Class(c)) = rt.get_mut(oid)
-        {
-            c.mro = vec![obj_cls];
+        if let Some(oid) = obj_cls.as_obj() {
+            let _ = crate::arena::with_obj_mut(oid, |o| {
+                if let PyObject::Class(c) = o {
+                    c.mro = vec![obj_cls];
+                }
+            });
         }
         rt.type_classes.insert(BuiltinType::Object, obj_cls);
         rt.builtins.insert("object".to_owned(), obj_cls);
@@ -71,16 +73,20 @@ pub fn init_builtins() {
             builtin_type: Some(BuiltinType::Type),
             is_exception: false,
         }));
-        if let Some(tid) = type_cls.as_obj()
-            && let Some(PyObject::Class(c)) = rt.get_mut(tid)
-        {
-            c.mro = vec![type_cls, obj_cls];
-            c.metaclass = type_cls;
+        if let Some(tid) = type_cls.as_obj() {
+            let _ = crate::arena::with_obj_mut(tid, |o| {
+                if let PyObject::Class(c) = o {
+                    c.mro = vec![type_cls, obj_cls];
+                    c.metaclass = type_cls;
+                }
+            });
         }
-        if let Some(oid) = obj_cls.as_obj()
-            && let Some(PyObject::Class(c)) = rt.get_mut(oid)
-        {
-            c.metaclass = type_cls;
+        if let Some(oid) = obj_cls.as_obj() {
+            let _ = crate::arena::with_obj_mut(oid, |o| {
+                if let PyObject::Class(c) = o {
+                    c.metaclass = type_cls;
+                }
+            });
         }
         rt.type_classes.insert(BuiltinType::Type, type_cls);
         rt.builtins.insert("type".to_owned(), type_cls);
@@ -103,10 +109,12 @@ pub fn init_builtins() {
             }));
             mro.push(cls);
             mro.extend(base_mro);
-            if let Some(cid) = cls.as_obj()
-                && let Some(PyObject::Class(c)) = rt.get_mut(cid)
-            {
-                c.mro = mro;
+            if let Some(cid) = cls.as_obj() {
+                let _ = crate::arena::with_obj_mut(cid, |o| {
+                    if let PyObject::Class(c) = o {
+                        c.mro = mro;
+                    }
+                });
             }
             rt.type_classes.insert(bt, cls);
             rt.builtins.insert(name.to_owned(), cls);
@@ -135,16 +143,17 @@ pub fn init_builtins() {
             func: NativeFnWrapper(Arc::new(|args, _| {
                 // ClassMethod passes `(cls, iterable[, value])`.
                 let Some(&iterable) = args.get(1) else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "fromkeys expected at least 1 argument")
-                    });
+                    return crate::heap::raise_msg(
+                        "TypeError",
+                        "fromkeys expected at least 1 argument",
+                    );
                 };
                 let value = args.get(2).copied().unwrap_or(PyVal::NONE);
                 let keys = ops::collect_iterable(iterable);
                 if ops::has_exc() {
                     return PyVal::NONE;
                 }
-                let d = with_rt_mut(|rt| rt.alloc(PyObject::Dict(PyDict::with_capacity(keys.len()))));
+                let d = crate::heap::alloc(PyObject::Dict(PyDict::with_capacity(keys.len())));
                 if let Some(did) = d.as_obj() {
                     for k in keys {
                         if dict_storage::dict_set(did, k, value).is_err() {
@@ -156,109 +165,120 @@ pub fn init_builtins() {
             })),
         });
         let fromkeys_cm = rt.alloc(PyObject::ClassMethod(fromkeys_fn));
-        if let Some(dcid) = dict_cls.as_obj()
-            && let Some(PyObject::Class(dc)) = rt.get_mut(dcid)
-        {
-            dc.attrs.set("fromkeys".to_owned(), fromkeys_cm);
+        if let Some(dcid) = dict_cls.as_obj() {
+            let _ = crate::arena::with_obj_mut(dcid, |o| {
+                if let PyObject::Class(dc) = o {
+                    dc.attrs.set("fromkeys".to_owned(), fromkeys_cm);
+                }
+            });
         }
 
         let maketrans_fn = rt.alloc(PyObject::NativeFn {
             name: "maketrans".to_owned(),
             func: NativeFnWrapper(Arc::new(|args, _| {
-                let d = with_rt_mut(|rt| rt.make_dict_empty());
+                let d = crate::heap::make_dict_empty();
                 let Some(did) = d.as_obj() else {
                     return d;
                 };
                 match args.len() {
                     1 => {
-                        let pairs = with_rt(|rt| {
-                            args[0].as_obj().and_then(|id| match rt.get(id) {
-                                Some(PyObject::Dict(src)) => Some(src.pairs_vec()),
+                        let pairs = args[0].as_obj().and_then(|id| {
+                            (crate::arena::with_obj(id, |__o| match __o {
+                                PyObject::Dict(src) => Some(src.pairs_vec()),
                                 _ => None,
-                            })
+                            }))
+                            .flatten()
                         });
                         let Some(pairs) = pairs else {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg("TypeError", "if you give only one argument to maketrans it must be a dict")
-                            });
+                            return crate::heap::raise_msg(
+                                "TypeError",
+                                "if you give only one argument to maketrans it must be a dict",
+                            );
                         };
                         for (k, v) in pairs {
-                            let code = with_rt(|rt| {
-                                if let Some(n) = rt.as_i64(k) {
-                                    Some(n)
-                                } else if let Some(kid) = k.as_obj()
-                                    && let Some(PyObject::Str(ps)) = rt.get(kid)
-                                    && ps.char_len() == 1
-                                {
-                                    ps.codepoint_at(0).map(i64::from)
-                                } else {
-                                    None
-                                }
-                            });
-                            let Some(cp) = code else {
-                                return with_rt_mut(|rt| {
-                                    rt.raise_msg("ValueError", "string keys in translate table must be of length 1")
-                                });
+                            let code = if let Some(n) = crate::heap::as_i64(k) {
+                                Some(n)
+                            } else if let Some(kid) = k.as_obj()
+                                && let Some(PyObject::Str(ps)) = &crate::arena::snap(kid)
+                                && ps.char_len() == 1
+                            {
+                                ps.codepoint_at(0).map(i64::from)
+                            } else {
+                                None
                             };
-                            let kv = with_rt_mut(|rt| rt.make_int(cp));
+                            let Some(cp) = code else {
+                                return crate::heap::raise_msg(
+                                    "ValueError",
+                                    "string keys in translate table must be of length 1",
+                                );
+                            };
+                            let kv = crate::heap::make_int(cp);
                             let _ = dict_storage::dict_set(did, kv, v);
                         }
                         d
                     }
                     2 | 3 => {
-                        let x_cps = with_rt(|rt| {
-                            args[0].as_obj().and_then(|id| match rt.get(id) {
-                                Some(PyObject::Str(ps)) => Some(ps.to_codepoints()),
+                        let x_cps = args[0].as_obj().and_then(|id| {
+                            (crate::arena::with_obj(id, |__o| match __o {
+                                PyObject::Str(ps) => Some(ps.to_codepoints()),
                                 _ => None,
-                            })
+                            }))
+                            .flatten()
                         });
-                        let y_cps = with_rt(|rt| {
-                            args[1].as_obj().and_then(|id| match rt.get(id) {
-                                Some(PyObject::Str(ps)) => Some(ps.to_codepoints()),
+                        let y_cps = args[1].as_obj().and_then(|id| {
+                            (crate::arena::with_obj(id, |__o| match __o {
+                                PyObject::Str(ps) => Some(ps.to_codepoints()),
                                 _ => None,
-                            })
+                            }))
+                            .flatten()
                         });
                         let (Some(xc), Some(yc)) = (x_cps, y_cps) else {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg("TypeError", "maketrans arguments must be strings")
-                            });
+                            return crate::heap::raise_msg(
+                                "TypeError",
+                                "maketrans arguments must be strings",
+                            );
                         };
                         if xc.len() != yc.len() {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg("ValueError", "the first two maketrans arguments must have equal length")
-                            });
+                            return crate::heap::raise_msg(
+                                "ValueError",
+                                "the first two maketrans arguments must have equal length",
+                            );
                         }
                         for (a, b) in xc.into_iter().zip(yc) {
-                            let (kv, vv) = with_rt_mut(|rt| (rt.make_int(i64::from(a)), rt.make_int(i64::from(b))));
+                            let (kv, vv) = (
+                                crate::heap::make_int(i64::from(a)),
+                                crate::heap::make_int(i64::from(b)),
+                            );
                             let _ = dict_storage::dict_set(did, kv, vv);
                         }
                         if let Some(&z) = args.get(2) {
-                            let z_cps = with_rt(|rt| {
-                                z.as_obj().and_then(|id| match rt.get(id) {
-                                    Some(PyObject::Str(ps)) => Some(ps.to_codepoints()),
+                            let z_cps = z.as_obj().and_then(|id| {
+                                (crate::arena::with_obj(id, |__o| match __o {
+                                    PyObject::Str(ps) => Some(ps.to_codepoints()),
                                     _ => None,
-                                })
+                                }))
+                                .flatten()
                             });
                             if let Some(zc) = z_cps {
                                 for c in zc {
-                                    let kv = with_rt_mut(|rt| rt.make_int(i64::from(c)));
+                                    let kv = crate::heap::make_int(i64::from(c));
                                     let _ = dict_storage::dict_set(did, kv, PyVal::NONE);
                                 }
                             }
                         }
                         d
                     }
-                    _ => with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "maketrans expected 1 to 3 arguments")
-                    }),
+                    _ => crate::heap::raise_msg("TypeError", "maketrans expected 1 to 3 arguments"),
                 }
             })),
         });
         let maketrans_sm = rt.alloc(PyObject::StaticMethod(maketrans_fn));
-        if let Some(scid) = str_cls.as_obj()
-            && let Some(PyObject::Class(sc)) = rt.get_mut(scid)
-        {
-            sc.attrs.set("maketrans".to_owned(), maketrans_sm);
+        if let Some(scid) = str_cls.as_obj() {
+            let _ = crate::arena::with_obj_mut(scid, |o| {
+                if let PyObject::Class(sc) = o {
+                    sc.attrs.set("maketrans".to_owned(), maketrans_sm);
+                }
+            });
         }
 
         let fromhex_fn = rt.alloc(PyObject::NativeFn {
@@ -266,9 +286,7 @@ pub fn init_builtins() {
             func: NativeFnWrapper(Arc::new(|args, _| {
                 // ClassMethod passes `(cls, string)`.
                 let Some(&sval) = args.get(1) else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "fromhex() takes exactly one argument")
-                    });
+                    return crate::heap::raise_msg("TypeError", "fromhex() takes exactly one argument");
                 };
                 let s = fmt::py_str(sval);
                 let mut out = Vec::new();
@@ -276,22 +294,18 @@ pub fn init_builtins() {
                 for (pos, ch) in s.chars().enumerate() {
                     if ch.is_ascii_whitespace() {
                         if hi.is_some() {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg(
+                            return crate::heap::raise_msg(
                                     "ValueError",
                                     format!("non-hexadecimal number found in fromhex() arg at position {pos}"),
-                                )
-                            });
+                                );
                         }
                         continue;
                     }
                     let Some(dig) = ch.to_digit(16).map(|d| d as u8) else {
-                        return with_rt_mut(|rt| {
-                            rt.raise_msg(
+                        return crate::heap::raise_msg(
                                 "ValueError",
                                 format!("non-hexadecimal number found in fromhex() arg at position {pos}"),
-                            )
-                        });
+                            );
                     };
                     if let Some(h) = hi.take() {
                         out.push((h << 4) | dig);
@@ -300,18 +314,18 @@ pub fn init_builtins() {
                     }
                 }
                 if hi.is_some() {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("ValueError", "non-hexadecimal number found in fromhex() arg")
-                    });
+                    return crate::heap::raise_msg("ValueError", "non-hexadecimal number found in fromhex() arg");
                 }
-                with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+                crate::heap::alloc(PyObject::Bytes(out))
             })),
         });
         let fromhex_cm = rt.alloc(PyObject::ClassMethod(fromhex_fn));
-        if let Some(bcid) = bytes_cls.as_obj()
-            && let Some(PyObject::Class(bc)) = rt.get_mut(bcid)
-        {
-            bc.attrs.set("fromhex".to_owned(), fromhex_cm);
+        if let Some(bcid) = bytes_cls.as_obj() {
+            let _ = crate::arena::with_obj_mut(bcid, |o| {
+                if let PyObject::Class(bc) = o {
+                    bc.attrs.set("fromhex".to_owned(), fromhex_cm);
+                }
+            });
         }
 
         let mut reg_internal_type = |name: &str, bt: BuiltinType| {
@@ -328,10 +342,12 @@ pub fn init_builtins() {
                 builtin_type: Some(bt),
                 is_exception: false,
             }));
-            if let Some(cid) = cls.as_obj()
-                && let Some(PyObject::Class(c)) = rt.get_mut(cid)
-            {
-                c.mro = vec![cls, obj_cls];
+            if let Some(cid) = cls.as_obj() {
+                let _ = crate::arena::with_obj_mut(cid, |o| {
+                    if let PyObject::Class(c) = o {
+                        c.mro = vec![cls, obj_cls];
+                    }
+                });
             }
             rt.type_classes.insert(bt, cls);
         };
@@ -374,10 +390,12 @@ pub fn init_builtins() {
             }));
             let mut mro = vec![cls];
             mro.extend(base_mro);
-            if let Some(cid) = cls.as_obj()
-                && let Some(PyObject::Class(c)) = rt.get_mut(cid)
-            {
-                c.mro = mro;
+            if let Some(cid) = cls.as_obj() {
+                let _ = crate::arena::with_obj_mut(cid, |o| {
+                    if let PyObject::Class(c) = o {
+                        c.mro = mro;
+                    }
+                });
             }
             rt.exc_classes.insert(name.to_owned(), cls);
             rt.builtins.insert(name.to_owned(), cls);
@@ -439,12 +457,15 @@ pub fn init_builtins() {
             builtin_type: Some(BuiltinType::Exception),
             is_exception: true,
         }));
-        if let Some(cid) = exc_group.as_obj()
-            && let Some(PyObject::Class(c)) = rt.get_mut(cid)
-        {
-            c.mro = vec![exc_group, base_exc_group, exc, base_exc, obj_cls];
+        if let Some(cid) = exc_group.as_obj() {
+            let _ = crate::arena::with_obj_mut(cid, |o| {
+                if let PyObject::Class(c) = o {
+                    c.mro = vec![exc_group, base_exc_group, exc, base_exc, obj_cls];
+                }
+            });
         }
-        rt.exc_classes.insert("ExceptionGroup".to_owned(), exc_group);
+        rt.exc_classes
+            .insert("ExceptionGroup".to_owned(), exc_group);
         rt.builtins.insert("ExceptionGroup".to_owned(), exc_group);
 
         // 3. Built-in functions.
@@ -504,6 +525,7 @@ pub fn init_builtins() {
         // Standard module singletons & constants.
         let not_impl = rt.alloc(PyObject::NotImplemented);
         rt.not_implemented = not_impl;
+        crate::heap::set_not_implemented_val(not_impl);
         rt.builtins.insert("NotImplemented".to_owned(), not_impl);
         rt.builtins.insert("True".to_owned(), PyVal::TRUE);
         rt.builtins.insert("False".to_owned(), PyVal::FALSE);
@@ -513,6 +535,7 @@ pub fn init_builtins() {
         let main_name = rt.make_str("__main__");
         rt.globals.insert("__name__".to_owned(), main_name);
         rt.initialized = true;
+        crate::arena::set_runtime_initialized(true);
     });
 }
 
@@ -535,22 +558,70 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     ("tau".to_owned(), PyVal::from_float(std::f64::consts::TAU)),
                     ("inf".to_owned(), PyVal::from_float(f64::INFINITY)),
                     ("nan".to_owned(), PyVal::from_float(f64::NAN)),
-                    ("sqrt".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathSqrt))),
-                    ("sin".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathSin))),
-                    ("cos".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathCos))),
-                    ("tan".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathTan))),
-                    ("floor".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFloor))),
-                    ("ceil".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathCeil))),
-                    ("fabs".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFabs))),
-                    ("log".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog))),
-                    ("log2".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog2))),
-                    ("log10".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog10))),
-                    ("exp".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathExp))),
-                    ("pow".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathPow))),
-                    ("gcd".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathGcd))),
-                    ("factorial".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFactorial))),
-                    ("isnan".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsNan))),
-                    ("isinf".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsInf))),
+                    (
+                        "sqrt".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathSqrt)),
+                    ),
+                    (
+                        "sin".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathSin)),
+                    ),
+                    (
+                        "cos".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathCos)),
+                    ),
+                    (
+                        "tan".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathTan)),
+                    ),
+                    (
+                        "floor".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFloor)),
+                    ),
+                    (
+                        "ceil".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathCeil)),
+                    ),
+                    (
+                        "fabs".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFabs)),
+                    ),
+                    (
+                        "log".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog)),
+                    ),
+                    (
+                        "log2".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog2)),
+                    ),
+                    (
+                        "log10".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog10)),
+                    ),
+                    (
+                        "exp".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathExp)),
+                    ),
+                    (
+                        "pow".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathPow)),
+                    ),
+                    (
+                        "gcd".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathGcd)),
+                    ),
+                    (
+                        "factorial".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFactorial)),
+                    ),
+                    (
+                        "isnan".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsNan)),
+                    ),
+                    (
+                        "isinf".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsInf)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "math".to_owned(),
@@ -625,7 +696,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 let exit_fn = rt.alloc(PyObject::NativeFn {
                     name: "exit".to_owned(),
                     func: NativeFnWrapper(Arc::new(|args, _| {
-                        with_rt_mut(|rt| {
+                        with_rt(|rt| {
                             let cls = rt
                                 .exc_classes
                                 .get("SystemExit")
@@ -654,7 +725,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                         if unbuf {
                             let _ = out.flush();
                         }
-                        with_rt_mut(|rt| rt.make_int(i64::try_from(len).unwrap_or(i64::MAX)))
+                        crate::heap::make_int(i64::try_from(len).unwrap_or(i64::MAX))
                     })),
                 });
                 let stdout_flush = rt.alloc(PyObject::NativeFn {
@@ -685,7 +756,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                         if unbuf {
                             let _ = err.flush();
                         }
-                        with_rt_mut(|rt| rt.make_int(i64::try_from(len).unwrap_or(i64::MAX)))
+                        crate::heap::make_int(i64::try_from(len).unwrap_or(i64::MAX))
                     })),
                 });
                 let stderr_flush = rt.alloc(PyObject::NativeFn {
@@ -727,7 +798,10 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     ("stdout".to_owned(), stdout_obj),
                     ("stderr".to_owned(), stderr_obj),
                     ("modules".to_owned(), modules_dict),
-                    ("intern".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::SysIntern))),
+                    (
+                        "intern".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::SysIntern)),
+                    ),
                 ];
                 if rt.frozen {
                     attrs.push(("frozen".to_owned(), PyVal::TRUE));
@@ -739,9 +813,18 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
             }
             "time" => {
                 let attrs = vec![
-                    ("perf_counter".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::TimePerfCounter))),
-                    ("time".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::TimeTime))),
-                    ("sleep".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::TimeSleep))),
+                    (
+                        "perf_counter".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::TimePerfCounter)),
+                    ),
+                    (
+                        "time".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::TimeTime)),
+                    ),
+                    (
+                        "sleep".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::TimeSleep)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "time".to_owned(),
@@ -760,12 +843,30 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
             }
             "gc" => {
                 let attrs = vec![
-                    ("collect".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcCollect))),
-                    ("enable".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcEnable))),
-                    ("disable".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcDisable))),
-                    ("isenabled".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcIsEnabled))),
-                    ("get_count".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcGetCount))),
-                    ("get_stats".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcGetStats))),
+                    (
+                        "collect".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::GcCollect)),
+                    ),
+                    (
+                        "enable".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::GcEnable)),
+                    ),
+                    (
+                        "disable".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::GcDisable)),
+                    ),
+                    (
+                        "isenabled".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::GcIsEnabled)),
+                    ),
+                    (
+                        "get_count".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::GcGetCount)),
+                    ),
+                    (
+                        "get_stats".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::GcGetStats)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "gc".to_owned(),
@@ -784,11 +885,26 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
             }
             "threading" => {
                 let attrs = vec![
-                    ("Thread".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingThread))),
-                    ("Lock".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock))),
-                    ("RLock".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingRLock))),
-                    ("Event".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingEvent))),
-                    ("get_ident".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingCurrentIdent))),
+                    (
+                        "Thread".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingThread)),
+                    ),
+                    (
+                        "Lock".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock)),
+                    ),
+                    (
+                        "RLock".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingRLock)),
+                    ),
+                    (
+                        "Event".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingEvent)),
+                    ),
+                    (
+                        "get_ident".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingCurrentIdent)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "threading".to_owned(),
@@ -797,8 +913,14 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
             }
             "_thread" => {
                 let attrs = vec![
-                    ("allocate_lock".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock))),
-                    ("get_ident".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingCurrentIdent))),
+                    (
+                        "allocate_lock".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock)),
+                    ),
+                    (
+                        "get_ident".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingCurrentIdent)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "_thread".to_owned(),
@@ -817,10 +939,22 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
             }
             "asyncio" => {
                 let attrs = vec![
-                    ("run".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioRun))),
-                    ("sleep".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioSleep))),
-                    ("gather".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioGather))),
-                    ("create_task".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioCreateTask))),
+                    (
+                        "run".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioRun)),
+                    ),
+                    (
+                        "sleep".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioSleep)),
+                    ),
+                    (
+                        "gather".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioGather)),
+                    ),
+                    (
+                        "create_task".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioCreateTask)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "asyncio".to_owned(),
@@ -829,9 +963,18 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
             }
             "contextvars" => {
                 let attrs = vec![
-                    ("ContextVar".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ContextVarNew))),
-                    ("Context".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ContextNew))),
-                    ("copy_context".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::CopyContext))),
+                    (
+                        "ContextVar".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ContextVarNew)),
+                    ),
+                    (
+                        "Context".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ContextNew)),
+                    ),
+                    (
+                        "copy_context".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::CopyContext)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "contextvars".to_owned(),
@@ -850,7 +993,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 let list_assets = rt.alloc(PyObject::NativeFn {
                     name: "list_assets".to_owned(),
                     func: NativeFnWrapper(Arc::new(|_, _| {
-                        with_rt_mut(|rt| {
+                        with_rt(|rt| {
                             let mut names: Vec<String> =
                                 rt.bundled_assets.keys().cloned().collect();
                             names.sort();
@@ -872,9 +1015,10 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     name: "read_bytes".to_owned(),
                     func: NativeFnWrapper(Arc::new(|args, _| {
                         let Some(&a0) = args.first() else {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg("TypeError", "read_bytes() requires asset name")
-                            });
+                            return crate::heap::raise_msg(
+                                "TypeError",
+                                "read_bytes() requires asset name",
+                            );
                         };
                         let key = fmt::py_str(a0);
                         with_rt_mut(|rt| match rt.bundled_assets.get(&key).cloned() {
@@ -949,32 +1093,28 @@ pub fn call_builtin_type(bt: BuiltinType, args: &[PyVal], kw: &[(String, PyVal)]
         BuiltinType::Super => call_builtin(BuiltinId::Super, args, kw),
         BuiltinType::Slice => {
             let (s, e, st) = match args.len() {
-                1 => (None, with_rt(|rt| rt.as_i64(args[0])), None),
+                1 => (None, crate::heap::as_i64(args[0]), None),
                 2 => (
-                    with_rt(|rt| rt.as_i64(args[0])),
-                    with_rt(|rt| rt.as_i64(args[1])),
+                    crate::heap::as_i64(args[0]),
+                    crate::heap::as_i64(args[1]),
                     None,
                 ),
                 3 => (
-                    with_rt(|rt| rt.as_i64(args[0])),
-                    with_rt(|rt| rt.as_i64(args[1])),
-                    with_rt(|rt| rt.as_i64(args[2])),
+                    crate::heap::as_i64(args[0]),
+                    crate::heap::as_i64(args[1]),
+                    crate::heap::as_i64(args[2]),
                 ),
                 _ => {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "slice expected 1 to 3 arguments")
-                    });
+                    return crate::heap::raise_msg("TypeError", "slice expected 1 to 3 arguments");
                 }
             };
-            with_rt_mut(|rt| {
-                rt.alloc(PyObject::Slice {
-                    start: s,
-                    stop: e,
-                    step: st,
-                })
+            crate::heap::alloc(PyObject::Slice {
+                start: s,
+                stop: e,
+                step: st,
             })
         }
-        BuiltinType::Object => with_rt_mut(|rt| {
+        BuiltinType::Object => with_rt(|rt| {
             let cls = rt
                 .type_classes
                 .get(&BuiltinType::Object)
@@ -1020,7 +1160,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             if let Some(fobj) = file_obj {
                 let write_fn = ops::py_getattr(fobj, "write");
                 if !ops::has_exc() {
-                    let s_val = with_rt_mut(|rt| rt.make_str(out));
+                    let s_val = crate::heap::make_str(out);
                     let _ = ops::call_value(write_fn, &[s_val], &[]);
                 }
                 if (flush || unbuf) && !ops::has_exc() {
@@ -1040,72 +1180,68 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Len => {
             let Some(&v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "len() takes exactly one argument"));
+                return crate::heap::raise_msg("TypeError", "len() takes exactly one argument");
             };
             match ops::py_len(v) {
-                Some(n) => with_rt_mut(|rt| rt.make_int(n)),
+                Some(n) => crate::heap::make_int(n),
                 None if ops::has_exc() => PyVal::NONE,
-                None => with_rt_mut(|rt| rt.raise_msg("TypeError", "object has no len()")),
+                None => crate::heap::raise_msg("TypeError", "object has no len()"),
             }
         }
         BuiltinId::Range => {
             let (start, stop, step) = match args.len() {
-                1 => (0, with_rt(|rt| rt.as_i64(args[0])), Some(1)),
+                1 => (0, crate::heap::as_i64(args[0]), Some(1)),
                 2 => (
-                    with_rt(|rt| rt.as_i64(args[0])).unwrap_or(0),
-                    with_rt(|rt| rt.as_i64(args[1])),
+                    crate::heap::as_i64(args[0]).unwrap_or(0),
+                    crate::heap::as_i64(args[1]),
                     Some(1),
                 ),
                 3 => (
-                    with_rt(|rt| rt.as_i64(args[0])).unwrap_or(0),
-                    with_rt(|rt| rt.as_i64(args[1])),
-                    with_rt(|rt| rt.as_i64(args[2])),
+                    crate::heap::as_i64(args[0]).unwrap_or(0),
+                    crate::heap::as_i64(args[1]),
+                    crate::heap::as_i64(args[2]),
                 ),
                 _ => {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "range expected 1 to 3 arguments")
-                    });
+                    return crate::heap::raise_msg("TypeError", "range expected 1 to 3 arguments");
                 }
             };
             let (Some(stop), Some(step)) = (stop, step) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "range() arguments must be ints"));
+                return crate::heap::raise_msg("TypeError", "range() arguments must be ints");
             };
             if step == 0 {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("ValueError", "range() arg 3 must not be zero")
-                });
+                return crate::heap::raise_msg("ValueError", "range() arg 3 must not be zero");
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Range { start, stop, step }))
+            crate::heap::alloc(PyObject::Range { start, stop, step })
         }
         BuiltinId::Abs => {
             let Some(&v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "abs() takes one argument"));
+                return crate::heap::raise_msg("TypeError", "abs() takes one argument");
             };
-            let dunder = with_rt(|rt| {
+            let dunder = (|| {
                 if let Some(oid) = v.as_obj()
-                    && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                    && let Some(PyObject::Instance(inst)) = &crate::arena::snap(oid)
                 {
-                    return rt.class_lookup(inst.class, "__abs__");
+                    return crate::heap::class_lookup_arena(inst.class, "__abs__");
                 }
                 None
-            });
+            })();
             if let Some(m) = dunder {
                 return ops::call_value(m, &[v], &[]);
             }
-            with_rt_mut(|rt| {
+            (|| {
                 if let Some(f) = v.as_float() {
                     return PyVal::from_float(f.abs());
                 }
-                if let Some(bi) = rt.as_bigint(v) {
-                    return rt.make_bigint(bi.abs());
+                if let Some(bi) = crate::heap::as_bigint(v) {
+                    return crate::heap::make_bigint(bi.abs());
                 }
                 if let Some(oid) = v.as_obj()
-                    && let Some(PyObject::Complex(r, i)) = rt.get(oid)
+                    && let Some(PyObject::Complex(r, i)) = &crate::arena::snap(oid)
                 {
                     return PyVal::from_float(r.hypot(*i));
                 }
-                rt.raise_msg("TypeError", "bad operand type for abs()")
-            })
+                crate::heap::raise_msg("TypeError", "bad operand type for abs()")
+            })()
         }
         BuiltinId::Min | BuiltinId::Max => {
             let is_max = id == BuiltinId::Max;
@@ -1123,7 +1259,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 if let Some(d) = default_v {
                     return d;
                 }
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "arg is an empty sequence"));
+                return crate::heap::raise_msg("ValueError", "arg is an empty sequence");
             }
             let mut best = items[0];
             let mut best_key = match key_fn {
@@ -1154,7 +1290,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Sum => {
             let Some(&iter_v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "sum() missing iterable"));
+                return crate::heap::raise_msg("TypeError", "sum() missing iterable");
             };
             let start = args
                 .get(1)
@@ -1168,7 +1304,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let mut acc = match start {
                 None => crate::heap::SumAcc::I128(0),
                 Some(s) => {
-                    if let Some(n) = with_rt(|rt| rt.as_i64(s)) {
+                    if let Some(n) = crate::heap::as_i64(s) {
                         crate::heap::SumAcc::I128(i128::from(n))
                     } else if let Some(f) = s.as_float() {
                         crate::heap::SumAcc::Float(f)
@@ -1179,9 +1315,11 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 }
             };
             let mut steps: u32 = 0;
+            crate::heap::frame_enter();
             loop {
                 let item = ops::py_iter_next(iter);
                 if ops::has_exc() {
+                    crate::heap::frame_exit(PyVal::NONE);
                     crate::heap::dec_ref(iter);
                     if let crate::heap::SumAcc::Dyn(v) = acc {
                         crate::heap::dec_ref(v);
@@ -1193,6 +1331,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 }
                 crate::ffi::sum_acc_add_val(&mut acc, item);
                 if ops::has_exc() {
+                    crate::heap::frame_exit(PyVal::NONE);
                     crate::heap::dec_ref(iter);
                     if let crate::heap::SumAcc::Dyn(v) = acc {
                         crate::heap::dec_ref(v);
@@ -1204,26 +1343,27 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     crate::heap::drain_current_temp_frame();
                 }
             }
+            crate::heap::frame_exit(PyVal::NONE);
             crate::heap::dec_ref(iter);
             crate::ffi::sum_acc_into_pyval(acc)
         }
         BuiltinId::Int => {
             if args.is_empty() {
-                return with_rt_mut(|rt| rt.make_int(0));
+                return crate::heap::make_int(0);
             }
             let v = args[0];
             let base = args
                 .get(1)
-                .and_then(|&b| with_rt(|rt| rt.as_i64(b)))
+                .and_then(|&b| crate::heap::as_i64(b))
                 .or_else(|| {
                     kw.iter()
                         .find(|(k, _)| k == "base")
-                        .and_then(|(_, b)| with_rt(|rt| rt.as_i64(*b)))
+                        .and_then(|(_, b)| crate::heap::as_i64(*b))
                 });
             if base.is_none() {
                 let dunder = with_rt(|rt| {
                     if let Some(oid) = v.as_obj()
-                        && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                        && let Some(PyObject::Instance(inst)) = &crate::arena::snap(oid)
                     {
                         return rt
                             .class_lookup(inst.class, "__int__")
@@ -1235,10 +1375,13 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     return ops::call_value(m, &[v], &[]);
                 }
             }
-            with_rt_mut(|rt| {
-                if let Some(s) = v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                    _ => None,
+            (|| {
+                if let Some(s) = v.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.to_owned_string()),
+                        _ => None,
+                    }))
+                    .flatten()
                 }) {
                     let trimmed = s.trim().replace('_', "");
                     let radix = match base {
@@ -1256,7 +1399,12 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                             }
                         }
                         Some(b) if (2..=36).contains(&b) => b as u32,
-                        Some(_) => return rt.raise_msg("ValueError", "int() base must be >= 2 and <= 36"),
+                        Some(_) => {
+                            return crate::heap::raise_msg(
+                                "ValueError",
+                                "int() base must be >= 2 and <= 36",
+                            );
+                        }
                     };
                     let neg = trimmed.starts_with('-');
                     let mut body = trimmed.trim_start_matches(['+', '-']);
@@ -1267,42 +1415,51 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                         body = &body[2..];
                     }
                     return match BigInt::from_str_radix(body, radix) {
-                        Ok(bi) => rt.make_bigint(if neg { -bi } else { bi }),
-                        Err(_) => rt.raise_msg("ValueError", format!("invalid literal for int(): '{s}'")),
+                        Ok(bi) => crate::heap::make_bigint(if neg { -bi } else { bi }),
+                        Err(_) => crate::heap::raise_msg(
+                            "ValueError",
+                            format!("invalid literal for int(): '{s}'"),
+                        ),
                     };
                 }
-                if let Some(bi) = rt.as_bigint(v)
+                if let Some(bi) = crate::heap::as_bigint(v)
                     && !v.is_float()
                 {
-                    return rt.make_bigint(bi);
+                    return crate::heap::make_bigint(bi);
                 }
                 if let Some(f) = v.as_float() {
-                    return rt.make_int(f.trunc() as i64);
+                    return crate::heap::make_int(f.trunc() as i64);
                 }
-                rt.raise_msg("TypeError", "int() argument must be a string or number")
-            })
+                crate::heap::raise_msg("TypeError", "int() argument must be a string or number")
+            })()
         }
         BuiltinId::Float => {
             if args.is_empty() {
                 return PyVal::from_float(0.0);
             }
             let v = args[0];
-            with_rt_mut(|rt| {
-                if let Some(f) = rt.as_f64(v) {
+            (|| {
+                if let Some(f) = crate::heap::as_f64(v) {
                     return PyVal::from_float(f);
                 }
-                if let Some(s) = v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                    _ => None,
+                if let Some(s) = v.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.to_owned_string()),
+                        _ => None,
+                    }))
+                    .flatten()
                 }) {
                     let clean = s.trim().replace('_', "");
                     if let Ok(f) = clean.parse::<f64>() {
                         return PyVal::from_float(f);
                     }
-                    return rt.raise_msg("ValueError", format!("could not convert string to float: '{s}'"));
+                    return crate::heap::raise_msg(
+                        "ValueError",
+                        format!("could not convert string to float: '{s}'"),
+                    );
                 }
-                rt.raise_msg("TypeError", "float() argument must be a string or number")
-            })
+                crate::heap::raise_msg("TypeError", "float() argument must be a string or number")
+            })()
         }
         BuiltinId::Str => {
             let enc_arg = args
@@ -1315,38 +1472,39 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v));
             if enc_arg.is_some() || err_arg.is_some() {
                 let Some(&obj) = args.first() else {
-                    return with_rt_mut(|rt| rt.make_str(""));
+                    return crate::heap::make_str("");
                 };
                 let enc = enc_arg.map_or_else(|| "utf-8".to_owned(), fmt::py_str);
                 let err = err_arg.map_or_else(|| "strict".to_owned(), fmt::py_str);
-                let bytes = with_rt(|rt| {
-                    obj.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                let bytes = obj.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Bytes(b) => Some(b.clone()),
                         _ => None,
-                    })
+                    }))
+                    .flatten()
                 });
                 let Some(bs) = bytes else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "decoding to str: need a bytes-like object")
-                    });
+                    return crate::heap::raise_msg(
+                        "TypeError",
+                        "decoding to str: need a bytes-like object",
+                    );
                 };
                 return match crate::codecs::decode_bytes(&bs, &enc, &err) {
-                    Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+                    Some(ps) => crate::heap::make_pystr(ps),
                     None => PyVal::NONE,
                 };
             }
             if let Some(&v) = args.first() {
-                let is_str = with_rt(|rt| {
-                    v.as_obj()
-                        .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Str(_))))
+                let is_str = v.as_obj().is_some_and(|id| {
+                    crate::arena::with_obj(id, |o| matches!(o, PyObject::Str(_))).unwrap_or(false)
                 });
                 if is_str {
                     return v;
                 }
                 let s = fmt::py_str(v);
-                return with_rt_mut(|rt| rt.make_str(s));
+                return crate::heap::make_str(s);
             }
-            with_rt_mut(|rt| rt.make_str(""))
+            crate::heap::make_str("")
         }
         BuiltinId::Bool => PyVal::from_bool(args.first().copied().is_some_and(ops::py_truthy)),
         BuiltinId::List => {
@@ -1354,21 +1512,20 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 Some(&v) => ops::collect_iterable(v),
                 None => Vec::new(),
             };
-            with_rt_mut(|rt| rt.make_list(items))
+            crate::heap::make_list(items)
         }
         BuiltinId::Tuple => {
             let items = match args.first() {
                 Some(&v) => ops::collect_iterable(v),
                 None => Vec::new(),
             };
-            with_rt_mut(|rt| rt.alloc(PyObject::Tuple(items)))
+            crate::heap::alloc(PyObject::Tuple(items))
         }
         BuiltinId::Dict => {
-            let dict = with_rt_mut(|rt| rt.make_dict_empty());
+            let dict = crate::heap::make_dict_empty();
             if let Some(&src) = args.first() {
-                let is_dict = with_rt(|rt| {
-                    src.as_obj()
-                        .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+                let is_dict = src.as_obj().is_some_and(|id| {
+                    crate::arena::with_obj(id, |o| matches!(o, PyObject::Dict(_))).unwrap_or(false)
                 });
                 if is_dict {
                     ops::py_dict_update(dict, src);
@@ -1388,24 +1545,25 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                                 return PyVal::NONE;
                             }
                         } else {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg(
-                                    "ValueError",
-                                    format!("dictionary update sequence element has length {}; 2 is required", kv.len()),
-                                )
-                            });
+                            return crate::heap::raise_msg(
+                                "ValueError",
+                                format!(
+                                    "dictionary update sequence element has length {}; 2 is required",
+                                    kv.len()
+                                ),
+                            );
                         }
                     }
                 }
             }
             for (k, v) in kw {
-                let ks = with_rt_mut(|rt| rt.make_str(k.clone()));
+                let ks = crate::heap::make_str(k.clone());
                 ops::py_dict_set(dict, ks, *v);
             }
             dict
         }
         BuiltinId::Set => {
-            let set = with_rt_mut(|rt| rt.make_set_empty());
+            let set = crate::heap::make_set_empty();
             if let Some(&src) = args.first() {
                 ops::py_set_update(set, src);
             }
@@ -1413,22 +1571,24 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Bytes => {
             if args.is_empty() {
-                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(Vec::new())));
+                return crate::heap::alloc(PyObject::Bytes(Vec::new()));
             }
-            if let Some(ps) = with_rt(|rt| {
-                args[0].as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
+            if let Some(ps) = args[0].as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(s.clone()),
                     _ => None,
-                })
+                }))
+                .flatten()
             }) {
                 let enc_arg = args
                     .get(1)
                     .copied()
                     .or_else(|| kw.iter().find(|(k, _)| k == "encoding").map(|(_, v)| *v));
                 let Some(ev) = enc_arg else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "string argument without an encoding")
-                    });
+                    return crate::heap::raise_msg(
+                        "TypeError",
+                        "string argument without an encoding",
+                    );
                 };
                 let enc = fmt::py_str(ev);
                 let err = args
@@ -1437,23 +1597,24 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v))
                     .map_or_else(|| "strict".to_owned(), fmt::py_str);
                 return match crate::codecs::encode_pystr(&ps, &enc, &err) {
-                    Some(bs) => with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs))),
+                    Some(bs) => crate::heap::alloc(PyObject::Bytes(bs)),
                     None => PyVal::NONE,
                 };
             }
-            if let Some(bs) = with_rt(|rt| {
-                args[0].as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Bytes(b)) => Some(b.clone()),
+            if let Some(bs) = args[0].as_obj().and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Bytes(b) => Some(b.clone()),
                     _ => None,
-                })
+                }))
+                .flatten()
             }) {
-                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)));
+                return crate::heap::alloc(PyObject::Bytes(bs));
             }
-            if let Some(n) = with_rt(|rt| rt.as_i64(args[0])) {
+            if let Some(n) = crate::heap::as_i64(args[0]) {
                 if n < 0 {
-                    return with_rt_mut(|rt| rt.raise_msg("ValueError", "negative count"));
+                    return crate::heap::raise_msg("ValueError", "negative count");
                 }
-                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0u8; n as usize])));
+                return crate::heap::alloc(PyObject::Bytes(vec![0u8; n as usize]));
             }
             let items = ops::collect_iterable(args[0]);
             if ops::has_exc() {
@@ -1461,65 +1622,67 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             }
             let mut bs = Vec::with_capacity(items.len());
             for v in items {
-                let Some(n) = with_rt(|rt| rt.as_i64(v)) else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("TypeError", "bytes iterable elements must be integers")
-                    });
+                let Some(n) = crate::heap::as_i64(v) else {
+                    return crate::heap::raise_msg(
+                        "TypeError",
+                        "bytes iterable elements must be integers",
+                    );
                 };
                 if !(0..=255).contains(&n) {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("ValueError", "bytes must be in range(0, 256)")
-                    });
+                    return crate::heap::raise_msg("ValueError", "bytes must be in range(0, 256)");
                 }
                 bs.push(n as u8);
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
+            crate::heap::alloc(PyObject::Bytes(bs))
         }
         BuiltinId::Complex => {
-            let r = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
-            let i = args.get(1).and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
-            with_rt_mut(|rt| rt.alloc(PyObject::Complex(r, i)))
+            let r = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
+            let i = args
+                .get(1)
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
+            crate::heap::alloc(PyObject::Complex(r, i))
         }
         BuiltinId::Chr => {
-            let Some(cp) = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "chr() requires an integer"));
+            let Some(cp) = args.first().and_then(|&v| crate::heap::as_i64(v)) else {
+                return crate::heap::raise_msg("TypeError", "chr() requires an integer");
             };
             if !(0..=0x10_FFFF).contains(&cp) {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("ValueError", "chr() arg not in range(0x110000)")
-                });
+                return crate::heap::raise_msg("ValueError", "chr() arg not in range(0x110000)");
             }
             let cp = cp as u32;
             if cp < 128 {
-                with_rt(|rt| rt.ascii_char_val(cp as u8))
+                crate::heap::ascii_char_val(cp as u8)
             } else {
-                with_rt_mut(|rt| rt.make_pystr(crate::str_storage::PyStr::from_codepoint(cp)))
+                crate::heap::make_pystr(crate::str_storage::PyStr::from_codepoint(cp))
             }
         }
         BuiltinId::Ord => {
             let code = args.first().and_then(|&v| {
-                with_rt(|rt| {
-                    v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) if s.char_len() == 1 => {
-                            s.codepoint_at(0).map(i64::from)
-                        }
-                        Some(PyObject::Bytes(b)) if b.len() == 1 => Some(i64::from(b[0])),
+                v.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) if s.char_len() == 1 => s.codepoint_at(0).map(i64::from),
+                        PyObject::Bytes(b) if b.len() == 1 => Some(i64::from(b[0])),
                         _ => None,
-                    })
+                    }))
+                    .flatten()
                 })
             });
             match code {
-                Some(cp) => with_rt_mut(|rt| rt.make_int(cp)),
-                None => with_rt_mut(|rt| rt.raise_msg("TypeError", "ord() expected a character")),
+                Some(cp) => crate::heap::make_int(cp),
+                None => crate::heap::raise_msg("TypeError", "ord() expected a character"),
             }
         }
         BuiltinId::Repr => {
             let r = args.first().map_or_else(String::new, |&v| fmt::py_repr(v));
-            with_rt_mut(|rt| rt.make_str(r))
+            crate::heap::make_str(r)
         }
         BuiltinId::Ascii => {
             let r = args.first().map_or_else(String::new, |&v| fmt::py_ascii(v));
-            with_rt_mut(|rt| rt.make_str(r))
+            crate::heap::make_str(r)
         }
         BuiltinId::Type => match args.len() {
             1 => with_rt(|rt| rt.type_of(args[0])),
@@ -1537,42 +1700,44 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 });
                 object_model::create_class_from_type(type_cls, &name, &bases, args[2], kw)
             }
-            _ => with_rt_mut(|rt| rt.raise_msg("TypeError", "type() takes 1 or 3 arguments")),
+            _ => crate::heap::raise_msg("TypeError", "type() takes 1 or 3 arguments"),
         },
         BuiltinId::IsInstance => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "isinstance expected 2 args"));
+                return crate::heap::raise_msg("TypeError", "isinstance expected 2 args");
             }
             let obj_ty = with_rt(|rt| rt.type_of(args[0]));
             let target = args[1];
-            let res = with_rt(|rt| {
+            let res = (|| {
                 if let Some(tid) = target.as_obj()
-                    && let Some(PyObject::Tuple(elts)) = rt.get(tid)
+                    && let Some(PyObject::Tuple(elts)) = &crate::arena::snap(tid)
                 {
-                    return elts.iter().any(|&t| rt.is_subclass(obj_ty, t));
+                    return elts
+                        .iter()
+                        .any(|&t| crate::heap::is_subclass_arena(obj_ty, t));
                 }
-                rt.is_subclass(obj_ty, target)
-            });
+                crate::heap::is_subclass_arena(obj_ty, target)
+            })();
             PyVal::from_bool(res)
         }
         BuiltinId::IsSubclass => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "issubclass expected 2 args"));
+                return crate::heap::raise_msg("TypeError", "issubclass expected 2 args");
             }
-            let res = with_rt(|rt| rt.is_subclass(args[0], args[1]));
+            let res = crate::heap::is_subclass_arena(args[0], args[1]);
             PyVal::from_bool(res)
         }
         BuiltinId::Enumerate => {
             let Some(&src) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "enumerate() missing iterable"));
+                return crate::heap::raise_msg("TypeError", "enumerate() missing iterable");
             };
             let start = args
                 .get(1)
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(|&v| crate::heap::as_i64(v))
                 .or_else(|| {
                     kw.iter()
                         .find(|(k, _)| k == "start")
-                        .and_then(|(_, v)| with_rt(|rt| rt.as_i64(*v)))
+                        .and_then(|(_, v)| crate::heap::as_i64(*v))
                 })
                 .unwrap_or(0);
             let inner = ops::py_get_iter(src);
@@ -1582,12 +1747,10 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(iid) = inner.as_obj() else {
                 return PyVal::NONE;
             };
-            with_rt_mut(|rt| {
-                rt.alloc(PyObject::Iterator(PyIter::Enumerate {
-                    inner: iid,
-                    count: start,
-                }))
-            })
+            crate::heap::alloc(PyObject::Iterator(PyIter::Enumerate {
+                inner: iid,
+                count: start,
+            }))
         }
         BuiltinId::Zip => {
             let mut inners = Vec::with_capacity(args.len());
@@ -1600,11 +1763,11 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     inners.push(id);
                 }
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Zip { inners })))
+            crate::heap::alloc(PyObject::Iterator(PyIter::Zip { inners }))
         }
         BuiltinId::Sorted => {
             let Some(&src) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "sorted() missing iterable"));
+                return crate::heap::raise_msg("TypeError", "sorted() missing iterable");
             };
             let key_fn = kw.iter().find(|(k, _)| k == "key").map(|(_, v)| *v);
             let reverse = kw
@@ -1616,48 +1779,48 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 return PyVal::NONE;
             }
             let sorted = sort_py_items(items, key_fn, reverse);
-            with_rt_mut(|rt| rt.make_list(sorted))
+            crate::heap::make_list(sorted)
         }
         BuiltinId::Reversed => {
             let Some(&src) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "reversed() missing sequence"));
+                return crate::heap::raise_msg("TypeError", "reversed() missing sequence");
             };
-            let dunder = with_rt(|rt| {
+            let dunder = (|| {
                 if let Some(oid) = src.as_obj()
-                    && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                    && let Some(PyObject::Instance(inst)) = &crate::arena::snap(oid)
                 {
-                    return rt.class_lookup(inst.class, "__reversed__");
+                    return crate::heap::class_lookup_arena(inst.class, "__reversed__");
                 }
                 None
-            });
+            })();
             if let Some(m) = dunder {
                 return ops::call_value(m, &[src], &[]);
             }
-            let dict_rev = with_rt_mut(|rt| {
+            let dict_rev = (|| {
                 let oid = src.as_obj()?;
-                let (did, kind) = match rt.get(oid) {
+                let (did, kind) = match &crate::arena::snap(oid) {
                     Some(PyObject::Dict(_)) => (oid, DictViewKind::Keys),
                     Some(PyObject::DictView { dict_id, kind }) => (*dict_id, *kind),
                     _ => return None,
                 };
-                let (len, sv) = match rt.get(did) {
+                let (len, sv) = match &crate::arena::snap(did) {
                     Some(PyObject::Dict(d)) => (d.entries.len(), d.size_version),
                     _ => return None,
                 };
-                Some(rt.alloc(PyObject::Iterator(PyIter::DictIter {
+                Some(crate::heap::alloc(PyObject::Iterator(PyIter::DictIter {
                     dict_id: did,
                     next_idx: len,
                     kind,
                     expected_size_version: sv,
                     reverse: true,
                 })))
-            });
+            })();
             if let Some(it) = dict_rev {
                 return it;
             }
             let mut items = ops::collect_iterable(src);
             items.reverse();
-            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 })))
+            crate::heap::alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
         }
         BuiltinId::Any => {
             let Some(&src) = args.first() else {
@@ -1691,7 +1854,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Map => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "map() requires at least 2 args"));
+                return crate::heap::raise_msg("TypeError", "map() requires at least 2 args");
             }
             let func = args[0];
             let mut inners = Vec::with_capacity(args.len() - 1);
@@ -1704,13 +1867,17 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     inners.push(id);
                 }
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Map { func, inners })))
+            crate::heap::alloc(PyObject::Iterator(PyIter::Map { func, inners }))
         }
         BuiltinId::Filter => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "filter() requires 2 args"));
+                return crate::heap::raise_msg("TypeError", "filter() requires 2 args");
             }
-            let func = if args[0].is_none() { None } else { Some(args[0]) };
+            let func = if args[0].is_none() {
+                None
+            } else {
+                Some(args[0])
+            };
             let it = ops::py_get_iter(args[1]);
             if ops::has_exc() {
                 return PyVal::NONE;
@@ -1718,50 +1885,53 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(inner) = it.as_obj() else {
                 return PyVal::NONE;
             };
-            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Filter { func, inner })))
+            crate::heap::alloc(PyObject::Iterator(PyIter::Filter { func, inner }))
         }
         BuiltinId::Pow => {
             if args.len() == 2 {
                 ops::py_binop(ops::BINOP_POW, args[0], args[1])
             } else if args.len() == 3 {
-                with_rt_mut(|rt| {
+                (|| {
                     let (Some(a), Some(b), Some(m)) = (
-                        rt.as_bigint(args[0]),
-                        rt.as_bigint(args[1]),
-                        rt.as_bigint(args[2]),
+                        crate::heap::as_bigint(args[0]),
+                        crate::heap::as_bigint(args[1]),
+                        crate::heap::as_bigint(args[2]),
                     ) else {
-                        return rt.raise_msg("TypeError", "pow() 3-arg requires ints");
+                        return crate::heap::raise_msg("TypeError", "pow() 3-arg requires ints");
                     };
                     if m.is_zero() {
-                        return rt.raise_msg("ValueError", "pow() 3rd argument cannot be 0");
+                        return crate::heap::raise_msg(
+                            "ValueError",
+                            "pow() 3rd argument cannot be 0",
+                        );
                     }
-                    rt.make_bigint(a.modpow(&b, &m))
-                })
+                    crate::heap::make_bigint(a.modpow(&b, &m))
+                })()
             } else {
-                with_rt_mut(|rt| rt.raise_msg("TypeError", "pow() expected 2 or 3 args"))
+                crate::heap::raise_msg("TypeError", "pow() expected 2 or 3 args")
             }
         }
         BuiltinId::DivMod => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "divmod() expected 2 args"));
+                return crate::heap::raise_msg("TypeError", "divmod() expected 2 args");
             }
             let q = ops::py_binop(ops::BINOP_FLOORDIV, args[0], args[1]);
             if ops::has_exc() {
                 return PyVal::NONE;
             }
             let r = ops::py_binop(ops::BINOP_MOD, args[0], args[1]);
-            with_rt_mut(|rt| rt.alloc(PyObject::Tuple(vec![q, r])))
+            crate::heap::alloc(PyObject::Tuple(vec![q, r]))
         }
         BuiltinId::Round => {
             let Some(&v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "round() missing argument"));
+                return crate::heap::raise_msg("TypeError", "round() missing argument");
             };
             let ndigits = args
                 .get(1)
                 .filter(|v| !v.is_none())
-                .and_then(|&d| with_rt(|rt| rt.as_i64(d)));
-            let Some(f) = with_rt(|rt| rt.as_f64(v)) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "round() requires number"));
+                .and_then(|&d| crate::heap::as_i64(d));
+            let Some(f) = crate::heap::as_f64(v) else {
+                return crate::heap::raise_msg("TypeError", "round() requires number");
             };
             if let Some(nd) = ndigits {
                 let scale = 10f64.powi(nd as i32);
@@ -1769,62 +1939,62 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 if v.is_float() {
                     PyVal::from_float(r)
                 } else {
-                    with_rt_mut(|rt| rt.make_int(r as i64))
+                    crate::heap::make_int(r as i64)
                 }
             } else {
                 let r = f.round_ties_even() as i64;
-                with_rt_mut(|rt| rt.make_int(r))
+                crate::heap::make_int(r)
             }
         }
         BuiltinId::Hex => {
-            let Some(bi) = args.first().and_then(|&v| with_rt(|rt| rt.as_bigint(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "hex() requires int"));
+            let Some(bi) = args.first().and_then(|&v| crate::heap::as_bigint(v)) else {
+                return crate::heap::raise_msg("TypeError", "hex() requires int");
             };
             let s = if bi.is_negative() {
                 format!("-0x{:x}", -bi)
             } else {
                 format!("0x{bi:x}")
             };
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         BuiltinId::Bin => {
-            let Some(bi) = args.first().and_then(|&v| with_rt(|rt| rt.as_bigint(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "bin() requires int"));
+            let Some(bi) = args.first().and_then(|&v| crate::heap::as_bigint(v)) else {
+                return crate::heap::raise_msg("TypeError", "bin() requires int");
             };
             let s = if bi.is_negative() {
                 format!("-0b{:b}", -bi)
             } else {
                 format!("0b{bi:b}")
             };
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         BuiltinId::Oct => {
-            let Some(bi) = args.first().and_then(|&v| with_rt(|rt| rt.as_bigint(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "oct() requires int"));
+            let Some(bi) = args.first().and_then(|&v| crate::heap::as_bigint(v)) else {
+                return crate::heap::raise_msg("TypeError", "oct() requires int");
             };
             let s = if bi.is_negative() {
                 format!("-0o{:o}", -bi)
             } else {
                 format!("0o{bi:o}")
             };
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         BuiltinId::Hash => {
             let Some(&v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "hash() takes exactly one argument"));
+                return crate::heap::raise_msg("TypeError", "hash() takes exactly one argument");
             };
             match dict_storage::py_hash_u64(v) {
-                Some(h) => with_rt_mut(|rt| rt.make_int(h as i64)),
+                Some(h) => crate::heap::make_int(h as i64),
                 None => PyVal::NONE,
             }
         }
         BuiltinId::Id => {
             let bits = args.first().map_or(0, |v| v.to_bits());
-            with_rt_mut(|rt| rt.make_int((bits & 0x7FFF_FFFF_FFFF) as i64))
+            crate::heap::make_int((bits & 0x7FFF_FFFF_FFFF) as i64)
         }
         BuiltinId::GetAttr => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "getattr expected 2 or 3 args"));
+                return crate::heap::raise_msg("TypeError", "getattr expected 2 or 3 args");
             }
             let name = fmt::py_str(args[1]);
             let v = ops::py_getattr(args[0], &name);
@@ -1838,7 +2008,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::SetAttr => {
             if args.len() < 3 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "setattr expected 3 args"));
+                return crate::heap::raise_msg("TypeError", "setattr expected 3 args");
             }
             let name = fmt::py_str(args[1]);
             ops::py_setattr(args[0], &name, args[2]);
@@ -1861,31 +2031,27 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(&v) = args.first() else {
                 return PyVal::FALSE;
             };
-            let ok = with_rt(|rt| {
-                v.as_obj().is_some_and(|id| match rt.get(id) {
-                    Some(
-                        PyObject::Func(_)
-                        | PyObject::BuiltinFn(_)
-                        | PyObject::BoundMethod { .. }
-                        | PyObject::BuiltinMethod { .. }
-                        | PyObject::Class(_)
-                        | PyObject::WeakRef { .. },
-                    ) => true,
-                    Some(PyObject::Instance(inst)) => {
-                        rt.class_lookup(inst.class, "__call__").is_some()
-                    }
-                    _ => false,
-                })
+            let ok = v.as_obj().is_some_and(|id| match &crate::arena::snap(id) {
+                Some(PyObject::Func(_))
+                | Some(PyObject::BuiltinFn(_))
+                | Some(PyObject::BoundMethod { .. })
+                | Some(PyObject::BuiltinMethod { .. })
+                | Some(PyObject::Class(_))
+                | Some(PyObject::WeakRef { .. }) => true,
+                Some(PyObject::Instance(inst)) => {
+                    crate::heap::class_lookup_arena(inst.class, "__call__").is_some()
+                }
+                _ => false,
             });
             PyVal::from_bool(ok)
         }
         BuiltinId::Iter => match args.first() {
             Some(&v) => ops::py_get_iter(v),
-            None => with_rt_mut(|rt| rt.raise_msg("TypeError", "iter() expected at least 1 arg")),
+            None => crate::heap::raise_msg("TypeError", "iter() expected at least 1 arg"),
         },
         BuiltinId::Next => {
             let Some(&it) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "next() expected 1 or 2 args"));
+                return crate::heap::raise_msg("TypeError", "next() expected 1 or 2 args");
             };
             coro::set_last_stop_value(PyVal::NONE);
             let v = ops::py_iter_next(it);
@@ -1899,11 +2065,11 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         // Math builtins
         BuiltinId::MathSqrt => {
-            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
             };
             if x < 0.0 {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+                return crate::heap::raise_msg("ValueError", "math domain error");
             }
             PyVal::from_float(x.sqrt())
         }
@@ -1913,33 +2079,33 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         BuiltinId::MathFabs => math_unary(args, f64::abs),
         BuiltinId::MathExp => math_unary(args, f64::exp),
         BuiltinId::MathLog2 => {
-            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
             };
             if x <= 0.0 {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+                return crate::heap::raise_msg("ValueError", "math domain error");
             }
             PyVal::from_float(x.log2())
         }
         BuiltinId::MathLog10 => {
-            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
             };
             if x <= 0.0 {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+                return crate::heap::raise_msg("ValueError", "math domain error");
             }
             PyVal::from_float(x.log10())
         }
         BuiltinId::MathLog => {
-            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
             };
             if x <= 0.0 {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+                return crate::heap::raise_msg("ValueError", "math domain error");
             }
-            if let Some(base) = args.get(1).and_then(|&v| with_rt(|rt| rt.as_f64(v))) {
+            if let Some(base) = args.get(1).and_then(|&v| crate::heap::as_f64(v)) {
                 if base <= 0.0 {
-                    return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+                    return crate::heap::raise_msg("ValueError", "math domain error");
                 }
                 PyVal::from_float(x.log(base))
             } else {
@@ -1947,49 +2113,68 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             }
         }
         BuiltinId::MathFloor => {
-            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
-            with_rt_mut(|rt| rt.make_int(x.floor() as i64))
+            let x = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
+            crate::heap::make_int(x.floor() as i64)
         }
         BuiltinId::MathCeil => {
-            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
-            with_rt_mut(|rt| rt.make_int(x.ceil() as i64))
+            let x = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
+            crate::heap::make_int(x.ceil() as i64)
         }
         BuiltinId::MathPow => {
-            let a = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
-            let b = args.get(1).and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            let a = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
+            let b = args
+                .get(1)
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
             PyVal::from_float(a.powf(b))
         }
         BuiltinId::MathGcd => {
             let mut g = BigInt::zero();
             for &arg in args {
-                let Some(bi) = with_rt(|rt| rt.as_bigint(arg)) else {
-                    return with_rt_mut(|rt| rt.raise_msg("TypeError", "gcd() requires ints"));
+                let Some(bi) = crate::heap::as_bigint(arg) else {
+                    return crate::heap::raise_msg("TypeError", "gcd() requires ints");
                 };
                 g = bigint_gcd(g, bi.abs());
             }
-            with_rt_mut(|rt| rt.make_bigint(g))
+            crate::heap::make_bigint(g)
         }
         BuiltinId::MathFactorial => {
-            let Some(n) = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v))) else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "factorial() requires int"));
+            let Some(n) = args.first().and_then(|&v| crate::heap::as_i64(v)) else {
+                return crate::heap::raise_msg("TypeError", "factorial() requires int");
             };
             if n < 0 {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("ValueError", "factorial() not defined for negative values")
-                });
+                return crate::heap::raise_msg(
+                    "ValueError",
+                    "factorial() not defined for negative values",
+                );
             }
             let mut acc = BigInt::from(1);
             for k in 2..=n {
                 acc *= k;
             }
-            with_rt_mut(|rt| rt.make_bigint(acc))
+            crate::heap::make_bigint(acc)
         }
         BuiltinId::MathIsNan => {
-            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            let x = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
             PyVal::from_bool(x.is_nan())
         }
         BuiltinId::MathIsInf => {
-            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            let x = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
             PyVal::from_bool(x.is_infinite())
         }
         BuiltinId::TimePerfCounter => {
@@ -2008,7 +2193,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         BuiltinId::TimeSleep => {
             let secs = args
                 .first()
-                .and_then(|&v| with_rt(|rt| rt.as_f64(v)))
+                .and_then(|&v| crate::heap::as_f64(v))
                 .unwrap_or(0.0);
             if secs > 0.0 {
                 std::thread::sleep(Duration::from_secs_f64(secs));
@@ -2017,7 +2202,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::FunctoolsReduce => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "reduce() requires 2 or 3 args"));
+                return crate::heap::raise_msg("TypeError", "reduce() requires 2 or 3 args");
             }
             let func = args[0];
             let items = ops::collect_iterable(args[1]);
@@ -2030,9 +2215,10 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             } else if let Some(first) = iter.next() {
                 first
             } else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "reduce() of empty iterable with no initial value")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "reduce() of empty iterable with no initial value",
+                );
             };
             for item in iter {
                 acc = ops::call_value(func, &[acc, item], &[]);
@@ -2045,49 +2231,49 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         // Phase 6: GC builtins
         BuiltinId::GcCollect => {
             let collected = gc::gc_collect();
-            with_rt_mut(|rt| rt.make_int(collected))
+            crate::heap::make_int(collected)
         }
         BuiltinId::GcEnable => {
-            with_rt_mut(|rt| rt.gc_enabled = true);
+            crate::heap::set_gc_enabled(true);
             PyVal::NONE
         }
         BuiltinId::GcDisable => {
-            with_rt_mut(|rt| rt.gc_enabled = false);
+            crate::heap::set_gc_enabled(false);
             PyVal::NONE
         }
-        BuiltinId::GcIsEnabled => PyVal::from_bool(with_rt(|rt| rt.gc_enabled)),
-        BuiltinId::GcGetCount => with_rt_mut(|rt| {
-            let a = rt.make_int(rt.allocs_since_gc as i64);
-            let b = rt.make_int(rt.live_objects as i64);
-            let c = rt.make_int(rt.slots.len() as i64);
-            rt.alloc(PyObject::Tuple(vec![a, b, c]))
-        }),
-        BuiltinId::GcGetStats => with_rt_mut(|rt| {
-            let k_col = rt.make_str("collections");
-            let v_col = rt.make_int(rt.gc_collections as i64);
-            let k_cld = rt.make_str("collected");
-            let v_cld = rt.make_int(rt.gc_collected as i64);
-            let k_live = rt.make_str("live_objects");
-            let v_live = rt.make_int(rt.live_objects as i64);
-            let k_slots = rt.make_str("slots");
-            let v_slots = rt.make_int(rt.slots.len() as i64);
-            let k_freed = rt.make_str("freed");
-            let v_freed = rt.make_int(rt.total_freed as i64);
-            let d = rt.make_dict_fast(vec![
+        BuiltinId::GcIsEnabled => PyVal::from_bool(crate::heap::gc_is_enabled()),
+        BuiltinId::GcGetCount => {
+            let (_, _, live) = crate::arena::aggregate_stats();
+            let a = crate::heap::make_int(crate::arena::allocs_since_gc() as i64);
+            let b = crate::heap::make_int(live as i64);
+            let c = crate::heap::make_int(crate::arena::total_slot_capacity() as i64);
+            crate::heap::alloc(PyObject::Tuple(vec![a, b, c]))
+        }
+        BuiltinId::GcGetStats => {
+            let (_, freed, live) = crate::arena::aggregate_stats();
+            let k_col = crate::heap::make_str("collections");
+            let v_col = crate::heap::make_int(crate::heap::gc_collections() as i64);
+            let k_cld = crate::heap::make_str("collected");
+            let v_cld = crate::heap::make_int(crate::heap::gc_collected() as i64);
+            let k_live = crate::heap::make_str("live_objects");
+            let v_live = crate::heap::make_int(live as i64);
+            let k_slots = crate::heap::make_str("slots");
+            let v_slots = crate::heap::make_int(crate::arena::total_slot_capacity() as i64);
+            let k_freed = crate::heap::make_str("freed");
+            let v_freed = crate::heap::make_int(freed as i64);
+            let d = crate::heap::make_dict_fast(vec![
                 (k_col, v_col),
                 (k_cld, v_cld),
                 (k_live, v_live),
                 (k_slots, v_slots),
                 (k_freed, v_freed),
             ]);
-            rt.make_list(vec![d])
-        }),
+            crate::heap::make_list(vec![d])
+        }
         // Phase 6: Weakref
         BuiltinId::WeakRefNew => {
             let Some(&target) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "ref() expected at least 1 argument")
-                });
+                return crate::heap::raise_msg("TypeError", "ref() expected at least 1 argument");
             };
             gc::make_weakref(target)
         }
@@ -2096,7 +2282,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         BuiltinId::ThreadingLock => threading::make_lock(false),
         BuiltinId::ThreadingRLock => threading::make_lock(true),
         BuiltinId::ThreadingEvent => threading::make_event(),
-        BuiltinId::ThreadingCurrentIdent => with_rt_mut(|rt| rt.make_int(i64::from(current_tid()))),
+        BuiltinId::ThreadingCurrentIdent => crate::heap::make_int(i64::from(current_tid())),
         BuiltinId::QueueNew => threading::make_queue(),
         // Phase 7: Complete Object Model builtins
         BuiltinId::Property => {
@@ -2110,31 +2296,29 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let fset = get_opt(1, "fset");
             let fdel = get_opt(2, "fdel");
             let doc = get_opt(3, "doc");
-            with_rt_mut(|rt| {
-                rt.alloc(PyObject::Property {
-                    fget,
-                    fset,
-                    fdel,
-                    doc,
-                })
+            crate::heap::alloc(PyObject::Property {
+                fget,
+                fset,
+                fdel,
+                doc,
             })
         }
         BuiltinId::ClassMethod => {
             let Some(&f) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "classmethod expected 1 argument"));
+                return crate::heap::raise_msg("TypeError", "classmethod expected 1 argument");
             };
-            with_rt_mut(|rt| rt.alloc(PyObject::ClassMethod(f)))
+            crate::heap::alloc(PyObject::ClassMethod(f))
         }
         BuiltinId::StaticMethod => {
             let Some(&f) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "staticmethod expected 1 argument"));
+                return crate::heap::raise_msg("TypeError", "staticmethod expected 1 argument");
             };
-            with_rt_mut(|rt| rt.alloc(PyObject::StaticMethod(f)))
+            crate::heap::alloc(PyObject::StaticMethod(f))
         }
         BuiltinId::Super => object_model::make_super(args),
         BuiltinId::DelAttr => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "delattr expected 2 arguments"));
+                return crate::heap::raise_msg("TypeError", "delattr expected 2 arguments");
             }
             let name = fmt::py_str(args[1]);
             ops::py_delattr(args[0], &name);
@@ -2142,7 +2326,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Vars => {
             let Some(&obj) = args.first() else {
-                return with_rt_mut(|rt| rt.make_dict_empty());
+                return crate::heap::make_dict_empty();
             };
             ops::py_getattr(obj, "__dict__")
         }
@@ -2150,10 +2334,10 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(&obj) = args.first() else {
                 let mut names: Vec<String> = with_rt(|rt| rt.globals.keys().cloned().collect());
                 names.sort();
-                return with_rt_mut(|rt| {
-                    let vals: Vec<PyVal> = names.into_iter().map(|n| rt.make_str(n)).collect();
-                    rt.make_list(vals)
-                });
+                return {
+                    let vals: Vec<PyVal> = names.into_iter().map(crate::heap::make_str).collect();
+                    crate::heap::make_list(vals)
+                };
             };
             let mut names: Vec<String> = with_rt(|rt| {
                 let mut set: Vec<String> = Vec::new();
@@ -2163,14 +2347,16 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     }
                 };
                 if let Some(id) = obj.as_obj() {
-                    match rt.get(id) {
+                    match &crate::arena::snap(id) {
                         Some(PyObject::Instance(inst)) => {
-                            for k in rt.shapes.names(inst.shape_id) {
+                            for k in
+                                &crate::heap::with_shapes(|sh| sh.names(inst.shape_id).to_vec())
+                            {
                                 push_uniq(k);
                             }
                             for m in rt.class_mro(inst.class) {
                                 if let Some(cid) = m.as_obj()
-                                    && let Some(PyObject::Class(c)) = rt.get(cid)
+                                    && let Some(PyObject::Class(c)) = &crate::arena::snap(cid)
                                 {
                                     for (k, _) in c.attrs.as_slice() {
                                         push_uniq(k);
@@ -2181,7 +2367,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                         Some(PyObject::Class(_)) => {
                             for m in rt.class_mro(obj) {
                                 if let Some(cid) = m.as_obj()
-                                    && let Some(PyObject::Class(c)) = rt.get(cid)
+                                    && let Some(PyObject::Class(c)) = &crate::arena::snap(cid)
                                 {
                                     for (k, _) in c.attrs.as_slice() {
                                         push_uniq(k);
@@ -2200,30 +2386,34 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 set
             });
             names.sort();
-            with_rt_mut(|rt| {
-                let vals: Vec<PyVal> = names.into_iter().map(|n| rt.make_str(n)).collect();
-                rt.make_list(vals)
-            })
+            {
+                let vals: Vec<PyVal> = names.into_iter().map(crate::heap::make_str).collect();
+                crate::heap::make_list(vals)
+            }
         }
         BuiltinId::Format => {
             let Some(&v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "format() takes 1 or 2 arguments"));
+                return crate::heap::raise_msg("TypeError", "format() takes 1 or 2 arguments");
             };
             let spec = args.get(1).map_or_else(String::new, |&s| fmt::py_str(s));
             let formatted = fmt::apply_format_spec(v, &spec);
-            with_rt_mut(|rt| rt.make_str(formatted))
+            crate::heap::make_str(formatted)
         }
         BuiltinId::ObjectNew => {
             let Some(&cls) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "object.__new__(): not enough arguments"));
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "object.__new__(): not enough arguments",
+                );
             };
             object_model::object_new(cls)
         }
         BuiltinId::TypeNew => {
             if args.len() < 4 {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "type.__new__() takes 4 arguments (mcs, name, bases, dict)")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "type.__new__() takes 4 arguments (mcs, name, bases, dict)",
+                );
             }
             let mcs = args[0];
             let name = fmt::py_str(args[1]);
@@ -2235,9 +2425,10 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::TypeCall => {
             let Some(&cls) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "type.__call__() requires a class argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "type.__call__() requires a class argument",
+                );
             };
             ops::type_call_default(cls, &args[1..], kw)
         }
@@ -2250,7 +2441,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         BuiltinId::CopyContext => coro::copy_context(),
         BuiltinId::Eval => {
             let Some(&code_or_src) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "eval expected at least 1 argument"));
+                return crate::heap::raise_msg("TypeError", "eval expected at least 1 argument");
             };
             let src = extract_eval_source(code_or_src);
             if ops::has_exc() {
@@ -2262,7 +2453,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Exec => {
             let Some(&code_or_src) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "exec expected at least 1 argument"));
+                return crate::heap::raise_msg("TypeError", "exec expected at least 1 argument");
             };
             let src = extract_eval_source(code_or_src);
             if ops::has_exc() {
@@ -2270,29 +2461,30 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             }
             let globals = args.get(1).copied().unwrap_or(PyVal::NONE);
             let locals = args.get(2).copied().unwrap_or(PyVal::NONE);
-            let _ = crate::hooks::call_eval_hook(&src, crate::hooks::EvalMode::Exec, globals, locals);
+            let _ =
+                crate::hooks::call_eval_hook(&src, crate::hooks::EvalMode::Exec, globals, locals);
             PyVal::NONE
         }
         BuiltinId::Compile => {
             if args.len() < 3 {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "compile() requires source, filename, and mode")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "compile() requires source, filename, and mode",
+                );
             }
             let source = fmt::py_str(args[0]);
             let filename = fmt::py_str(args[1]);
             let mode = fmt::py_str(args[2]);
             if !matches!(mode.as_str(), "exec" | "eval" | "single") {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("ValueError", "compile() mode must be 'exec', 'eval' or 'single'")
-                });
+                return crate::heap::raise_msg(
+                    "ValueError",
+                    "compile() mode must be 'exec', 'eval' or 'single'",
+                );
             }
-            with_rt_mut(|rt| {
-                rt.alloc(PyObject::CompiledCode {
-                    source,
-                    filename,
-                    mode,
-                })
+            crate::heap::alloc(PyObject::CompiledCode {
+                source,
+                filename,
+                mode,
             })
         }
         BuiltinId::Globals => crate::hooks::live_globals_view(),
@@ -2300,7 +2492,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         BuiltinId::Open => crate::hooks::call_open(args, kw),
         BuiltinId::BuiltinImport => {
             let Some(&name_v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "__import__() missing argument 'name'"));
+                return crate::heap::raise_msg("TypeError", "__import__() missing argument 'name'");
             };
             let name = fmt::py_str(name_v);
             crate::hooks::import_module_full(&name)
@@ -2308,9 +2500,10 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         BuiltinId::MemoryView => crate::hooks::call_memoryview(args, kw),
         BuiltinId::SysIntern => {
             let Some(&val) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "sys.intern() takes exactly 1 argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "sys.intern() takes exactly 1 argument",
+                );
             };
             with_rt_mut(|rt| match rt.intern_str(val) {
                 Some(interned) => interned,
@@ -2321,24 +2514,28 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
 }
 
 fn extract_eval_source(val: PyVal) -> String {
-    let compiled = with_rt(|rt| {
-        val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::CompiledCode { source, .. }) => Some(source.clone()),
-            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+    let compiled = val.as_obj().and_then(|id| {
+        (crate::arena::with_obj(id, |__o| match __o {
+            PyObject::CompiledCode { source, .. } => Some(source.clone()),
+            PyObject::Str(s) => Some(s.to_owned_string()),
             _ => None,
-        })
+        }))
+        .flatten()
     });
     if let Some(s) = compiled {
         return s;
     }
-    with_rt_mut(|rt| {
-        rt.raise_msg("TypeError", "arg 1 must be a string, bytes or code object");
-    });
+    {
+        crate::heap::raise_msg("TypeError", "arg 1 must be a string, bytes or code object");
+    };
     String::new()
 }
 
 fn math_unary(args: &[PyVal], f: fn(f64) -> f64) -> PyVal {
-    let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+    let x = args
+        .first()
+        .and_then(|&v| crate::heap::as_f64(v))
+        .unwrap_or(0.0);
     PyVal::from_float(f(x))
 }
 
@@ -2382,36 +2579,40 @@ pub fn call_builtin_method(
     };
 
     let get_pystr = || -> crate::str_storage::PyStr {
-        with_rt(|rt| match rt.get(rid) {
-            Some(PyObject::Str(s)) => s.clone(),
+        (crate::arena::with_obj(rid, |__o| match __o {
+            PyObject::Str(s) => s.clone(),
             _ => crate::str_storage::PyStr::empty(),
-        })
+        }))
+        .unwrap_or(crate::str_storage::PyStr::empty())
     };
     let get_str = || -> String {
-        with_rt(|rt| match rt.get(rid) {
-            Some(PyObject::Str(s)) => s.to_owned_string(),
+        (crate::arena::with_obj(rid, |__o| match __o {
+            PyObject::Str(s) => s.to_owned_string(),
             _ => String::new(),
-        })
+        }))
+        .unwrap_or(String::new())
     };
     let arg_pystr = |v: PyVal| -> crate::str_storage::PyStr {
-        with_rt(|rt| {
-            v.as_obj().and_then(|id| match rt.get(id) {
-                Some(PyObject::Str(s)) => Some(s.clone()),
-                _ => None,
+        v.as_obj()
+            .and_then(|id| {
+                (crate::arena::with_obj(id, |__o| match __o {
+                    PyObject::Str(s) => Some(s.clone()),
+                    _ => None,
+                }))
+                .flatten()
             })
-        })
-        .unwrap_or_else(|| crate::str_storage::PyStr::from_string(fmt::py_str(v)))
+            .unwrap_or_else(|| crate::str_storage::PyStr::from_string(fmt::py_str(v)))
     };
 
     match kind {
         // ---------------- str methods ----------------
         BuiltinMethodKind::StrUpper => {
             let s = get_str().to_uppercase();
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         BuiltinMethodKind::StrLower => {
             let s = get_str().to_lowercase();
-            with_rt_mut(|rt| rt.make_str(s))
+            crate::heap::make_str(s)
         }
         BuiltinMethodKind::StrSwapCase => {
             let s = get_str();
@@ -2429,7 +2630,7 @@ pub fn call_builtin_method(
                     out.push(ch);
                 }
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrCaseFold => {
             let s = get_str();
@@ -2444,7 +2645,7 @@ pub fn call_builtin_method(
                     }
                 }
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrStrip => {
             let s = get_str();
@@ -2455,7 +2656,7 @@ pub fn call_builtin_method(
                 }
                 None => s.trim().to_owned(),
             };
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrLStrip => {
             let s = get_str();
@@ -2466,7 +2667,7 @@ pub fn call_builtin_method(
                 }
                 None => s.trim_start().to_owned(),
             };
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrRStrip => {
             let s = get_str();
@@ -2477,7 +2678,7 @@ pub fn call_builtin_method(
                 }
                 None => s.trim_end().to_owned(),
             };
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrSplit => {
             let s = get_str();
@@ -2490,16 +2691,18 @@ pub fn call_builtin_method(
                 .get(1)
                 .copied()
                 .or_else(|| kw.iter().find(|(k, _)| k == "maxsplit").map(|(_, v)| *v))
-                .and_then(|v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(crate::heap::as_i64)
                 .unwrap_or(-1);
             let parts: Vec<String> = match sep_arg {
                 Some(sep_v) => {
                     let sep = fmt::py_str(sep_v);
                     if sep.is_empty() {
-                        return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                        return crate::heap::raise_msg("ValueError", "empty separator");
                     }
                     if maxsplit >= 0 {
-                        s.splitn(maxsplit as usize + 1, &sep).map(str::to_owned).collect()
+                        s.splitn(maxsplit as usize + 1, &sep)
+                            .map(str::to_owned)
+                            .collect()
                     } else {
                         s.split(&sep).map(str::to_owned).collect()
                     }
@@ -2525,10 +2728,10 @@ pub fn call_builtin_method(
                     }
                 }
             };
-            with_rt_mut(|rt| {
-                let vals: Vec<PyVal> = parts.into_iter().map(|p| rt.make_str(p)).collect();
-                rt.make_list(vals)
-            })
+            {
+                let vals: Vec<PyVal> = parts.into_iter().map(crate::heap::make_str).collect();
+                crate::heap::make_list(vals)
+            }
         }
         BuiltinMethodKind::StrRSplit => {
             let s = get_str();
@@ -2541,16 +2744,18 @@ pub fn call_builtin_method(
                 .get(1)
                 .copied()
                 .or_else(|| kw.iter().find(|(k, _)| k == "maxsplit").map(|(_, v)| *v))
-                .and_then(|v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(crate::heap::as_i64)
                 .unwrap_or(-1);
             let mut parts: Vec<String> = match sep_arg {
                 Some(sep_v) => {
                     let sep = fmt::py_str(sep_v);
                     if sep.is_empty() {
-                        return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                        return crate::heap::raise_msg("ValueError", "empty separator");
                     }
                     if maxsplit >= 0 {
-                        s.rsplitn(maxsplit as usize + 1, &sep).map(str::to_owned).collect()
+                        s.rsplitn(maxsplit as usize + 1, &sep)
+                            .map(str::to_owned)
+                            .collect()
                     } else {
                         s.rsplit(&sep).map(str::to_owned).collect()
                     }
@@ -2578,10 +2783,10 @@ pub fn call_builtin_method(
                 }
             };
             parts.reverse();
-            with_rt_mut(|rt| {
-                let vals: Vec<PyVal> = parts.into_iter().map(|p| rt.make_str(p)).collect();
-                rt.make_list(vals)
-            })
+            {
+                let vals: Vec<PyVal> = parts.into_iter().map(crate::heap::make_str).collect();
+                crate::heap::make_list(vals)
+            }
         }
         BuiltinMethodKind::StrSplitLines => {
             let s = get_str();
@@ -2623,15 +2828,15 @@ pub fn call_builtin_method(
             if start < bytes.len() {
                 lines.push(s[start..].to_owned());
             }
-            with_rt_mut(|rt| {
-                let vals: Vec<PyVal> = lines.into_iter().map(|l| rt.make_str(l)).collect();
-                rt.make_list(vals)
-            })
+            {
+                let vals: Vec<PyVal> = lines.into_iter().map(crate::heap::make_str).collect();
+                crate::heap::make_list(vals)
+            }
         }
         BuiltinMethodKind::StrJoin => {
             let sep = get_pystr();
             let Some(&iter_v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "join() requires an iterable"));
+                return crate::heap::raise_msg("TypeError", "join() requires an iterable");
             };
             let items = ops::collect_iterable(iter_v);
             if ops::has_exc() {
@@ -2640,11 +2845,12 @@ pub fn call_builtin_method(
             let mut any_wtf8 = sep.is_wtf8();
             let mut parts: Vec<crate::str_storage::PyStr> = Vec::with_capacity(items.len());
             for item in items {
-                let ps = with_rt(|rt| {
-                    item.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.clone()),
+                let ps = item.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Str(s) => Some(s.clone()),
                         _ => None,
-                    })
+                    }))
+                    .flatten()
                 });
                 match ps {
                     Some(p) => {
@@ -2652,9 +2858,10 @@ pub fn call_builtin_method(
                         parts.push(p);
                     }
                     None => {
-                        return with_rt_mut(|rt| {
-                            rt.raise_msg("TypeError", "sequence item: expected str instance")
-                        });
+                        return crate::heap::raise_msg(
+                            "TypeError",
+                            "sequence item: expected str instance",
+                        );
                     }
                 }
             }
@@ -2667,12 +2874,13 @@ pub fn call_builtin_method(
                     }
                     units.extend(p.to_codepoints());
                 }
-                return with_rt_mut(|rt| {
-                    rt.make_pystr(crate::str_storage::PyStr::from_codepoints(units))
-                });
+                return crate::heap::make_pystr(crate::str_storage::PyStr::from_codepoints(units));
             }
             let total_len: usize = parts.iter().map(|p| p.as_str().len()).sum::<usize>()
-                + sep.as_str().len().saturating_mul(parts.len().saturating_sub(1));
+                + sep
+                    .as_str()
+                    .len()
+                    .saturating_mul(parts.len().saturating_sub(1));
             let mut out = String::with_capacity(total_len);
             for (idx, p) in parts.iter().enumerate() {
                 if idx > 0 {
@@ -2680,52 +2888,52 @@ pub fn call_builtin_method(
                 }
                 out.push_str(p.as_str());
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrReplace => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "replace() requires 2 args"));
+                return crate::heap::raise_msg("TypeError", "replace() requires 2 args");
             }
             let s = get_str();
             let old = fmt::py_str(args[0]);
             let new = fmt::py_str(args[1]);
-            let res = match args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v))) {
+            let res = match args.get(2).and_then(|&v| crate::heap::as_i64(v)) {
                 Some(cnt) if cnt >= 0 => s.replacen(&old, &new, cnt as usize),
                 _ => s.replace(&old, &new),
             };
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrStartsWith | BuiltinMethodKind::StrEndsWith => {
             let ps = get_pystr();
-            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
-            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let start = args.get(1).and_then(|&v| crate::heap::as_i64(v));
+            let end = args.get(2).and_then(|&v| crate::heap::as_i64(v));
             let (lo, hi) = ps.clamp_search_bounds(start, end);
             if lo > hi {
                 return PyVal::FALSE;
             }
-            let slice = ps.slice_range(Some(lo as i64), Some(hi as i64), Some(1)).unwrap_or_default();
+            let slice = ps
+                .slice_range(Some(lo as i64), Some(hi as i64), Some(1))
+                .unwrap_or_default();
             let Some(&target) = args.first() else {
                 return PyVal::FALSE;
             };
-            let candidates: Vec<String> = with_rt(|rt| {
-                if let Some(tid) = target.as_obj() {
-                    match rt.get(tid) {
-                        Some(PyObject::Tuple(elts)) => elts
-                            .iter()
-                            .filter_map(|&e| {
-                                e.as_obj().and_then(|id| match rt.get(id) {
-                                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
-                                    _ => None,
-                                })
+            let candidates: Vec<String> = if let Some(tid) = target.as_obj() {
+                match &crate::arena::snap(tid) {
+                    Some(PyObject::Tuple(elts)) => elts
+                        .iter()
+                        .filter_map(|&e| {
+                            e.as_obj().and_then(|id| match &crate::arena::snap(id) {
+                                Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+                                _ => None,
                             })
-                            .collect(),
-                        Some(PyObject::Str(s)) => vec![s.to_owned_string()],
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
+                        })
+                        .collect(),
+                    Some(PyObject::Str(s)) => vec![s.to_owned_string()],
+                    _ => Vec::new(),
                 }
-            });
+            } else {
+                Vec::new()
+            };
             let hay = slice.as_str();
             let matched = if kind == BuiltinMethodKind::StrStartsWith {
                 candidates.iter().any(|p| hay.starts_with(p.as_str()))
@@ -2739,14 +2947,14 @@ pub fn call_builtin_method(
             let sub = args
                 .first()
                 .map_or_else(crate::str_storage::PyStr::empty, |&v| arg_pystr(v));
-            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
-            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let start = args.get(1).and_then(|&v| crate::heap::as_i64(v));
+            let end = args.get(2).and_then(|&v| crate::heap::as_i64(v));
             if let Some(char_pos) = ps.find_sub(&sub, start, end) {
-                with_rt_mut(|rt| rt.make_int(char_pos as i64))
+                crate::heap::make_int(char_pos as i64)
             } else if kind == BuiltinMethodKind::StrIndex {
-                with_rt_mut(|rt| rt.raise_msg("ValueError", "substring not found"))
+                crate::heap::raise_msg("ValueError", "substring not found")
             } else {
-                with_rt_mut(|rt| rt.make_int(-1))
+                crate::heap::make_int(-1)
             }
         }
         BuiltinMethodKind::StrRFind | BuiltinMethodKind::StrRIndex => {
@@ -2754,14 +2962,14 @@ pub fn call_builtin_method(
             let sub = args
                 .first()
                 .map_or_else(crate::str_storage::PyStr::empty, |&v| arg_pystr(v));
-            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
-            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let start = args.get(1).and_then(|&v| crate::heap::as_i64(v));
+            let end = args.get(2).and_then(|&v| crate::heap::as_i64(v));
             if let Some(char_pos) = ps.rfind_sub(&sub, start, end) {
-                with_rt_mut(|rt| rt.make_int(char_pos as i64))
+                crate::heap::make_int(char_pos as i64)
             } else if kind == BuiltinMethodKind::StrRIndex {
-                with_rt_mut(|rt| rt.raise_msg("ValueError", "substring not found"))
+                crate::heap::raise_msg("ValueError", "substring not found")
             } else {
-                with_rt_mut(|rt| rt.make_int(-1))
+                crate::heap::make_int(-1)
             }
         }
         BuiltinMethodKind::StrCount => {
@@ -2769,9 +2977,9 @@ pub fn call_builtin_method(
             let sub = args
                 .first()
                 .map_or_else(crate::str_storage::PyStr::empty, |&v| arg_pystr(v));
-            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
-            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
-            with_rt_mut(|rt| rt.make_int(ps.count_sub(&sub, start, end) as i64))
+            let start = args.get(1).and_then(|&v| crate::heap::as_i64(v));
+            let end = args.get(2).and_then(|&v| crate::heap::as_i64(v));
+            crate::heap::make_int(ps.count_sub(&sub, start, end) as i64)
         }
         BuiltinMethodKind::StrIsDigit | BuiltinMethodKind::StrIsDecimal => {
             let s = get_str();
@@ -2896,7 +3104,7 @@ pub fn call_builtin_method(
                     prev_cased = false;
                 }
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrCapitalize => {
             let s = get_str();
@@ -2912,25 +3120,25 @@ pub fn call_builtin_method(
                     }
                 }
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrRemovePrefix => {
             let s = get_str();
             let pfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
             let res = s.strip_prefix(&pfx).unwrap_or(&s).to_owned();
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrRemoveSuffix => {
             let s = get_str();
             let sfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
             let res = s.strip_suffix(&sfx).unwrap_or(&s).to_owned();
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrPartition => {
             let s = get_str();
             let sep = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
             if sep.is_empty() {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                return crate::heap::raise_msg("ValueError", "empty separator");
             }
             let (a, b, c) = match s.find(&sep) {
                 Some(pos) => (
@@ -2940,18 +3148,18 @@ pub fn call_builtin_method(
                 ),
                 None => (s, String::new(), String::new()),
             };
-            with_rt_mut(|rt| {
-                let va = rt.make_str(a);
-                let vb = rt.make_str(b);
-                let vc = rt.make_str(c);
-                rt.alloc(PyObject::Tuple(vec![va, vb, vc]))
-            })
+            {
+                let va = crate::heap::make_str(a);
+                let vb = crate::heap::make_str(b);
+                let vc = crate::heap::make_str(c);
+                crate::heap::alloc(PyObject::Tuple(vec![va, vb, vc]))
+            }
         }
         BuiltinMethodKind::StrRPartition => {
             let s = get_str();
             let sep = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
             if sep.is_empty() {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                return crate::heap::raise_msg("ValueError", "empty separator");
             }
             let (a, b, c) = match s.rfind(&sep) {
                 Some(pos) => (
@@ -2961,18 +3169,20 @@ pub fn call_builtin_method(
                 ),
                 None => (String::new(), String::new(), s),
             };
-            with_rt_mut(|rt| {
-                let va = rt.make_str(a);
-                let vb = rt.make_str(b);
-                let vc = rt.make_str(c);
-                rt.alloc(PyObject::Tuple(vec![va, vb, vc]))
-            })
+            {
+                let va = crate::heap::make_str(a);
+                let vb = crate::heap::make_str(b);
+                let vc = crate::heap::make_str(c);
+                crate::heap::alloc(PyObject::Tuple(vec![va, vb, vc]))
+            }
         }
-        BuiltinMethodKind::StrCenter | BuiltinMethodKind::StrLJust | BuiltinMethodKind::StrRJust => {
+        BuiltinMethodKind::StrCenter
+        | BuiltinMethodKind::StrLJust
+        | BuiltinMethodKind::StrRJust => {
             let ps = get_pystr();
             let width = args
                 .first()
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(|&v| crate::heap::as_i64(v))
                 .unwrap_or(0)
                 .max(0) as usize;
             let fill = match args.get(1) {
@@ -2982,9 +3192,10 @@ pub fn call_builtin_method(
                     match (fc.next(), fc.next()) {
                         (Some(ch), None) => ch,
                         _ => {
-                            return with_rt_mut(|rt| {
-                                rt.raise_msg("TypeError", "The fill character must be exactly one character long")
-                            });
+                            return crate::heap::raise_msg(
+                                "TypeError",
+                                "The fill character must be exactly one character long",
+                            );
                         }
                     }
                 }
@@ -3028,13 +3239,13 @@ pub fn call_builtin_method(
                     out
                 }
             };
-            with_rt_mut(|rt| rt.make_str(res))
+            crate::heap::make_str(res)
         }
         BuiltinMethodKind::StrZFill => {
             let ps = get_pystr();
             let width = args
                 .first()
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(|&v| crate::heap::as_i64(v))
                 .unwrap_or(0)
                 .max(0) as usize;
             let len = ps.char_len();
@@ -3056,7 +3267,7 @@ pub fn call_builtin_method(
                 }
                 out.push_str(s);
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrExpandTabs => {
             let s = get_str();
@@ -3064,7 +3275,7 @@ pub fn call_builtin_method(
                 .first()
                 .copied()
                 .or_else(|| kw.iter().find(|(k, _)| k == "tabsize").map(|(_, v)| *v))
-                .and_then(|v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(crate::heap::as_i64)
                 .unwrap_or(8);
             let mut out = String::with_capacity(s.len());
             let mut col = 0usize;
@@ -3087,16 +3298,16 @@ pub fn call_builtin_method(
                     }
                 }
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::StrTranslate => {
             let Some(&table) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "translate() takes exactly 1 argument"));
+                return crate::heap::raise_msg("TypeError", "translate() takes exactly 1 argument");
             };
             let cps = get_pystr().to_codepoints();
             let mut out_units: Vec<u32> = Vec::with_capacity(cps.len());
             for cp in cps {
-                let kv = with_rt_mut(|rt| rt.make_int(i64::from(cp)));
+                let kv = crate::heap::make_int(i64::from(cp));
                 let mapped = ops::py_getitem(table, kv);
                 if ops::has_exc() {
                     ops::clear_exc();
@@ -3106,27 +3317,26 @@ pub fn call_builtin_method(
                 if mapped.is_none() {
                     continue; // Delete character
                 }
-                let replacement = with_rt(|rt| {
-                    if let Some(n) = rt.as_i64(mapped) {
-                        Some(vec![n as u32])
-                    } else if let Some(mid) = mapped.as_obj()
-                        && let Some(PyObject::Str(ms)) = rt.get(mid)
-                    {
-                        Some(ms.to_codepoints())
-                    } else {
-                        None
-                    }
-                });
+                let replacement = if let Some(n) = crate::heap::as_i64(mapped) {
+                    Some(vec![n as u32])
+                } else if let Some(mid) = mapped.as_obj()
+                    && let Some(PyObject::Str(ms)) = &crate::arena::snap(mid)
+                {
+                    Some(ms.to_codepoints())
+                } else {
+                    None
+                };
                 match replacement {
                     Some(us) => out_units.extend(us),
                     None => {
-                        return with_rt_mut(|rt| {
-                            rt.raise_msg("TypeError", "character mapping must return integer, None or str")
-                        });
+                        return crate::heap::raise_msg(
+                            "TypeError",
+                            "character mapping must return integer, None or str",
+                        );
                     }
                 }
             }
-            with_rt_mut(|rt| rt.make_pystr(crate::str_storage::PyStr::from_codepoints(out_units)))
+            crate::heap::make_pystr(crate::str_storage::PyStr::from_codepoints(out_units))
         }
         BuiltinMethodKind::StrFormat => {
             let tmpl = get_str();
@@ -3134,20 +3344,21 @@ pub fn call_builtin_method(
             if ops::has_exc() {
                 return PyVal::NONE;
             }
-            with_rt_mut(|rt| rt.make_str(formatted))
+            crate::heap::make_str(formatted)
         }
         BuiltinMethodKind::StrFormatMap => {
             let tmpl = get_str();
             let Some(&mapping) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "format_map() takes exactly 1 argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "format_map() takes exactly 1 argument",
+                );
             };
             let formatted = simple_str_format(&tmpl, &[], &[], Some(mapping));
             if ops::has_exc() {
                 return PyVal::NONE;
             }
-            with_rt_mut(|rt| rt.make_str(formatted))
+            crate::heap::make_str(formatted)
         }
         BuiltinMethodKind::StrEncode => {
             let ps = get_pystr();
@@ -3162,7 +3373,7 @@ pub fn call_builtin_method(
                 .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v))
                 .map_or_else(|| "strict".to_owned(), fmt::py_str);
             match crate::codecs::encode_pystr(&ps, &enc, &err) {
-                Some(bs) => with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs))),
+                Some(bs) => crate::heap::alloc(PyObject::Bytes(bs)),
                 None => PyVal::NONE,
             }
         }
@@ -3170,9 +3381,9 @@ pub fn call_builtin_method(
         // ---------------- list methods ----------------
         BuiltinMethodKind::ListAppend => {
             if let Some(&v) = args.first() {
-                with_rt_mut(|rt| {
-                    rt.list_push(rid, v);
-                });
+                {
+                    crate::heap::list_push(rid, v);
+                };
             }
             PyVal::NONE
         }
@@ -3183,14 +3394,14 @@ pub fn call_builtin_method(
             PyVal::NONE
         }
         BuiltinMethodKind::ListPop => {
-            let idx_arg = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v)));
-            let popped = with_rt_mut(|rt| {
-                let len = match rt.get(rid) {
+            let idx_arg = args.first().and_then(|&v| crate::heap::as_i64(v));
+            let popped = (|| {
+                let len = match &crate::arena::snap(rid) {
                     Some(PyObject::List(xs)) => xs.len(),
                     _ => return None,
                 };
                 if len == 0 {
-                    let _ = rt.raise_msg("IndexError", "pop from empty list");
+                    let _ = crate::heap::raise_msg("IndexError", "pop from empty list");
                     return None;
                 }
                 let mut i = idx_arg.unwrap_or(len as i64 - 1);
@@ -3198,12 +3409,12 @@ pub fn call_builtin_method(
                     i += len as i64;
                 }
                 if i >= 0 && (i as usize) < len {
-                    rt.list_remove_at(rid, i as usize)
+                    crate::heap::list_remove_at(rid, i as usize)
                 } else {
-                    let _ = rt.raise_msg("IndexError", "pop index out of range");
+                    let _ = crate::heap::raise_msg("IndexError", "pop index out of range");
                     None
                 }
-            });
+            })();
             if let Some(val) = popped {
                 if let Some(id) = val.as_obj()
                     && has_active_temp_frame()
@@ -3217,47 +3428,56 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::ListInsert => {
             if args.len() >= 2 {
-                let idx = with_rt(|rt| rt.as_i64(args[0])).unwrap_or(0);
+                let idx = crate::heap::as_i64(args[0]).unwrap_or(0);
                 let val = args[1];
-                with_rt_mut(|rt| {
-                    if matches!(rt.get(rid), Some(PyObject::List(_))) {
-                        rt.list_widen_dyn(rid);
-                        rt.inc_ref_val(val);
-                        if let Some(PyObject::List(pl)) = rt.get_mut(rid)
-                            && let crate::list_storage::ListStorage::Dyn(xs) = &mut pl.storage
-                        {
-                            let len = xs.len() as i64;
-                            let pos = if idx < 0 {
-                                (len + idx).max(0) as usize
-                            } else {
-                                (idx as usize).min(xs.len())
-                            };
-                            xs.insert(pos, val);
-                        }
+                let inserted = crate::arena::with_obj_mut(rid, |o| {
+                    let PyObject::List(pl) = o else {
+                        return false;
+                    };
+                    if !matches!(pl.storage, crate::list_storage::ListStorage::Dyn(_)) {
+                        let vals = match pl.try_to_vals_inline() {
+                            Ok(v) => v,
+                            Err(raw) => raw.into_iter().map(crate::heap::make_int).collect(),
+                        };
+                        pl.storage = crate::list_storage::ListStorage::Dyn(vals);
                     }
-                });
+                    if let crate::list_storage::ListStorage::Dyn(xs) = &mut pl.storage {
+                        let len = xs.len() as i64;
+                        let pos = if idx < 0 {
+                            (len + idx).max(0) as usize
+                        } else {
+                            (idx as usize).min(xs.len())
+                        };
+                        xs.insert(pos, val);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if inserted {
+                    crate::arena::inc_ref_val(val);
+                }
             }
             PyVal::NONE
         }
         BuiltinMethodKind::ListRemove => {
             if let Some(&target) = args.first() {
-                let xs = with_rt_mut(|rt| rt.list_to_vals(rid).unwrap_or_default());
+                let xs = crate::heap::list_to_vals(rid).unwrap_or_default();
                 if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
-                    let removed = with_rt_mut(|rt| rt.list_remove_at(rid, pos));
+                    let removed = crate::heap::list_remove_at(rid, pos);
                     if let Some(old) = removed {
                         dec_ref(old);
                     }
                 } else {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("ValueError", "list.remove(x): x not in list")
-                    });
+                    return crate::heap::raise_msg("ValueError", "list.remove(x): x not in list");
                 }
             }
             PyVal::NONE
         }
         BuiltinMethodKind::ListReverse => {
-            with_rt_mut(|rt| {
-                if let Some(PyObject::List(xs)) = rt.get_mut(rid) {
+            let _ = crate::arena::with_obj_mut(rid, |o| {
+                if let PyObject::List(xs) = o {
                     xs.reverse();
                 }
             });
@@ -3269,11 +3489,11 @@ pub fn call_builtin_method(
                 .iter()
                 .find(|(k, _)| k == "reverse")
                 .is_some_and(|(_, v)| ops::py_truthy(*v));
-            let xs = with_rt_mut(|rt| rt.list_to_vals(rid).unwrap_or_default());
+            let xs = crate::heap::list_to_vals(rid).unwrap_or_default();
             let sorted = sort_py_items(xs, key_fn, reverse);
             if !ops::has_exc() {
-                with_rt_mut(|rt| {
-                    if let Some(PyObject::List(list)) = rt.get_mut(rid) {
+                let _ = crate::arena::with_obj_mut(rid, |o| {
+                    if let PyObject::List(list) = o {
                         *list = crate::list_storage::PyList::from_vals(sorted);
                     }
                 });
@@ -3281,15 +3501,16 @@ pub fn call_builtin_method(
             PyVal::NONE
         }
         BuiltinMethodKind::ListCopy => {
-            let cloned = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::List(xs)) => xs.clone(),
+            let cloned = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::List(xs) => xs.clone(),
                 _ => crate::list_storage::PyList::new(),
-            });
-            with_rt_mut(|rt| rt.alloc_pylist(cloned))
+            }))
+            .unwrap_or(crate::list_storage::PyList::new());
+            crate::heap::alloc_pylist(cloned)
         }
         BuiltinMethodKind::ListClear => {
-            let old_ids: Vec<_> = with_rt_mut(|rt| {
-                if let Some(PyObject::List(pl)) = rt.get_mut(rid) {
+            let old_ids: Vec<_> = crate::arena::with_obj_mut(rid, |o| {
+                if let PyObject::List(pl) = o {
                     let ids = match &mut pl.storage {
                         crate::list_storage::ListStorage::Dyn(xs) => {
                             xs.drain(..).filter_map(PyVal::as_obj).collect()
@@ -3301,7 +3522,8 @@ pub fn call_builtin_method(
                 } else {
                     Vec::new()
                 }
-            });
+            })
+            .unwrap_or_default();
             if !old_ids.is_empty() {
                 dec_ref_many(old_ids);
             }
@@ -3309,44 +3531,44 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::ListIndex | BuiltinMethodKind::TupleIndex => {
             let Some(&target) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "index() requires 1 arg"));
+                return crate::heap::raise_msg("TypeError", "index() requires 1 arg");
             };
-            let xs = with_rt_mut(|rt| {
-                if matches!(rt.get(rid), Some(PyObject::List(_))) {
-                    rt.list_to_vals(rid).unwrap_or_default()
-                } else if let Some(PyObject::Tuple(t)) = rt.get(rid) {
-                    t.clone()
-                } else {
-                    Vec::new()
-                }
-            });
-            if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
-                with_rt_mut(|rt| rt.make_int(pos as i64))
+            let xs = if crate::arena::with_obj(rid, |o| matches!(o, PyObject::List(_)))
+                .unwrap_or(false)
+            {
+                crate::heap::list_to_vals(rid).unwrap_or_default()
+            } else if let Some(PyObject::Tuple(t)) = &crate::arena::snap(rid) {
+                t.clone()
             } else {
-                with_rt_mut(|rt| rt.raise_msg("ValueError", "value not in sequence"))
+                Vec::new()
+            };
+            if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
+                crate::heap::make_int(pos as i64)
+            } else {
+                crate::heap::raise_msg("ValueError", "value not in sequence")
             }
         }
         BuiltinMethodKind::ListCount | BuiltinMethodKind::TupleCount => {
             let Some(&target) = args.first() else {
-                return with_rt_mut(|rt| rt.make_int(0));
+                return crate::heap::make_int(0);
             };
-            let xs = with_rt_mut(|rt| {
-                if matches!(rt.get(rid), Some(PyObject::List(_))) {
-                    rt.list_to_vals(rid).unwrap_or_default()
-                } else if let Some(PyObject::Tuple(t)) = rt.get(rid) {
-                    t.clone()
-                } else {
-                    Vec::new()
-                }
-            });
+            let xs = if crate::arena::with_obj(rid, |o| matches!(o, PyObject::List(_)))
+                .unwrap_or(false)
+            {
+                crate::heap::list_to_vals(rid).unwrap_or_default()
+            } else if let Some(PyObject::Tuple(t)) = &crate::arena::snap(rid) {
+                t.clone()
+            } else {
+                Vec::new()
+            };
             let c = xs.iter().filter(|&&x| ops::py_eq(x, target)).count() as i64;
-            with_rt_mut(|rt| rt.make_int(c))
+            crate::heap::make_int(c)
         }
 
         // ---------------- dict methods ----------------
         BuiltinMethodKind::DictGet => {
             let Some(&key) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "get expected at least 1 argument"));
+                return crate::heap::raise_msg("TypeError", "get expected at least 1 argument");
             };
             let default = args.get(1).copied().unwrap_or(PyVal::NONE);
             match dict_storage::dict_get(rid, key) {
@@ -3355,27 +3577,21 @@ pub fn call_builtin_method(
                 Err(_) => PyVal::NONE,
             }
         }
-        BuiltinMethodKind::DictKeys => with_rt_mut(|rt| {
-            rt.alloc(PyObject::DictView {
-                dict_id: rid,
-                kind: DictViewKind::Keys,
-            })
+        BuiltinMethodKind::DictKeys => crate::heap::alloc(PyObject::DictView {
+            dict_id: rid,
+            kind: DictViewKind::Keys,
         }),
-        BuiltinMethodKind::DictValues => with_rt_mut(|rt| {
-            rt.alloc(PyObject::DictView {
-                dict_id: rid,
-                kind: DictViewKind::Values,
-            })
+        BuiltinMethodKind::DictValues => crate::heap::alloc(PyObject::DictView {
+            dict_id: rid,
+            kind: DictViewKind::Values,
         }),
-        BuiltinMethodKind::DictItems => with_rt_mut(|rt| {
-            rt.alloc(PyObject::DictView {
-                dict_id: rid,
-                kind: DictViewKind::Items,
-            })
+        BuiltinMethodKind::DictItems => crate::heap::alloc(PyObject::DictView {
+            dict_id: rid,
+            kind: DictViewKind::Items,
         }),
         BuiltinMethodKind::DictPop => {
             let Some(&key) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "pop expected at least 1 arg"));
+                return crate::heap::raise_msg("TypeError", "pop expected at least 1 arg");
             };
             match dict_storage::dict_remove(rid, key) {
                 Ok(Some(rv)) => {
@@ -3391,23 +3607,25 @@ pub fn call_builtin_method(
                         def
                     } else {
                         let ks = fmt::py_repr(key);
-                        with_rt_mut(|rt| rt.raise_msg("KeyError", ks))
+                        crate::heap::raise_msg("KeyError", ks)
                     }
                 }
                 Err(_) => PyVal::NONE,
             }
         }
         BuiltinMethodKind::DictPopItem => {
-            let popped = with_rt_mut(|rt| {
-                if let Some(PyObject::Dict(d)) = rt.get_mut(rid)
-                    && let Some((k, v)) = d.popitem()
-                {
-                    let tup = rt.alloc(PyObject::Tuple(vec![k, v]));
-                    return Some((tup, k, v));
-                }
-                let _ = rt.raise_msg("KeyError", "popitem(): dictionary is empty");
+            let kv = crate::arena::with_obj_mut(rid, |o| match o {
+                PyObject::Dict(d) => d.popitem(),
+                _ => None,
+            })
+            .flatten();
+            let popped = if let Some((k, v)) = kv {
+                let tup = crate::heap::alloc(PyObject::Tuple(vec![k, v]));
+                Some((tup, k, v))
+            } else {
+                crate::heap::raise_msg("KeyError", "popitem(): dictionary is empty");
                 None
-            });
+            };
             if let Some((tup, k, v)) = popped {
                 // `rt.alloc(Tuple)` incremented refs for `k` and `v`; release the dict's transferred refs.
                 dec_ref(k);
@@ -3425,16 +3643,17 @@ pub fn call_builtin_method(
                 }
             }
             for (k, v) in kw {
-                let ks = with_rt_mut(|rt| rt.make_str(k.clone()));
+                let ks = crate::heap::make_str(k.clone());
                 ops::py_dict_set(recv, ks, *v);
             }
             PyVal::NONE
         }
         BuiltinMethodKind::DictSetDefault => {
             let Some(&key) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "setdefault expected at least 1 argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "setdefault expected at least 1 argument",
+                );
             };
             let default = args.get(1).copied().unwrap_or(PyVal::NONE);
             match dict_storage::dict_get(rid, key) {
@@ -3450,15 +3669,16 @@ pub fn call_builtin_method(
             }
         }
         BuiltinMethodKind::DictCopy => {
-            let copied = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(d)) => d.clone(),
+            let copied = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Dict(d) => d.clone(),
                 _ => PyDict::new(),
-            });
-            with_rt_mut(|rt| rt.alloc(PyObject::Dict(copied)))
+            }))
+            .unwrap_or(PyDict::new());
+            crate::heap::alloc(PyObject::Dict(copied))
         }
         BuiltinMethodKind::DictClear => {
-            let old_ids: Vec<_> = with_rt_mut(|rt| {
-                if let Some(PyObject::Dict(d)) = rt.get_mut(rid) {
+            let old_ids: Vec<_> = crate::arena::with_obj_mut(rid, |o| {
+                if let PyObject::Dict(d) = o {
                     d.clear()
                         .into_iter()
                         .flat_map(|(k, v)| [k.as_obj(), v.as_obj()])
@@ -3467,7 +3687,8 @@ pub fn call_builtin_method(
                 } else {
                     Vec::new()
                 }
-            });
+            })
+            .unwrap_or_default();
             if !old_ids.is_empty() {
                 dec_ref_many(old_ids);
             }
@@ -3475,9 +3696,10 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::DictViewIsDisjoint => {
             let Some(&other) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "isdisjoint() takes exactly one argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "isdisjoint() takes exactly one argument",
+                );
             };
             let Some(sid) = dict_storage::materialize_as_set(recv) else {
                 return PyVal::NONE;
@@ -3499,7 +3721,7 @@ pub fn call_builtin_method(
                     Ok(false) => {
                         if kind == BuiltinMethodKind::SetRemove {
                             let ks = fmt::py_repr(target);
-                            return with_rt_mut(|rt| rt.raise_msg("KeyError", ks));
+                            return crate::heap::raise_msg("KeyError", ks);
                         }
                     }
                     Err(_) => {}
@@ -3508,15 +3730,14 @@ pub fn call_builtin_method(
             PyVal::NONE
         }
         BuiltinMethodKind::SetPop => {
-            let popped = with_rt_mut(|rt| {
-                if let Some(PyObject::Set(s)) = rt.get_mut(rid)
-                    && let Some(v) = s.pop()
-                {
-                    return Some(v);
-                }
-                let _ = rt.raise_msg("KeyError", "pop from an empty set");
-                None
-            });
+            let popped = crate::arena::with_obj_mut(rid, |o| match o {
+                PyObject::Set(s) => s.pop(),
+                _ => None,
+            })
+            .flatten();
+            if popped.is_none() {
+                crate::heap::raise_msg("KeyError", "pop from an empty set");
+            }
             if let Some(v) = popped {
                 if let Some(id) = v.as_obj()
                     && has_active_temp_frame()
@@ -3538,11 +3759,12 @@ pub fn call_builtin_method(
             PyVal::NONE
         }
         BuiltinMethodKind::SetUnion => {
-            let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(s)) => s.clone(),
+            let base = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Set(s) => s.clone(),
                 _ => PySet::new(),
-            });
-            let out = with_rt_mut(|rt| rt.alloc(PyObject::Set(base)));
+            }))
+            .unwrap_or(PySet::new());
+            let out = crate::heap::alloc(PyObject::Set(base));
             for &a in args {
                 ops::py_set_update(out, a);
                 if ops::has_exc() {
@@ -3553,12 +3775,13 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetIntersection => {
             let mut cur_id = rid;
-            let mut cur_val = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(s)) => Some(s.clone()),
+            let mut cur_val = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Set(s) => Some(s.clone()),
                 _ => None,
-            })
-            .map(|s| with_rt_mut(|rt| rt.alloc(PyObject::Set(s))))
-            .unwrap_or_else(|| with_rt_mut(|rt| rt.make_set_empty()));
+            }))
+            .flatten()
+            .map(|s| crate::heap::alloc(PyObject::Set(s)))
+            .unwrap_or_else(crate::heap::make_set_empty);
             if let Some(id) = cur_val.as_obj() {
                 cur_id = id;
             }
@@ -3578,12 +3801,13 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetDifference => {
             let mut cur_id = rid;
-            let mut cur_val = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(s)) => Some(s.clone()),
+            let mut cur_val = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Set(s) => Some(s.clone()),
                 _ => None,
-            })
-            .map(|s| with_rt_mut(|rt| rt.alloc(PyObject::Set(s))))
-            .unwrap_or_else(|| with_rt_mut(|rt| rt.make_set_empty()));
+            }))
+            .flatten()
+            .map(|s| crate::heap::alloc(PyObject::Set(s)))
+            .unwrap_or_else(crate::heap::make_set_empty);
             if let Some(id) = cur_val.as_obj() {
                 cur_id = id;
             }
@@ -3603,9 +3827,10 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetSymmetricDifference => {
             let Some(&a) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "symmetric_difference() takes exactly one argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "symmetric_difference() takes exactly one argument",
+                );
             };
             let Some(oid) = dict_storage::materialize_as_set(a) else {
                 return PyVal::NONE;
@@ -3614,9 +3839,10 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetIsSubset => {
             let Some(&a) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "issubset() takes exactly one argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "issubset() takes exactly one argument",
+                );
             };
             let Some(oid) = dict_storage::materialize_as_set(a) else {
                 return PyVal::NONE;
@@ -3625,9 +3851,10 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetIsSuperset => {
             let Some(&a) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "issuperset() takes exactly one argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "issuperset() takes exactly one argument",
+                );
             };
             let Some(oid) = dict_storage::materialize_as_set(a) else {
                 return PyVal::NONE;
@@ -3636,27 +3863,30 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetIsDisjoint => {
             let Some(&a) = args.first() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "isdisjoint() takes exactly one argument")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "isdisjoint() takes exactly one argument",
+                );
             };
             PyVal::from_bool(dict_storage::set_isdisjoint_iter(rid, a))
         }
         BuiltinMethodKind::SetCopy => {
-            let copied = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(s)) => s.clone(),
+            let copied = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Set(s) => s.clone(),
                 _ => PySet::new(),
-            });
-            with_rt_mut(|rt| rt.alloc(PyObject::Set(copied)))
+            }))
+            .unwrap_or(PySet::new());
+            crate::heap::alloc(PyObject::Set(copied))
         }
         BuiltinMethodKind::SetClear => {
-            let old_ids: Vec<_> = with_rt_mut(|rt| {
-                if let Some(PyObject::Set(s)) = rt.get_mut(rid) {
+            let old_ids: Vec<_> = crate::arena::with_obj_mut(rid, |o| {
+                if let PyObject::Set(s) = o {
                     s.clear().into_iter().filter_map(PyVal::as_obj).collect()
                 } else {
                     Vec::new()
                 }
-            });
+            })
+            .unwrap_or_default();
             if !old_ids.is_empty() {
                 dec_ref_many(old_ids);
             }
@@ -3665,10 +3895,11 @@ pub fn call_builtin_method(
 
         // ---------------- bytes methods ----------------
         BuiltinMethodKind::BytesDecode => {
-            let bs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             let enc = args
                 .first()
                 .copied()
@@ -3680,19 +3911,20 @@ pub fn call_builtin_method(
                 .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v))
                 .map_or_else(|| "strict".to_owned(), fmt::py_str);
             match crate::codecs::decode_bytes(&bs, &enc, &err) {
-                Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+                Some(ps) => crate::heap::make_pystr(ps),
                 None => PyVal::NONE,
             }
         }
         BuiltinMethodKind::BytesHex => {
-            let bs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             let sep = args.first().map(|&v| fmt::py_str(v));
             let bps = args
                 .get(1)
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(|&v| crate::heap::as_i64(v))
                 .unwrap_or(1);
             let mut out = String::with_capacity(bs.len() * 2 + bs.len());
             let step = bps.unsigned_abs().max(1) as usize;
@@ -3714,37 +3946,41 @@ pub fn call_builtin_method(
                 out.push(HEX[(b >> 4) as usize] as char);
                 out.push(HEX[(b & 0x0f) as usize] as char);
             }
-            with_rt_mut(|rt| rt.make_str(out))
+            crate::heap::make_str(out)
         }
         BuiltinMethodKind::BytesUpper => {
-            let mut bs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let mut bs = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             bs.make_ascii_uppercase();
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
+            crate::heap::alloc(PyObject::Bytes(bs))
         }
         BuiltinMethodKind::BytesLower => {
-            let mut bs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let mut bs = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             bs.make_ascii_lowercase();
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
+            crate::heap::alloc(PyObject::Bytes(bs))
         }
         BuiltinMethodKind::BytesStrip
         | BuiltinMethodKind::BytesLStrip
         | BuiltinMethodKind::BytesRStrip => {
-            let bs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             let chars: Option<Vec<u8>> = args.first().filter(|v| !v.is_none()).and_then(|&v| {
-                with_rt(|rt| {
-                    v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                v.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Bytes(b) => Some(b.clone()),
                         _ => None,
-                    })
+                    }))
+                    .flatten()
                 })
             });
             let is_match = |b: u8| match &chars {
@@ -3769,36 +4005,39 @@ pub fn call_builtin_method(
                     hi -= 1;
                 }
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs[lo..hi].to_vec())))
+            crate::heap::alloc(PyObject::Bytes(bs[lo..hi].to_vec()))
         }
         BuiltinMethodKind::BytesSplit | BuiltinMethodKind::BytesRSplit => {
-            let bs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             let maxsplit = args
                 .get(1)
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .and_then(|&v| crate::heap::as_i64(v))
                 .unwrap_or(-1);
             let sep: Option<Vec<u8>> = args.first().filter(|v| !v.is_none()).and_then(|&v| {
-                with_rt(|rt| {
-                    v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                v.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Bytes(b) => Some(b.clone()),
                         _ => None,
-                    })
+                    }))
+                    .flatten()
                 })
             });
             let mut parts: Vec<Vec<u8>> = Vec::new();
             match sep {
                 Some(sp) => {
                     if sp.is_empty() {
-                        return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                        return crate::heap::raise_msg("ValueError", "empty separator");
                     }
                     if kind == BuiltinMethodKind::BytesSplit {
                         let mut cur = bs.as_slice();
                         let mut splits = 0i64;
                         while maxsplit < 0 || splits < maxsplit {
-                            if let Some(pos) = cur.windows(sp.len()).position(|w| w == sp.as_slice())
+                            if let Some(pos) =
+                                cur.windows(sp.len()).position(|w| w == sp.as_slice())
                             {
                                 parts.push(cur[..pos].to_vec());
                                 cur = &cur[pos + sp.len()..];
@@ -3843,21 +4082,22 @@ pub fn call_builtin_method(
                     }
                 }
             }
-            with_rt_mut(|rt| {
+            {
                 let vals: Vec<PyVal> = parts
                     .into_iter()
-                    .map(|p| rt.alloc(PyObject::Bytes(p)))
+                    .map(|p| crate::heap::alloc(PyObject::Bytes(p)))
                     .collect();
-                rt.make_list(vals)
-            })
+                crate::heap::make_list(vals)
+            }
         }
         BuiltinMethodKind::BytesJoin => {
-            let sep = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Bytes(b)) => b.clone(),
+            let sep = (crate::arena::with_obj(rid, |__o| match __o {
+                PyObject::Bytes(b) => b.clone(),
                 _ => Vec::new(),
-            });
+            }))
+            .unwrap_or(Vec::new());
             let Some(&iter_v) = args.first() else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "join() requires an iterable"));
+                return crate::heap::raise_msg("TypeError", "join() requires an iterable");
             };
             let items = ops::collect_iterable(iter_v);
             if ops::has_exc() {
@@ -3868,49 +4108,61 @@ pub fn call_builtin_method(
                 if idx > 0 {
                     out.extend_from_slice(&sep);
                 }
-                let maybe_b = with_rt(|rt| {
-                    item.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                let maybe_b = item.as_obj().and_then(|id| {
+                    (crate::arena::with_obj(id, |__o| match __o {
+                        PyObject::Bytes(b) => Some(b.clone()),
                         _ => None,
-                    })
+                    }))
+                    .flatten()
                 });
                 match maybe_b {
                     Some(b) => out.extend_from_slice(&b),
                     None => {
-                        return with_rt_mut(|rt| {
-                            rt.raise_msg("TypeError", "sequence item: expected a bytes-like object")
-                        });
+                        return crate::heap::raise_msg(
+                            "TypeError",
+                            "sequence item: expected a bytes-like object",
+                        );
                     }
                 }
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+            crate::heap::alloc(PyObject::Bytes(out))
         }
         BuiltinMethodKind::BytesReplace => {
             if args.len() < 2 {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "replace() requires 2 args"));
+                return crate::heap::raise_msg("TypeError", "replace() requires 2 args");
             }
-            let (bs, old, new, count) = with_rt(|rt| {
-                let bs = match rt.get(rid) {
-                    Some(PyObject::Bytes(b)) => b.clone(),
+            let (bs, old, new, count) = {
+                let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                    PyObject::Bytes(b) => b.clone(),
                     _ => Vec::new(),
-                };
+                }))
+                .unwrap_or(Vec::new());
                 let old = args[0]
                     .as_obj()
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Bytes(b) => Some(b.clone()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
                 let new = args[1]
                     .as_obj()
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Bytes(b) => Some(b.clone()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
-                let cnt = args.get(2).and_then(|&v| rt.as_i64(v)).unwrap_or(-1);
+                let cnt = args
+                    .get(2)
+                    .and_then(|&v| crate::heap::as_i64(v))
+                    .unwrap_or(-1);
                 (bs, old, new, cnt)
-            });
+            };
             let mut out = Vec::with_capacity(bs.len());
             if old.is_empty() {
                 let mut done = 0i64;
@@ -3939,24 +4191,28 @@ pub fn call_builtin_method(
                 }
                 out.extend_from_slice(cur);
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+            crate::heap::alloc(PyObject::Bytes(out))
         }
         BuiltinMethodKind::BytesStartsWith | BuiltinMethodKind::BytesEndsWith => {
-            let (bs, pat) = with_rt(|rt| {
-                let bs = match rt.get(rid) {
-                    Some(PyObject::Bytes(b)) => b.clone(),
+            let (bs, pat) = {
+                let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                    PyObject::Bytes(b) => b.clone(),
                     _ => Vec::new(),
-                };
+                }))
+                .unwrap_or(Vec::new());
                 let pat = args
                     .first()
                     .and_then(|&v| v.as_obj())
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Bytes(b) => Some(b.clone()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
                 (bs, pat)
-            });
+            };
             let ok = if kind == BuiltinMethodKind::BytesStartsWith {
                 bs.starts_with(&pat)
             } else {
@@ -3968,27 +4224,31 @@ pub fn call_builtin_method(
         | BuiltinMethodKind::BytesRFind
         | BuiltinMethodKind::BytesIndex
         | BuiltinMethodKind::BytesCount => {
-            let (bs, sub) = with_rt(|rt| {
-                let bs = match rt.get(rid) {
-                    Some(PyObject::Bytes(b)) => b.clone(),
+            let (bs, sub) = {
+                let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                    PyObject::Bytes(b) => b.clone(),
                     _ => Vec::new(),
-                };
+                }))
+                .unwrap_or(Vec::new());
                 let sub = args
                     .first()
                     .and_then(|&v| {
-                        if let Some(n) = rt.as_i64(v)
+                        if let Some(n) = crate::heap::as_i64(v)
                             && (0..=255).contains(&n)
                         {
                             return Some(vec![n as u8]);
                         }
-                        v.as_obj().and_then(|id| match rt.get(id) {
-                            Some(PyObject::Bytes(b)) => Some(b.clone()),
-                            _ => None,
+                        v.as_obj().and_then(|id| {
+                            (crate::arena::with_obj(id, |__o| match __o {
+                                PyObject::Bytes(b) => Some(b.clone()),
+                                _ => None,
+                            }))
+                            .flatten()
                         })
                     })
                     .unwrap_or_default();
                 (bs, sub)
-            });
+            };
             if kind == BuiltinMethodKind::BytesCount {
                 let cnt = if sub.is_empty() {
                     bs.len() + 1
@@ -4005,7 +4265,7 @@ pub fn call_builtin_method(
                     }
                     c
                 };
-                return with_rt_mut(|rt| rt.make_int(cnt as i64));
+                return crate::heap::make_int(cnt as i64);
             }
             let found = if sub.is_empty() {
                 Some(if kind == BuiltinMethodKind::BytesRFind {
@@ -4019,54 +4279,62 @@ pub fn call_builtin_method(
                 bs.windows(sub.len()).position(|w| w == sub.as_slice())
             };
             match found {
-                Some(pos) => with_rt_mut(|rt| rt.make_int(pos as i64)),
+                Some(pos) => crate::heap::make_int(pos as i64),
                 None if kind == BuiltinMethodKind::BytesIndex => {
-                    with_rt_mut(|rt| rt.raise_msg("ValueError", "subsection not found"))
+                    crate::heap::raise_msg("ValueError", "subsection not found")
                 }
-                None => with_rt_mut(|rt| rt.make_int(-1)),
+                None => crate::heap::make_int(-1),
             }
         }
         BuiltinMethodKind::BytesRemovePrefix | BuiltinMethodKind::BytesRemoveSuffix => {
-            let (bs, pat) = with_rt(|rt| {
-                let bs = match rt.get(rid) {
-                    Some(PyObject::Bytes(b)) => b.clone(),
+            let (bs, pat) = {
+                let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                    PyObject::Bytes(b) => b.clone(),
                     _ => Vec::new(),
-                };
+                }))
+                .unwrap_or(Vec::new());
                 let pat = args
                     .first()
                     .and_then(|&v| v.as_obj())
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Bytes(b) => Some(b.clone()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
                 (bs, pat)
-            });
+            };
             let out = if kind == BuiltinMethodKind::BytesRemovePrefix {
                 bs.strip_prefix(pat.as_slice()).unwrap_or(&bs).to_vec()
             } else {
                 bs.strip_suffix(pat.as_slice()).unwrap_or(&bs).to_vec()
             };
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+            crate::heap::alloc(PyObject::Bytes(out))
         }
         BuiltinMethodKind::BytesPartition | BuiltinMethodKind::BytesRPartition => {
-            let (bs, sep) = with_rt(|rt| {
-                let bs = match rt.get(rid) {
-                    Some(PyObject::Bytes(b)) => b.clone(),
+            let (bs, sep) = {
+                let bs = (crate::arena::with_obj(rid, |__o| match __o {
+                    PyObject::Bytes(b) => b.clone(),
                     _ => Vec::new(),
-                };
+                }))
+                .unwrap_or(Vec::new());
                 let sep = args
                     .first()
                     .and_then(|&v| v.as_obj())
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Bytes(b)) => Some(b.clone()),
-                        _ => None,
+                    .and_then(|id| {
+                        (crate::arena::with_obj(id, |__o| match __o {
+                            PyObject::Bytes(b) => Some(b.clone()),
+                            _ => None,
+                        }))
+                        .flatten()
                     })
                     .unwrap_or_default();
                 (bs, sep)
-            });
+            };
             if sep.is_empty() {
-                return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                return crate::heap::raise_msg("ValueError", "empty separator");
             }
             let pos = if kind == BuiltinMethodKind::BytesPartition {
                 bs.windows(sep.len()).position(|w| w == sep.as_slice())
@@ -4078,12 +4346,12 @@ pub fn call_builtin_method(
                 None if kind == BuiltinMethodKind::BytesPartition => (bs, Vec::new(), Vec::new()),
                 None => (Vec::new(), Vec::new(), bs),
             };
-            with_rt_mut(|rt| {
-                let va = rt.alloc(PyObject::Bytes(a));
-                let vb = rt.alloc(PyObject::Bytes(b));
-                let vc = rt.alloc(PyObject::Bytes(c));
-                rt.alloc(PyObject::Tuple(vec![va, vb, vc]))
-            })
+            {
+                let va = crate::heap::alloc(PyObject::Bytes(a));
+                let vb = crate::heap::alloc(PyObject::Bytes(b));
+                let vc = crate::heap::alloc(PyObject::Bytes(c));
+                crate::heap::alloc(PyObject::Tuple(vec![va, vb, vc]))
+            }
         }
 
         // ---------------- Phase 6: threading & queue methods ----------------
@@ -4113,7 +4381,7 @@ pub fn call_builtin_method(
                 .copied()
                 .or_else(|| kw.iter().find(|(k, _)| k == "timeout").map(|(_, v)| *v))
                 .filter(|v| !v.is_none())
-                .and_then(|v| with_rt(|rt| rt.as_f64(v)));
+                .and_then(crate::heap::as_f64);
             threading::event_wait(rid, timeout)
         }
         BuiltinMethodKind::QueuePut => {
@@ -4136,29 +4404,31 @@ pub fn call_builtin_method(
         | BuiltinMethodKind::PropSetter
         | BuiltinMethodKind::PropDeleter => {
             let new_fn = args.first().copied().filter(|v| !v.is_none());
-            with_rt_mut(|rt| {
-                let (mut fget, mut fset, mut fdel, doc) = match rt.get(rid) {
-                    Some(PyObject::Property {
-                        fget,
-                        fset,
-                        fdel,
-                        doc,
-                    }) => (*fget, *fset, *fdel, *doc),
-                    _ => (None, None, None, None),
-                };
+            {
+                let (mut fget, mut fset, mut fdel, doc) =
+                    (crate::arena::with_obj(rid, |__o| match __o {
+                        PyObject::Property {
+                            fget,
+                            fset,
+                            fdel,
+                            doc,
+                        } => (*fget, *fset, *fdel, *doc),
+                        _ => (None, None, None, None),
+                    }))
+                    .unwrap_or((None, None, None, None));
                 match kind {
                     BuiltinMethodKind::PropGetter => fget = new_fn,
                     BuiltinMethodKind::PropSetter => fset = new_fn,
                     BuiltinMethodKind::PropDeleter => fdel = new_fn,
                     _ => {}
                 }
-                rt.alloc(PyObject::Property {
+                crate::heap::alloc(PyObject::Property {
                     fget,
                     fset,
                     fdel,
                     doc,
                 })
-            })
+            }
         }
 
         // ---------------- Phase 8: generators, coroutines, ExceptionGroup, asyncio, contextvars ----------------
@@ -4171,7 +4441,9 @@ pub fn call_builtin_method(
         BuiltinMethodKind::GenIter | BuiltinMethodKind::AsyncGenAiter => PyVal::from_obj(rid),
         BuiltinMethodKind::GenNext => coro::gen_send(PyVal::from_obj(rid), PyVal::NONE),
         BuiltinMethodKind::AsyncGenAnext => coro::async_gen_anext(PyVal::from_obj(rid)),
-        BuiltinMethodKind::ExcGroupSplit => coro::exc_group_method_split(PyVal::from_obj(rid), args),
+        BuiltinMethodKind::ExcGroupSplit => {
+            coro::exc_group_method_split(PyVal::from_obj(rid), args)
+        }
         BuiltinMethodKind::ExcGroupSubgroup => {
             coro::exc_group_method_subgroup(PyVal::from_obj(rid), args)
         }
@@ -4218,7 +4490,7 @@ fn simple_str_format(
                 j += 1;
             }
             if depth != 0 {
-                with_rt_mut(|rt| rt.raise_msg("ValueError", "Single '{' encountered in format string"));
+                crate::heap::raise_msg("ValueError", "Single '{' encountered in format string");
                 return String::new();
             }
             let field: String = chars[i + 1..j].iter().collect();
@@ -4246,7 +4518,7 @@ fn simple_str_format(
             } else if let Ok(idx) = base_name.parse::<usize>() {
                 args.get(idx).copied().unwrap_or(PyVal::NONE)
             } else if let Some(map_v) = mapping {
-                let kv = with_rt_mut(|rt| rt.make_str(base_name));
+                let kv = crate::heap::make_str(base_name);
                 let fetched = ops::py_getitem(map_v, kv);
                 if ops::has_exc() {
                     return String::new();
@@ -4255,7 +4527,7 @@ fn simple_str_format(
             } else if let Some((_, v)) = kw.iter().find(|(k, _)| k == base_name) {
                 *v
             } else {
-                with_rt_mut(|rt| rt.raise_msg("KeyError", format!("'{base_name}'")));
+                crate::heap::raise_msg("KeyError", format!("'{base_name}'"));
                 return String::new();
             };
 
@@ -4276,9 +4548,9 @@ fn simple_str_format(
                     };
                     let key_s = &after_lb[..rb];
                     let kv = if let Ok(n) = key_s.parse::<i64>() {
-                        with_rt_mut(|rt| rt.make_int(n))
+                        crate::heap::make_int(n)
                     } else {
-                        with_rt_mut(|rt| rt.make_str(key_s))
+                        crate::heap::make_str(key_s)
                     };
                     val = ops::py_getitem(val, kv);
                     if ops::has_exc() {
@@ -4300,7 +4572,7 @@ fn simple_str_format(
                 if ops::has_exc() {
                     return String::new();
                 }
-                val = with_rt_mut(|rt| rt.make_str(converted));
+                val = crate::heap::make_str(converted);
             }
 
             // Recursively resolve nested `{...}` inside `raw_spec` if present.

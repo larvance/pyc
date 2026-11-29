@@ -14,7 +14,9 @@ use gimli::write::{
     Relocation, RelocationTarget, Sections,
 };
 use gimli::{Encoding, Format, LineEncoding, RunTimeEndian, SectionId};
-use object::write::{Relocation as ObjRelocation, SectionId as ObjSectionId, SymbolId as ObjSymbolId};
+use object::write::{
+    Relocation as ObjRelocation, SectionId as ObjSectionId, SymbolId as ObjSymbolId,
+};
 use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use rustc_hash::FxHashMap;
 
@@ -158,7 +160,10 @@ pub fn emit_dwarf_sections(
                 gimli::DW_AT_high_pc,
                 AttributeValue::Udata(u64::from(rec.code_size)),
             );
-            sub.set(gimli::DW_AT_decl_file, AttributeValue::FileIndex(Some(file_id)));
+            sub.set(
+                gimli::DW_AT_decl_file,
+                AttributeValue::FileIndex(Some(file_id)),
+            );
             sub.set(
                 gimli::DW_AT_decl_line,
                 AttributeValue::Udata(u64::from(rec.decl_line.max(1))),

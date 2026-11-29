@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -643,37 +643,6 @@ pub enum PyObject {
     },
 }
 
-/// Per-object pinned slab header supporting PEP 703-style biased reference counting,
-/// trial-deletion cycle GC, weak references, and Phase 13 Object Shapes.
-#[derive(Clone, Debug)]
-pub struct ObjHeader {
-    pub owner_tid: u32,
-    pub ref_local: u32,
-    pub ref_shared: i64,
-    pub gc_refs: i64,
-    pub gc_tracked: bool,
-    pub immortal: bool,
-    pub finalizing: bool,
-    pub shape_id: u32,
-    pub alloc_seq: u64,
-    pub weakrefs: Vec<ObjId>,
-}
-
-impl ObjHeader {
-    #[inline]
-    pub fn total_rc(&self) -> i64 {
-        i64::from(self.ref_local) + self.ref_shared
-    }
-}
-
-/// Single pinned slot in [`RuntimeState::slots`].
-#[derive(Clone, Debug)]
-pub struct HeapSlot {
-    pub alive: bool,
-    pub header: ObjHeader,
-    pub obj: Option<PyObject>,
-}
-
 /// Visits every child [`PyVal`] owned by `obj` (single source of truth for RC and cycle GC!).
 pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
     match obj {
@@ -909,10 +878,9 @@ pub const fn is_gc_tracked(obj: &PyObject) -> bool {
     )
 }
 
-/// Shared process-wide runtime state (protected by a lightweight `Mutex`).
+/// Shared process-wide runtime metadata (protected by a concurrent `RwLock`).
+/// All live heap objects live in the lock-free 256-shard [`crate::arena`].
 pub struct RuntimeState {
-    pub slots: Vec<HeapSlot>,
-    pub free_list: Vec<u32>,
     pub globals: FxHashMap<String, PyVal>,
     pub builtins: FxHashMap<String, PyVal>,
     pub exc_classes: FxHashMap<String, PyVal>,
@@ -924,18 +892,6 @@ pub struct RuntimeState {
     pub thunks: FxHashMap<u32, CompiledThunk>,
     pub not_implemented: PyVal,
     pub initialized: bool,
-    pub gc_enabled: bool,
-    pub gc_running: bool,
-    pub total_allocs: u64,
-    pub total_freed: u64,
-    pub live_objects: u64,
-    pub gc_collections: u64,
-    pub gc_collected: u64,
-    pub allocs_since_gc: u64,
-    /// Monotonic global/class mutation epoch counter (Phase 12 watchpoint foundation).
-    pub epoch: u64,
-    /// Phase 13 Hidden-Class Object Shape transition table.
-    pub shapes: crate::shape::ShapeTable,
     /// Phase 19 CPython CLI runtime flags (`-O`/`-OO`, `-I`, `-u`, `pyc bundle` frozen mode).
     pub optimize: u8,
     pub isolated: bool,
@@ -946,10 +902,6 @@ pub struct RuntimeState {
     pub base_prefix: String,
     /// Static embedded assets registered by `pyc bundle` (`pyc_bundle` module).
     pub bundled_assets: FxHashMap<String, Vec<u8>>,
-    /// Phase 23 immortal cached empty string `""`.
-    pub empty_str: PyVal,
-    /// Phase 23 immortal cached single-byte ASCII strings `"\x00"`..`"\x7f"` for O(1) zero-alloc indexing.
-    pub ascii_chars: [PyVal; 128],
     /// Phase 23 `sys.intern()` canonical string interning table.
     pub interned_strs: FxHashMap<String, ObjId>,
     /// Phase 23 custom codec search functions registered via `codecs.register()`.
@@ -960,17 +912,123 @@ pub struct RuntimeState {
 
 impl std::fmt::Debug for RuntimeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (_, _, live) = crate::arena::aggregate_stats();
+        let slots = crate::arena::total_slot_capacity();
+        let shapes = with_shapes(|s| s.shape_count());
         f.debug_struct("RuntimeState")
-            .field("slots", &self.slots.len())
-            .field("live_objects", &self.live_objects)
-            .field("free_slots", &self.free_list.len())
-            .field("gc_collections", &self.gc_collections)
-            .field("shapes", &self.shapes.shape_count())
+            .field("slots", &slots)
+            .field("live_objects", &live)
+            .field("shards", &crate::arena::active_shard_count())
+            .field("gc_collections", &gc_collections())
+            .field("shapes", &shapes)
             .field("optimize", &self.optimize)
             .field("isolated", &self.isolated)
             .field("frozen", &self.frozen)
             .finish()
     }
+}
+
+/// Immortal empty string + 128 single-byte ASCII string cache (zero global runtime lock on read!).
+#[derive(Copy, Clone, Debug)]
+struct AsciiStrCache {
+    empty_str: PyVal,
+    ascii_chars: [PyVal; 128],
+}
+
+static ASCII_CACHE: OnceLock<RwLock<Option<AsciiStrCache>>> = OnceLock::new();
+
+fn ascii_cache_lock() -> &'static RwLock<Option<AsciiStrCache>> {
+    ASCII_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn init_ascii_cache(interned: &mut FxHashMap<String, ObjId>) {
+    let mut empty_ps = crate::str_storage::PyStr::empty();
+    empty_ps.interned = true;
+    let _ = empty_ps.cached_hash();
+    let empty_str = crate::arena::alloc_immortal(PyObject::Str(empty_ps));
+    if let Some(eid) = empty_str.as_obj() {
+        interned.insert(String::new(), eid);
+    }
+    let mut ascii_chars = [PyVal::NONE; 128];
+    for b in 0u8..128u8 {
+        let s = (b as char).to_string();
+        let mut ps = crate::str_storage::PyStr::from_str_slice(&s);
+        ps.interned = true;
+        let _ = ps.cached_hash();
+        let val = crate::arena::alloc_immortal(PyObject::Str(ps));
+        ascii_chars[b as usize] = val;
+        if let Some(cid) = val.as_obj() {
+            interned.insert(s, cid);
+        }
+    }
+    *crate::arena::write_rw(ascii_cache_lock()) = Some(AsciiStrCache {
+        empty_str,
+        ascii_chars,
+    });
+}
+
+/// Phase 13/24 concurrent Hidden-Class Shape Table (separate `RwLock`, Rank 2.5).
+static SHAPES: OnceLock<RwLock<crate::shape::ShapeTable>> = OnceLock::new();
+
+fn shapes_lock() -> &'static RwLock<crate::shape::ShapeTable> {
+    SHAPES.get_or_init(|| RwLock::new(crate::shape::ShapeTable::new()))
+}
+
+#[inline]
+pub fn with_shapes<R>(f: impl FnOnce(&crate::shape::ShapeTable) -> R) -> R {
+    let _depth = crate::arena::LockDepthGuard::enter();
+    let guard = crate::arena::read_rw(shapes_lock());
+    f(&guard)
+}
+
+#[inline]
+pub fn with_shapes_mut<R>(f: impl FnOnce(&mut crate::shape::ShapeTable) -> R) -> R {
+    let _depth = crate::arena::LockDepthGuard::enter();
+    let mut guard = crate::arena::write_rw(shapes_lock());
+    f(&mut guard)
+}
+
+/// Atomic GC control and statistics (zero global lock on hot allocation/drain paths).
+static GC_ENABLED: AtomicBool = AtomicBool::new(true);
+static GC_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
+static GC_COLLECTED: AtomicU64 = AtomicU64::new(0);
+static NOT_IMPLEMENTED_BITS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn gc_is_enabled() -> bool {
+    GC_ENABLED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_gc_enabled(enabled: bool) {
+    GC_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn gc_collections() -> u64 {
+    GC_COLLECTIONS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn gc_collected() -> u64 {
+    GC_COLLECTED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn record_gc_cycle(collected: u64) {
+    GC_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
+    GC_COLLECTED.fetch_add(collected, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn set_not_implemented_val(v: PyVal) {
+    NOT_IMPLEMENTED_BITS.store(v.to_bits(), Ordering::Release);
+}
+
+#[inline]
+pub fn is_not_implemented_val(v: PyVal) -> bool {
+    let bits = NOT_IMPLEMENTED_BITS.load(Ordering::Acquire);
+    bits != 0 && v.to_bits() == bits
 }
 
 impl RuntimeState {
@@ -1034,9 +1092,10 @@ impl RuntimeState {
         };
         let sys_argv: Vec<String> = std::env::args().collect();
 
-        let mut rt = Self {
-            slots: Vec::with_capacity(1024),
-            free_list: Vec::new(),
+        let mut interned_strs = FxHashMap::default();
+        init_ascii_cache(&mut interned_strs);
+
+        Self {
             globals: FxHashMap::default(),
             builtins: FxHashMap::default(),
             exc_classes: FxHashMap::default(),
@@ -1048,16 +1107,6 @@ impl RuntimeState {
             thunks: FxHashMap::default(),
             not_implemented: PyVal::NONE,
             initialized: false,
-            gc_enabled: true,
-            gc_running: false,
-            total_allocs: 0,
-            total_freed: 0,
-            live_objects: 0,
-            gc_collections: 0,
-            gc_collected: 0,
-            allocs_since_gc: 0,
-            epoch: 1,
-            shapes: crate::shape::ShapeTable::new(),
             optimize,
             isolated,
             unbuffered,
@@ -1065,372 +1114,134 @@ impl RuntimeState {
             prefix,
             base_prefix,
             bundled_assets: FxHashMap::default(),
-            empty_str: PyVal::NONE,
-            ascii_chars: [PyVal::NONE; 128],
-            interned_strs: FxHashMap::default(),
+            interned_strs,
             custom_codec_search: Vec::new(),
             custom_error_handlers: FxHashMap::default(),
-        };
-        let mut empty_ps = crate::str_storage::PyStr::empty();
-        empty_ps.interned = true;
-        let _ = empty_ps.cached_hash();
-        let empty_val = rt.alloc(PyObject::Str(empty_ps));
-        rt.empty_str = empty_val;
-        if let Some(eid) = empty_val.as_obj() {
-            rt.interned_strs.insert(String::new(), eid);
         }
-        for b in 0u8..128u8 {
-            let s = (b as char).to_string();
-            let mut ps = crate::str_storage::PyStr::from_str_slice(&s);
-            ps.interned = true;
-            let _ = ps.cached_hash();
-            let val = rt.alloc(PyObject::Str(ps));
-            rt.ascii_chars[b as usize] = val;
-            if let Some(cid) = val.as_obj() {
-                rt.interned_strs.insert(s, cid);
-            }
-        }
-        rt
     }
 
-    /// Allocates a [`PyObject`] into a pinned slab slot (reusing freed slots via `free_list`),
-    /// increments child refcounts, and registers the new temporary with the calling thread's
-    /// active frame pool (if any).
-    pub fn alloc(&mut self, obj: PyObject) -> PyVal {
-        let tid = current_tid();
-        let tracked = is_gc_tracked(&obj);
-        let in_frame = has_active_temp_frame();
-
-        // Increment refcounts of all direct children owned by `obj`.
-        let mut child_ids = Vec::new();
-        visit_object_children(&obj, |v| {
-            if let Some(cid) = v.as_obj() {
-                child_ids.push(cid);
-            }
-        });
-        for cid in child_ids {
-            self.inc_ref_id(cid, tid);
-        }
-
-        let header = ObjHeader {
-            owner_tid: tid,
-            ref_local: 1,
-            ref_shared: 0,
-            gc_refs: 0,
-            gc_tracked: tracked,
-            immortal: !in_frame && !self.initialized,
-            finalizing: false,
-            shape_id: 0,
-            alloc_seq: self.total_allocs,
-            weakrefs: Vec::new(),
-        };
-
-        let id = if let Some(recycled) = self.free_list.pop() {
-            let slot = &mut self.slots[recycled as usize];
-            slot.alive = true;
-            slot.header = header;
-            slot.obj = Some(obj);
-            ObjId(recycled)
-        } else {
-            let idx = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
-            self.slots.push(HeapSlot {
-                alive: true,
-                header,
-                obj: Some(obj),
-            });
-            ObjId(idx)
-        };
-
-        self.total_allocs = self.total_allocs.saturating_add(1);
-        self.live_objects = self.live_objects.saturating_add(1);
-        if tracked {
-            self.allocs_since_gc = self.allocs_since_gc.saturating_add(1);
-        }
-
-        if in_frame {
-            push_temp_root(id);
-        }
-
-        PyVal::from_obj(id)
-    }
-
+    /// Allocates a [`PyObject`] into the calling thread's home shard in [`crate::arena`].
     #[inline]
-    pub fn get(&self, id: ObjId) -> Option<&PyObject> {
-        let slot = self.slots.get(id.index())?;
-        if slot.alive {
-            slot.obj.as_ref()
-        } else {
-            None
-        }
+    pub fn alloc(&self, obj: PyObject) -> PyVal {
+        crate::arena::alloc(obj)
     }
 
+    /// Reads object `id` with zero lock for immutable objects and a per-object read lock for mutable objects.
     #[inline]
-    pub fn get_mut(&mut self, id: ObjId) -> Option<&mut PyObject> {
-        let slot = self.slots.get_mut(id.index())?;
-        if slot.alive {
-            slot.obj.as_mut()
-        } else {
-            None
-        }
+    pub fn with_obj<R>(&self, id: ObjId, f: impl FnOnce(&PyObject) -> R) -> Option<R> {
+        crate::arena::with_obj(id, f)
     }
 
-    /// Increments the biased reference count of heap object `id`.
+    /// Mutates object `id` under its per-object critical section.
     #[inline]
-    pub fn inc_ref_id(&mut self, id: ObjId, tid: u32) {
-        if let Some(slot) = self.slots.get_mut(id.index())
-            && slot.alive
-            && !slot.header.immortal
-        {
-            if slot.header.owner_tid == tid {
-                slot.header.ref_local = slot.header.ref_local.saturating_add(1);
-            } else {
-                slot.header.ref_shared = slot.header.ref_shared.saturating_add(1);
-            }
-        }
+    pub fn with_obj_mut<R>(&self, id: ObjId, f: impl FnOnce(&mut PyObject) -> R) -> Option<R> {
+        crate::arena::with_obj_mut(id, f)
     }
 
+    /// Increments the atomic/biased reference count of `val` (no-op for unboxed scalars).
     #[inline]
-    pub fn inc_ref_val(&mut self, val: PyVal) {
-        if let Some(id) = val.as_obj() {
-            self.inc_ref_id(id, current_tid());
-        }
+    pub fn inc_ref_val(&self, val: PyVal) {
+        crate::arena::inc_ref_val(val);
     }
 
-    /// Decrements `id` and returns any `(instance_val, __del__ method)` pairs that need
-    /// finalizer invocation outside the runtime lock, while immediately recycling acyclic
-    /// refcount-0 objects without finalizers.
+    /// Decrements `initial` IDs and returns any `(instance, __del__)` finalizers to invoke outside locks.
+    #[inline]
     pub fn dec_ref_ids_collect_finalizers(
-        &mut self,
+        &self,
         initial: impl IntoIterator<Item = ObjId>,
     ) -> Vec<(PyVal, PyVal)> {
-        let tid = current_tid();
-        let mut worklist: Vec<ObjId> = initial.into_iter().collect();
-        let mut finalizers: Vec<(PyVal, PyVal)> = Vec::new();
-
-        while let Some(id) = worklist.pop() {
-            let should_reclaim = if let Some(slot) = self.slots.get_mut(id.index())
-                && slot.alive
-                && !slot.header.immortal
-            {
-                if slot.header.owner_tid == tid && slot.header.ref_local > 0 {
-                    slot.header.ref_local -= 1;
-                } else {
-                    slot.header.ref_shared -= 1;
-                }
-                slot.header.total_rc() <= 0
-            } else {
-                false
-            };
-
-            if !should_reclaim {
-                continue;
-            }
-
-            // Check if this is a user Instance with a `__del__` finalizer not yet run!
-            let del_method = if let Some(slot) = self.slots.get(id.index())
-                && !slot.header.finalizing
-                && let Some(PyObject::Instance(inst)) = &slot.obj
-            {
-                self.class_lookup(inst.class, "__del__")
-            } else {
-                None
-            };
-
-            if let Some(del_fn) = del_method {
-                if let Some(slot) = self.slots.get_mut(id.index()) {
-                    slot.header.finalizing = true;
-                    // Temporarily resurrect with rc=1 while `__del__(self)` executes outside lock.
-                    slot.header.ref_local = 1;
-                    slot.header.ref_shared = 0;
-                }
-                finalizers.push((PyVal::from_obj(id), del_fn));
-                continue;
-            }
-
-            // Reclaim slot immediately: clear weakrefs, enqueue child decrefs, push to free_list.
-            let weakrefs = if let Some(slot) = self.slots.get_mut(id.index()) {
-                std::mem::take(&mut slot.header.weakrefs)
-            } else {
-                Vec::new()
-            };
-            for wid in weakrefs {
-                if let Some(PyObject::WeakRef { target }) = self.get_mut(wid) {
-                    *target = None;
-                }
-            }
-
-            let old_obj = if let Some(slot) = self.slots.get_mut(id.index()) {
-                slot.alive = false;
-                slot.obj.take()
-            } else {
-                None
-            };
-            if let Some(obj) = old_obj {
-                visit_object_children(&obj, |child| {
-                    if let Some(cid) = child.as_obj() {
-                        worklist.push(cid);
-                    }
-                });
-                self.free_list.push(id.0);
-                self.live_objects = self.live_objects.saturating_sub(1);
-                self.total_freed = self.total_freed.saturating_add(1);
-            }
-        }
-
-        finalizers
+        crate::arena::dec_ref_ids_collect_finalizers(initial)
     }
 
     /// Boxes a 64-bit signed integer inline if 48-bit, or as `PyObject::BigInt` otherwise.
     #[inline]
-    pub fn make_int(&mut self, n: i64) -> PyVal {
-        match PyVal::try_from_inline_int(n) {
-            Some(v) => v,
-            None => self.alloc(PyObject::BigInt(BigInt::from(n))),
-        }
+    pub fn make_int(&self, n: i64) -> PyVal {
+        make_int(n)
     }
 
     /// Boxes a `BigInt`, demoting to 48-bit inline int whenever it fits.
-    pub fn make_bigint(&mut self, n: BigInt) -> PyVal {
-        if let Some(small) = n.to_i64()
-            && let Some(inline) = PyVal::try_from_inline_int(small)
-        {
-            return inline;
-        }
-        self.alloc(PyObject::BigInt(n))
+    #[inline]
+    pub fn make_bigint(&self, n: BigInt) -> PyVal {
+        make_bigint(n)
     }
 
     /// Allocates or returns a cached immortal `PyStr` from a Rust `String` / `&str`.
     #[inline]
-    pub fn make_str(&mut self, s: impl Into<String>) -> PyVal {
-        let s = s.into();
-        if s.is_empty() && !self.empty_str.is_none() {
-            return self.empty_str;
-        }
-        if s.len() == 1 && s.is_ascii() {
-            let cached = self.ascii_chars[s.as_bytes()[0] as usize];
-            if !cached.is_none() {
-                return cached;
-            }
-        }
-        self.alloc(PyObject::Str(crate::str_storage::PyStr::from_string(s)))
+    pub fn make_str(&self, s: impl Into<String>) -> PyVal {
+        make_str(s)
     }
 
     /// Allocates or returns a cached immortal `PyStr` from an existing `PyStr`.
     #[inline]
-    pub fn make_pystr(&mut self, s: crate::str_storage::PyStr) -> PyVal {
-        if s.is_empty() && !self.empty_str.is_none() {
-            return self.empty_str;
-        }
-        if s.char_len() == 1
-            && let Some(b) = s.ascii_byte_at(0)
-        {
-            let cached = self.ascii_chars[b as usize];
-            if !cached.is_none() {
-                return cached;
-            }
-        }
-        self.alloc(PyObject::Str(s))
+    pub fn make_pystr(&self, s: crate::str_storage::PyStr) -> PyVal {
+        make_pystr(s)
     }
 
     /// Returns the immortal cached single-byte ASCII string for `b < 128` (zero heap allocation).
     #[inline]
     pub fn ascii_char_val(&self, b: u8) -> PyVal {
-        self.ascii_chars[(b & 0x7f) as usize]
+        ascii_char_val(b)
     }
 
     /// Interns a Python `str` (`sys.intern(s)`), pinning and returning the canonical `PyVal`.
     pub fn intern_str(&mut self, val: PyVal) -> Option<PyVal> {
         let id = val.as_obj()?;
-        let (key, is_wtf8) = match self.get(id) {
-            Some(PyObject::Str(ps)) => (ps.to_owned_string(), ps.is_wtf8()),
-            _ => return None,
-        };
+        let (key, is_wtf8) = crate::arena::with_obj(id, |obj| match obj {
+            PyObject::Str(ps) => Some((ps.to_owned_string(), ps.is_wtf8())),
+            _ => None,
+        })??;
         if is_wtf8 {
             return Some(val);
         }
         if let Some(&existing_id) = self.interned_strs.get(&key) {
             return Some(PyVal::from_obj(existing_id));
         }
-        if let Some(slot) = self.slots.get_mut(id.index()) {
-            slot.header.immortal = true;
-            if let Some(PyObject::Str(ref mut ps)) = slot.obj {
-                ps.interned = true;
+        crate::arena::mark_immortal(id);
+        let _ = crate::arena::with_obj(id, |obj| {
+            if let PyObject::Str(ps) = obj {
                 let _ = ps.cached_hash();
             }
-        }
+        });
         self.interned_strs.insert(key, id);
         Some(val)
     }
 
     /// Sets the calling thread's pending exception of type `exc_name` with message `msg`.
-    pub fn raise_msg(&mut self, exc_name: &str, msg: impl Into<String>) -> PyVal {
+    pub fn raise_msg(&self, exc_name: &str, msg: impl Into<String>) -> PyVal {
         let cls = self
             .exc_classes
             .get(exc_name)
             .copied()
             .or_else(|| self.exc_classes.get("Exception").copied())
             .unwrap_or(PyVal::NONE);
-        let msg_val = self.make_str(msg);
-        let exc = self.alloc(PyObject::Exception(PyException {
+        let msg_val = make_str(msg);
+        let exc = crate::arena::alloc(PyObject::Exception(PyException {
             class: cls,
             type_name: exc_name.to_owned(),
             args: vec![msg_val],
             exceptions: None,
         }));
-        self.inc_ref_val(exc);
+        crate::arena::inc_ref_val(exc);
         set_thread_exc(Some(exc));
         PyVal::NONE
     }
 
     /// Extracts an `i64` from an inline int, `bool`, or fitting `BigInt`.
+    #[inline]
     pub fn as_i64(&self, v: PyVal) -> Option<i64> {
-        if let Some(n) = v.as_inline_int() {
-            return Some(n);
-        }
-        if let Some(b) = v.as_bool() {
-            return Some(i64::from(b));
-        }
-        if let Some(id) = v.as_obj()
-            && let Some(PyObject::BigInt(bi)) = self.get(id)
-        {
-            return bi.to_i64();
-        }
-        None
+        as_i64(v)
     }
 
     /// Extracts a `BigInt` from an inline int, `bool`, or `BigInt`.
+    #[inline]
     pub fn as_bigint(&self, v: PyVal) -> Option<BigInt> {
-        if let Some(n) = v.as_inline_int() {
-            return Some(BigInt::from(n));
-        }
-        if let Some(b) = v.as_bool() {
-            return Some(BigInt::from(i64::from(b)));
-        }
-        if let Some(id) = v.as_obj()
-            && let Some(PyObject::BigInt(bi)) = self.get(id)
-        {
-            return Some(bi.clone());
-        }
-        None
+        as_bigint(v)
     }
 
     /// Extracts an `f64` from a float, inline int, `bool`, or `BigInt`.
+    #[inline]
     pub fn as_f64(&self, v: PyVal) -> Option<f64> {
-        if let Some(f) = v.as_float() {
-            return Some(f);
-        }
-        if let Some(n) = v.as_inline_int() {
-            return Some(n as f64);
-        }
-        if let Some(b) = v.as_bool() {
-            return Some(if b { 1.0 } else { 0.0 });
-        }
-        if let Some(id) = v.as_obj()
-            && let Some(PyObject::BigInt(bi)) = self.get(id)
-        {
-            return bi.to_f64();
-        }
-        None
+        as_f64(v)
     }
 
     #[inline]
@@ -1449,269 +1260,133 @@ impl RuntimeState {
         } else if v.is_float() {
             BuiltinType::Float
         } else if let Some(id) = v.as_obj() {
-            match self.get(id) {
-                Some(PyObject::BigInt(_)) => BuiltinType::Int,
-                Some(PyObject::Complex(_, _)) => BuiltinType::Complex,
-                Some(PyObject::Str(_)) => BuiltinType::Str,
-                Some(PyObject::Bytes(_)) => BuiltinType::Bytes,
-                Some(PyObject::List(_)) => BuiltinType::List,
-                Some(PyObject::Tuple(_)) => BuiltinType::Tuple,
-                Some(PyObject::Dict(_)) => BuiltinType::Dict,
-                Some(PyObject::Set(_)) => BuiltinType::Set,
-                Some(PyObject::DictView { kind, .. }) => match kind {
+            match crate::arena::with_obj(id, |obj| match obj {
+                PyObject::BigInt(_) => Ok(BuiltinType::Int),
+                PyObject::Complex(_, _) => Ok(BuiltinType::Complex),
+                PyObject::Str(_) => Ok(BuiltinType::Str),
+                PyObject::Bytes(_) => Ok(BuiltinType::Bytes),
+                PyObject::List(_) => Ok(BuiltinType::List),
+                PyObject::Tuple(_) => Ok(BuiltinType::Tuple),
+                PyObject::Dict(_) => Ok(BuiltinType::Dict),
+                PyObject::Set(_) => Ok(BuiltinType::Set),
+                PyObject::DictView { kind, .. } => Ok(match kind {
                     crate::dict_storage::DictViewKind::Keys => BuiltinType::DictKeys,
                     crate::dict_storage::DictViewKind::Values => BuiltinType::DictValues,
                     crate::dict_storage::DictViewKind::Items => BuiltinType::DictItems,
-                },
-                Some(PyObject::Range { .. }) => BuiltinType::Range,
-                Some(PyObject::Slice { .. }) => BuiltinType::Slice,
-                Some(
-                    PyObject::Func(_)
-                    | PyObject::BuiltinFn(_)
-                    | PyObject::NativeFn { .. }
-                    | PyObject::BoundMethod { .. }
-                    | PyObject::BuiltinMethod { .. },
-                ) => BuiltinType::Function,
-                Some(PyObject::Class(c)) => {
+                }),
+                PyObject::Range { .. } => Ok(BuiltinType::Range),
+                PyObject::Slice { .. } => Ok(BuiltinType::Slice),
+                PyObject::Func(_)
+                | PyObject::BuiltinFn(_)
+                | PyObject::NativeFn { .. }
+                | PyObject::BoundMethod { .. }
+                | PyObject::BuiltinMethod { .. } => Ok(BuiltinType::Function),
+                PyObject::Class(c) => {
                     if !c.metaclass.is_none() {
-                        return c.metaclass;
+                        Err(c.metaclass)
+                    } else {
+                        Ok(BuiltinType::Type)
                     }
-                    BuiltinType::Type
                 }
-                Some(PyObject::Module { .. }) => BuiltinType::Module,
-                Some(PyObject::WeakRef { .. }) => BuiltinType::WeakRef,
-                Some(PyObject::Thread(_)) => BuiltinType::Thread,
-                Some(PyObject::Lock(_)) => BuiltinType::Lock,
-                Some(PyObject::Event(_)) => BuiltinType::Event,
-                Some(PyObject::Queue(_)) => BuiltinType::Queue,
-                Some(PyObject::Property { .. }) => BuiltinType::Property,
-                Some(PyObject::ClassMethod(_)) => BuiltinType::ClassMethod,
-                Some(PyObject::StaticMethod(_)) => BuiltinType::StaticMethod,
-                Some(PyObject::Super { .. }) => BuiltinType::Super,
-                Some(PyObject::NotImplemented) => BuiltinType::NotImplementedType,
-                Some(PyObject::CodeObj { .. } | PyObject::CompiledCode { .. }) => BuiltinType::Code,
-                Some(PyObject::Generator(g)) => match g.kind {
+                PyObject::Module { .. } => Ok(BuiltinType::Module),
+                PyObject::WeakRef { .. } => Ok(BuiltinType::WeakRef),
+                PyObject::Thread(_) => Ok(BuiltinType::Thread),
+                PyObject::Lock(_) => Ok(BuiltinType::Lock),
+                PyObject::Event(_) => Ok(BuiltinType::Event),
+                PyObject::Queue(_) => Ok(BuiltinType::Queue),
+                PyObject::Property { .. } => Ok(BuiltinType::Property),
+                PyObject::ClassMethod(_) => Ok(BuiltinType::ClassMethod),
+                PyObject::StaticMethod(_) => Ok(BuiltinType::StaticMethod),
+                PyObject::Super { .. } => Ok(BuiltinType::Super),
+                PyObject::NotImplemented => Ok(BuiltinType::NotImplementedType),
+                PyObject::CodeObj { .. } | PyObject::CompiledCode { .. } => Ok(BuiltinType::Code),
+                PyObject::Generator(g) => Ok(match g.kind {
                     PyGenKind::Generator => BuiltinType::Generator,
                     PyGenKind::Coroutine => BuiltinType::Coroutine,
                     PyGenKind::AsyncGen => BuiltinType::AsyncGenerator,
-                },
-                Some(PyObject::AsyncTask(_)) => BuiltinType::Task,
-                Some(PyObject::ContextVar { .. }) => BuiltinType::ContextVar,
-                Some(PyObject::Context(_)) => BuiltinType::Context,
-                Some(PyObject::ContextToken { .. }) => BuiltinType::Token,
-                Some(PyObject::Instance(inst)) => return inst.class,
-                Some(PyObject::Exception(exc)) => return exc.class,
-                _ => BuiltinType::Object,
+                }),
+                PyObject::AsyncTask(_) => Ok(BuiltinType::Task),
+                PyObject::ContextVar { .. } => Ok(BuiltinType::ContextVar),
+                PyObject::Context(_) => Ok(BuiltinType::Context),
+                PyObject::ContextToken { .. } => Ok(BuiltinType::Token),
+                PyObject::Instance(inst) => Err(inst.class),
+                PyObject::Exception(exc) => Err(exc.class),
+                _ => Ok(BuiltinType::Object),
+            }) {
+                Some(Ok(b)) => b,
+                Some(Err(cls_val)) => return cls_val,
+                None => BuiltinType::Object,
             }
         } else {
             BuiltinType::Object
         };
-        self.type_classes
-            .get(&bt)
-            .copied()
-            .unwrap_or(PyVal::NONE)
+        self.type_classes.get(&bt).copied().unwrap_or(PyVal::NONE)
     }
 
-    /// Allocates an empty compact `PyDict`.
     #[inline]
-    pub fn make_dict_empty(&mut self) -> PyVal {
-        self.alloc(PyObject::Dict(crate::dict_storage::PyDict::new()))
+    pub fn make_dict_empty(&self) -> PyVal {
+        make_dict_empty()
     }
 
-    /// Allocates a compact `PyDict` from fast-hashable `(key, val)` pairs.
     #[inline]
-    pub fn make_dict_fast(&mut self, pairs: Vec<(PyVal, PyVal)>) -> PyVal {
-        let d = crate::dict_storage::PyDict::from_fast_pairs(self, pairs);
-        self.alloc(PyObject::Dict(d))
+    pub fn make_dict_fast(&self, pairs: Vec<(PyVal, PyVal)>) -> PyVal {
+        make_dict_fast(pairs)
     }
 
-    /// Allocates a compact `PyDict` from `(String, PyVal)` entries.
-    pub fn make_str_dict(&mut self, entries: &[(String, PyVal)]) -> PyVal {
-        let pairs: Vec<(PyVal, PyVal)> = entries
-            .iter()
-            .map(|(k, v)| (self.make_str(k.clone()), *v))
-            .collect();
-        self.make_dict_fast(pairs)
+    pub fn make_str_dict(&self, entries: &[(String, PyVal)]) -> PyVal {
+        make_str_dict(entries)
     }
 
-    /// Allocates an empty compact `PySet`.
     #[inline]
-    pub fn make_set_empty(&mut self) -> PyVal {
-        self.alloc(PyObject::Set(crate::dict_storage::PySet::new()))
+    pub fn make_set_empty(&self) -> PyVal {
+        make_set_empty()
     }
 
-    /// Allocates an adaptive homogeneous `PyList` from boxed `PyVal` items.
     #[inline]
-    pub fn make_list(&mut self, vals: Vec<PyVal>) -> PyVal {
-        self.alloc(PyObject::List(crate::list_storage::PyList::from_vals(vals)))
+    pub fn make_list(&self, vals: Vec<PyVal>) -> PyVal {
+        make_list(vals)
     }
 
-    /// Allocates a `PyList` from an already-specialized [`crate::list_storage::PyList`].
     #[inline]
-    pub fn alloc_pylist(&mut self, pl: crate::list_storage::PyList) -> PyVal {
-        self.alloc(PyObject::List(pl))
+    pub fn alloc_pylist(&self, pl: crate::list_storage::PyList) -> PyVal {
+        alloc_pylist(pl)
     }
 
-    /// Reads element `idx` from list `id`, allocating a `BigInt` if an `i64` exceeds 48-bit width.
-    pub fn list_get(&mut self, id: ObjId, idx: usize) -> Option<PyVal> {
-        let raw = match self.get(id)? {
-            PyObject::List(pl) => pl.get_raw(idx)?,
-            _ => return None,
-        };
-        Some(match raw {
-            Ok(v) => v,
-            Err(i) => self.make_int(i),
-        })
+    #[inline]
+    pub fn list_get(&self, id: ObjId, idx: usize) -> Option<PyVal> {
+        list_get(id, idx)
     }
 
-    /// Extracts all elements of list `id` as boxed `Vec<PyVal>`.
-    pub fn list_to_vals(&mut self, id: ObjId) -> Option<Vec<PyVal>> {
-        let fast = match self.get(id)? {
-            PyObject::List(pl) => pl.try_to_vals_inline(),
-            _ => return None,
-        };
-        Some(match fast {
-            Ok(v) => v,
-            Err(raw) => raw.into_iter().map(|i| self.make_int(i)).collect(),
-        })
+    #[inline]
+    pub fn list_to_vals(&self, id: ObjId) -> Option<Vec<PyVal>> {
+        list_to_vals(id)
     }
 
-    /// Ensures list `id` uses `ListStorage::Dyn` (widening from homogeneous storage if needed).
-    pub fn list_widen_dyn(&mut self, id: ObjId) {
-        let needs_widen = matches!(
-            self.get(id),
-            Some(PyObject::List(pl)) if !matches!(pl.storage, crate::list_storage::ListStorage::Dyn(_))
-        );
-        if needs_widen
-            && let Some(vals) = self.list_to_vals(id)
-            && let Some(PyObject::List(pl)) = self.get_mut(id)
-        {
-            pl.storage = crate::list_storage::ListStorage::Dyn(vals);
-        }
+    #[inline]
+    pub fn list_widen_dyn(&self, id: ObjId) {
+        list_widen_dyn(id);
     }
 
-    /// Appends `val` to list `id`, preserving homogeneous storage when compatible (and inc_ref'ing when Dyn).
-    pub fn list_push(&mut self, id: ObjId, val: PyVal) {
-        let needs_widen = match self.get_mut(id) {
-            Some(PyObject::List(pl)) => match &mut pl.storage {
-                crate::list_storage::ListStorage::Empty => {
-                    if let Some(b) = val.as_bool() {
-                        pl.storage = crate::list_storage::ListStorage::Bool(vec![u8::from(b)]);
-                        return;
-                    }
-                    if let Some(i) = val.as_inline_int() {
-                        pl.storage = crate::list_storage::ListStorage::Int64(vec![i]);
-                        return;
-                    }
-                    if let Some(f) = val.as_float() {
-                        pl.storage = crate::list_storage::ListStorage::Float64(vec![f]);
-                        return;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Bool(v) => {
-                    if let Some(b) = val.as_bool() {
-                        v.push(u8::from(b));
-                        return;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Int64(v) => {
-                    if let Some(i) = val.as_inline_int() {
-                        v.push(i);
-                        return;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Float64(v) => {
-                    if let Some(f) = val.as_float() {
-                        v.push(f);
-                        return;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Dyn(_) => false,
-            },
-            _ => return,
-        };
-        if needs_widen {
-            self.list_widen_dyn(id);
-        }
-        self.inc_ref_val(val);
-        if let Some(PyObject::List(pl)) = self.get_mut(id)
-            && let crate::list_storage::ListStorage::Dyn(v) = &mut pl.storage
-        {
-            v.push(val);
-        }
+    #[inline]
+    pub fn list_push(&self, id: ObjId, val: PyVal) {
+        list_push(id, val);
     }
 
-    /// Sets `list[idx] = val`, preserving homogeneous storage when matching or widening to `Dyn`.
-    /// Returns `Some(old_val)` only when `Dyn` replaced an existing value (caller must `dec_ref`).
-    pub fn list_set(&mut self, id: ObjId, idx: usize, val: PyVal) -> Option<PyVal> {
-        let needs_widen = match self.get_mut(id) {
-            Some(PyObject::List(pl)) => match &mut pl.storage {
-                crate::list_storage::ListStorage::Bool(v) => {
-                    if let Some(b) = val.as_bool() {
-                        v[idx] = u8::from(b);
-                        return None;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Int64(v) => {
-                    if let Some(i) = val.as_inline_int() {
-                        v[idx] = i;
-                        return None;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Float64(v) => {
-                    if let Some(f) = val.as_float() {
-                        v[idx] = f;
-                        return None;
-                    }
-                    true
-                }
-                crate::list_storage::ListStorage::Dyn(_) => false,
-                crate::list_storage::ListStorage::Empty => return None,
-            },
-            _ => return None,
-        };
-        if needs_widen {
-            self.list_widen_dyn(id);
-        }
-        self.inc_ref_val(val);
-        if let Some(PyObject::List(pl)) = self.get_mut(id)
-            && let crate::list_storage::ListStorage::Dyn(v) = &mut pl.storage
-        {
-            return Some(std::mem::replace(&mut v[idx], val));
-        }
-        None
+    #[inline]
+    pub fn list_set(&self, id: ObjId, idx: usize, val: PyVal) -> Option<PyVal> {
+        list_set(id, idx, val)
     }
 
-    /// Removes and returns element at `idx` from list `id`.
-    pub fn list_remove_at(&mut self, id: ObjId, idx: usize) -> Option<PyVal> {
-        let raw = match self.get_mut(id)? {
-            PyObject::List(pl) => pl.remove_at(idx)?,
-            _ => return None,
-        };
-        Some(match raw {
-            Ok(v) => v,
-            Err(i) => self.make_int(i),
-        })
+    #[inline]
+    pub fn list_remove_at(&self, id: ObjId, idx: usize) -> Option<PyVal> {
+        list_remove_at(id, idx)
     }
 
-    /// Returns the C3 MRO slice for `cls` (falling back to `[cls]` if not yet populated).
+    #[inline]
     pub fn class_mro(&self, cls: PyVal) -> Vec<PyVal> {
-        if let Some(id) = cls.as_obj()
-            && let Some(PyObject::Class(c)) = self.get(id)
-            && !c.mro.is_empty()
-        {
-            return c.mro.clone();
-        }
-        vec![cls]
+        class_mro_arena(cls)
     }
 
-    /// Returns `true` if `cls` is `target_cls` or inherits from `target_cls` (MRO-exact!).
     pub fn is_subclass(&self, cls: PyVal, target_cls: PyVal) -> bool {
         if cls == target_cls {
             return true;
@@ -1721,96 +1396,463 @@ impl RuntimeState {
         {
             return true;
         }
-        if let Some(id) = cls.as_obj()
-            && let Some(PyObject::Class(c)) = self.get(id)
-            && !c.mro.is_empty()
-        {
-            return c.mro.contains(&target_cls);
-        }
-        let mut stack = vec![cls];
-        let mut depth = 0usize;
-        while let Some(cur) = stack.pop() {
-            if cur == target_cls {
-                return true;
-            }
-            depth += 1;
-            if depth > 64 {
-                break;
-            }
-            if let Some(id) = cur.as_obj()
-                && let Some(PyObject::Class(c)) = self.get(id)
-            {
-                for &b in &c.bases {
-                    stack.push(b);
-                }
-            }
-        }
-        false
+        is_subclass_arena(cls, target_cls)
     }
 
-    /// Looks up attribute `name` on class `cls` following exact C3 MRO order (O(1) per class).
+    #[inline]
     pub fn class_lookup(&self, cls: PyVal, name: &str) -> Option<PyVal> {
-        if let Some(id) = cls.as_obj()
-            && let Some(PyObject::Class(c)) = self.get(id)
-            && !c.mro.is_empty()
-        {
-            for &cur in &c.mro {
-                if let Some(cid) = cur.as_obj()
-                    && let Some(PyObject::Class(mc)) = self.get(cid)
-                    && let Some(v) = mc.attrs.get(name)
-                {
-                    return Some(v);
-                }
-            }
-            return None;
-        }
-        let mut stack = vec![cls];
-        let mut visited = Vec::new();
-        while let Some(cur) = stack.pop() {
-            if visited.contains(&cur) || visited.len() > 64 {
-                continue;
-            }
-            visited.push(cur);
-            if let Some(id) = cur.as_obj()
-                && let Some(PyObject::Class(c)) = self.get(id)
-            {
-                if let Some(v) = c.attrs.get(name) {
-                    return Some(v);
-                }
-                for &b in c.bases.iter().rev() {
-                    stack.push(b);
-                }
-            }
-        }
-        None
+        class_lookup_arena(cls, name)
     }
 
-    /// Looks up attribute `name` in `obj_type.__mro__` strictly AFTER `start_type` (exact `super()`).
-    pub fn class_lookup_after(&self, obj_type: PyVal, start_type: PyVal, name: &str) -> Option<PyVal> {
-        let mro = self.class_mro(obj_type);
-        let pos = mro.iter().position(|&c| c == start_type)?;
-        for &cur in &mro[pos + 1..] {
-            if let Some(cid) = cur.as_obj()
-                && let Some(PyObject::Class(mc)) = self.get(cid)
-                && let Some(v) = mc.attrs.get(name)
-            {
-                return Some(v);
-            }
-        }
-        None
+    #[inline]
+    pub fn class_lookup_after(
+        &self,
+        obj_type: PyVal,
+        start_type: PyVal,
+        name: &str,
+    ) -> Option<PyVal> {
+        class_lookup_after_arena(obj_type, start_type, name)
     }
 }
 
 // =========================================================================
-// Global SharedRuntime & Per-Thread ThreadState
+// Free-Threaded Sharded-Arena Helpers (Zero Global Lock!)
 // =========================================================================
 
-static SHARED_RUNTIME: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
-static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+/// Allocates a [`PyObject`] into the calling thread's home shard.
+#[inline]
+pub fn alloc(obj: PyObject) -> PyVal {
+    crate::arena::alloc(obj)
+}
+
+/// Boxes a 64-bit signed integer inline if 48-bit, or as `PyObject::BigInt` in home shard.
+#[inline]
+pub fn make_int(n: i64) -> PyVal {
+    match PyVal::try_from_inline_int(n) {
+        Some(v) => v,
+        None => crate::arena::alloc(PyObject::BigInt(BigInt::from(n))),
+    }
+}
+
+/// Boxes a `BigInt`, demoting to 48-bit inline int whenever it fits.
+#[inline]
+pub fn make_bigint(n: BigInt) -> PyVal {
+    if let Some(small) = n.to_i64()
+        && let Some(inline) = PyVal::try_from_inline_int(small)
+    {
+        return inline;
+    }
+    crate::arena::alloc(PyObject::BigInt(n))
+}
+
+/// Allocates or returns a cached immortal `PyStr` (zero global runtime lock!).
+#[inline]
+pub fn make_str(s: impl Into<String>) -> PyVal {
+    let s = s.into();
+    if s.is_empty() {
+        if let Some(cache) = *crate::arena::read_rw(ascii_cache_lock()) {
+            return cache.empty_str;
+        }
+    } else if s.len() == 1
+        && s.is_ascii()
+        && let Some(cache) = *crate::arena::read_rw(ascii_cache_lock())
+    {
+        return cache.ascii_chars[s.as_bytes()[0] as usize];
+    }
+    crate::arena::alloc(PyObject::Str(crate::str_storage::PyStr::from_string(s)))
+}
+
+/// Allocates or returns a cached immortal `PyStr` from an existing `PyStr`.
+#[inline]
+pub fn make_pystr(s: crate::str_storage::PyStr) -> PyVal {
+    if s.is_empty() {
+        if let Some(cache) = *crate::arena::read_rw(ascii_cache_lock()) {
+            return cache.empty_str;
+        }
+    } else if s.char_len() == 1
+        && let Some(b) = s.ascii_byte_at(0)
+        && let Some(cache) = *crate::arena::read_rw(ascii_cache_lock())
+    {
+        return cache.ascii_chars[b as usize];
+    }
+    crate::arena::alloc(PyObject::Str(s))
+}
+
+/// Returns the immortal cached single-byte ASCII string for `b < 128` (zero allocation!).
+#[inline]
+pub fn ascii_char_val(b: u8) -> PyVal {
+    if let Some(cache) = *crate::arena::read_rw(ascii_cache_lock()) {
+        return cache.ascii_chars[(b & 0x7f) as usize];
+    }
+    make_str((b as char).to_string())
+}
+
+#[inline]
+pub fn make_dict_empty() -> PyVal {
+    crate::arena::alloc(PyObject::Dict(crate::dict_storage::PyDict::new()))
+}
+
+#[inline]
+pub fn make_dict_fast(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
+    let d = crate::dict_storage::PyDict::from_fast_pairs(pairs);
+    crate::arena::alloc(PyObject::Dict(d))
+}
+
+pub fn make_str_dict(entries: &[(String, PyVal)]) -> PyVal {
+    let pairs: Vec<(PyVal, PyVal)> = entries
+        .iter()
+        .map(|(k, v)| (make_str(k.clone()), *v))
+        .collect();
+    make_dict_fast(pairs)
+}
+
+#[inline]
+pub fn make_set_empty() -> PyVal {
+    crate::arena::alloc(PyObject::Set(crate::dict_storage::PySet::new()))
+}
+
+#[inline]
+pub fn make_list(vals: Vec<PyVal>) -> PyVal {
+    crate::arena::alloc(PyObject::List(crate::list_storage::PyList::from_vals(vals)))
+}
+
+#[inline]
+pub fn alloc_pylist(pl: crate::list_storage::PyList) -> PyVal {
+    crate::arena::alloc(PyObject::List(pl))
+}
+
+/// Extracts an `i64` from an inline int, `bool`, or immutable `BigInt` (zero lock!).
+#[inline]
+pub fn as_i64(v: PyVal) -> Option<i64> {
+    if let Some(n) = v.as_inline_int() {
+        return Some(n);
+    }
+    if let Some(b) = v.as_bool() {
+        return Some(i64::from(b));
+    }
+    let id = v.as_obj()?;
+    crate::arena::with_obj(id, |obj| match obj {
+        PyObject::BigInt(bi) => bi.to_i64(),
+        _ => None,
+    })?
+}
+
+/// Extracts a `BigInt` from an inline int, `bool`, or immutable `BigInt` (zero lock!).
+#[inline]
+pub fn as_bigint(v: PyVal) -> Option<BigInt> {
+    if let Some(n) = v.as_inline_int() {
+        return Some(BigInt::from(n));
+    }
+    if let Some(b) = v.as_bool() {
+        return Some(BigInt::from(i64::from(b)));
+    }
+    let id = v.as_obj()?;
+    crate::arena::with_obj(id, |obj| match obj {
+        PyObject::BigInt(bi) => Some(bi.clone()),
+        _ => None,
+    })?
+}
+
+/// Extracts an `f64` from a float, inline int, `bool`, or immutable `BigInt` (zero lock!).
+#[inline]
+pub fn as_f64(v: PyVal) -> Option<f64> {
+    if let Some(f) = v.as_float() {
+        return Some(f);
+    }
+    if let Some(n) = v.as_inline_int() {
+        return Some(n as f64);
+    }
+    if let Some(b) = v.as_bool() {
+        return Some(if b { 1.0 } else { 0.0 });
+    }
+    let id = v.as_obj()?;
+    crate::arena::with_obj(id, |obj| match obj {
+        PyObject::BigInt(bi) => bi.to_f64(),
+        _ => None,
+    })?
+}
+
+/// Raises an exception on the calling thread using only a shared `RwLock::read` for class lookup.
+pub fn raise_msg(exc_name: &str, msg: impl Into<String>) -> PyVal {
+    let cls = with_rt(|rt| {
+        rt.exc_classes
+            .get(exc_name)
+            .copied()
+            .or_else(|| rt.exc_classes.get("Exception").copied())
+            .unwrap_or(PyVal::NONE)
+    });
+    let msg_val = make_str(msg);
+    let exc = crate::arena::alloc(PyObject::Exception(PyException {
+        class: cls,
+        type_name: exc_name.to_owned(),
+        args: vec![msg_val],
+        exceptions: None,
+    }));
+    crate::arena::inc_ref_val(exc);
+    set_thread_exc(Some(exc));
+    PyVal::NONE
+}
+
+/// Reads element `idx` from list `id` under only that list's per-object read lock.
+pub fn list_get(id: ObjId, idx: usize) -> Option<PyVal> {
+    let raw = crate::arena::with_obj(id, |obj| match obj {
+        PyObject::List(pl) => pl.get_raw(idx),
+        _ => None,
+    })??;
+    Some(match raw {
+        Ok(v) => v,
+        Err(i) => make_int(i),
+    })
+}
+
+/// Extracts all elements of list `id` under only that list's per-object read lock.
+pub fn list_to_vals(id: ObjId) -> Option<Vec<PyVal>> {
+    let fast = crate::arena::with_obj(id, |obj| match obj {
+        PyObject::List(pl) => Some(pl.try_to_vals_inline()),
+        _ => None,
+    })??;
+    Some(match fast {
+        Ok(v) => v,
+        Err(raw) => raw.into_iter().map(make_int).collect(),
+    })
+}
+
+/// Ensures list `id` uses `ListStorage::Dyn` under its per-object write lock.
+pub fn list_widen_dyn(id: ObjId) {
+    let _ = crate::arena::with_obj_mut(id, |obj| {
+        if let PyObject::List(pl) = obj
+            && !matches!(pl.storage, crate::list_storage::ListStorage::Dyn(_))
+        {
+            let vals = match pl.try_to_vals_inline() {
+                Ok(v) => v,
+                Err(raw) => raw.into_iter().map(make_int).collect(),
+            };
+            pl.storage = crate::list_storage::ListStorage::Dyn(vals);
+        }
+    });
+}
+
+/// Appends `val` to list `id` under ONLY that list's per-object write lock (zero global lock!).
+pub fn list_push(id: ObjId, val: PyVal) {
+    let _ = crate::arena::with_obj_mut(id, |obj| {
+        let PyObject::List(pl) = obj else {
+            return;
+        };
+        let needs_widen = match &mut pl.storage {
+            crate::list_storage::ListStorage::Empty => {
+                if let Some(b) = val.as_bool() {
+                    pl.storage = crate::list_storage::ListStorage::Bool(vec![u8::from(b)]);
+                    return;
+                }
+                if let Some(i) = val.as_inline_int() {
+                    pl.storage = crate::list_storage::ListStorage::Int64(vec![i]);
+                    return;
+                }
+                if let Some(f) = val.as_float() {
+                    pl.storage = crate::list_storage::ListStorage::Float64(vec![f]);
+                    return;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Bool(v) => {
+                if let Some(b) = val.as_bool() {
+                    v.push(u8::from(b));
+                    return;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Int64(v) => {
+                if let Some(i) = val.as_inline_int() {
+                    v.push(i);
+                    return;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Float64(v) => {
+                if let Some(f) = val.as_float() {
+                    v.push(f);
+                    return;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Dyn(_) => false,
+        };
+        if needs_widen {
+            let vals = match pl.try_to_vals_inline() {
+                Ok(v) => v,
+                Err(raw) => raw.into_iter().map(make_int).collect(),
+            };
+            pl.storage = crate::list_storage::ListStorage::Dyn(vals);
+        }
+        crate::arena::inc_ref_val(val);
+        if let crate::list_storage::ListStorage::Dyn(v) = &mut pl.storage {
+            v.push(val);
+        }
+    });
+}
+
+/// Sets `list[idx] = val` under ONLY that list's per-object write lock (zero global lock!).
+pub fn list_set(id: ObjId, idx: usize, val: PyVal) -> Option<PyVal> {
+    crate::arena::with_obj_mut(id, |obj| {
+        let PyObject::List(pl) = obj else {
+            return None;
+        };
+        let needs_widen = match &mut pl.storage {
+            crate::list_storage::ListStorage::Bool(v) => {
+                if let Some(b) = val.as_bool() {
+                    v[idx] = u8::from(b);
+                    return None;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Int64(v) => {
+                if let Some(i) = val.as_inline_int() {
+                    v[idx] = i;
+                    return None;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Float64(v) => {
+                if let Some(f) = val.as_float() {
+                    v[idx] = f;
+                    return None;
+                }
+                true
+            }
+            crate::list_storage::ListStorage::Dyn(_) => false,
+            crate::list_storage::ListStorage::Empty => return None,
+        };
+        if needs_widen {
+            let vals = match pl.try_to_vals_inline() {
+                Ok(v) => v,
+                Err(raw) => raw.into_iter().map(make_int).collect(),
+            };
+            pl.storage = crate::list_storage::ListStorage::Dyn(vals);
+        }
+        crate::arena::inc_ref_val(val);
+        if let crate::list_storage::ListStorage::Dyn(v) = &mut pl.storage {
+            return Some(std::mem::replace(&mut v[idx], val));
+        }
+        None
+    })?
+}
+
+/// Removes and returns element at `idx` from list `id` under only its per-object write lock.
+pub fn list_remove_at(id: ObjId, idx: usize) -> Option<PyVal> {
+    let raw = crate::arena::with_obj_mut(id, |obj| match obj {
+        PyObject::List(pl) => pl.remove_at(idx),
+        _ => None,
+    })??;
+    Some(match raw {
+        Ok(v) => v,
+        Err(i) => make_int(i),
+    })
+}
+
+/// Returns the C3 MRO vector for `cls` (zero global runtime lock!).
+pub fn class_mro_arena(cls: PyVal) -> Vec<PyVal> {
+    if let Some(id) = cls.as_obj()
+        && let Some(Some(mro)) = crate::arena::with_obj(id, |obj| match obj {
+            PyObject::Class(c) if !c.mro.is_empty() => Some(c.mro.clone()),
+            _ => None,
+        })
+    {
+        return mro;
+    }
+    vec![cls]
+}
+
+/// Checks if `cls` inherits from `target_cls` using per-class read locks (zero global lock!).
+pub fn is_subclass_arena(cls: PyVal, target_cls: PyVal) -> bool {
+    if cls == target_cls {
+        return true;
+    }
+    if let Some(id) = cls.as_obj()
+        && let Some(Some(found)) = crate::arena::with_obj(id, |obj| match obj {
+            PyObject::Class(c) if !c.mro.is_empty() => Some(c.mro.contains(&target_cls)),
+            _ => None,
+        })
+    {
+        return found;
+    }
+    let mut stack = vec![cls];
+    let mut depth = 0usize;
+    while let Some(cur) = stack.pop() {
+        if cur == target_cls {
+            return true;
+        }
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        if let Some(id) = cur.as_obj()
+            && let Some(bases) = crate::arena::with_obj(id, |obj| match obj {
+                PyObject::Class(c) => c.bases.clone(),
+                _ => Vec::new(),
+            })
+        {
+            stack.extend(bases);
+        }
+    }
+    false
+}
+
+/// Looks up attribute `name` on class `cls` following exact C3 MRO order (zero global lock!).
+pub fn class_lookup_arena(cls: PyVal, name: &str) -> Option<PyVal> {
+    let mro = class_mro_arena(cls);
+    for cur in mro {
+        if let Some(cid) = cur.as_obj()
+            && let Some(Some(v)) = crate::arena::with_obj(cid, |obj| match obj {
+                PyObject::Class(mc) => mc.attrs.get(name),
+                _ => None,
+            })
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Looks up attribute `name` in `obj_type.__mro__` strictly AFTER `start_type` (exact `super()`).
+pub fn class_lookup_after_arena(obj_type: PyVal, start_type: PyVal, name: &str) -> Option<PyVal> {
+    let mro = class_mro_arena(obj_type);
+    let pos = mro.iter().position(|&c| c == start_type)?;
+    for &cur in &mro[pos + 1..] {
+        if let Some(cid) = cur.as_obj()
+            && let Some(Some(v)) = crate::arena::with_obj(cid, |obj| match obj {
+                PyObject::Class(mc) => mc.attrs.get(name),
+                _ => None,
+            })
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+// =========================================================================
+// Global SharedRuntime (Concurrent RwLock) & Per-Thread ThreadState
+// =========================================================================
+
+static SHARED_RUNTIME: OnceLock<RwLock<RuntimeState>> = OnceLock::new();
+static NEXT_TID: AtomicU32 = AtomicU32::new(0);
 /// PEP 509 / CPython 3.12-style watchpoint epoch bumped whenever a module function/callable binding is monkey-patched.
 static GLOBAL_FN_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Type-dictionary watchpoint epoch bumped whenever any class attribute is mutated or deleted.
 static TYPE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic global/class mutation epoch counter (Phase 12 watchpoint foundation).
+static MUTATION_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn bump_epoch() {
+    MUTATION_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub fn get_epoch() -> u64 {
+    MUTATION_EPOCH.load(Ordering::Acquire)
+}
 
 #[inline]
 pub fn bump_global_fn_epoch() {
@@ -1849,8 +1891,8 @@ pub enum SumAcc {
     Dyn(PyVal),
 }
 
-fn shared_rt() -> &'static Mutex<RuntimeState> {
-    SHARED_RUNTIME.get_or_init(|| Mutex::new(RuntimeState::new()))
+fn shared_rt() -> &'static RwLock<RuntimeState> {
+    SHARED_RUNTIME.get_or_init(|| RwLock::new(RuntimeState::new()))
 }
 
 /// Per-OS-thread execution state (exceptions, closure env frames, temp pools, super() frames,
@@ -1909,7 +1951,7 @@ thread_local! {
     static THREAD_STATE: RefCell<ThreadLocalState> = RefCell::new(ThreadLocalState::new());
 }
 
-/// Returns the compact numeric ID of the calling OS thread.
+/// Returns the compact numeric ID of the calling OS thread (main thread = 0, workers = 1, 2, ...).
 #[inline]
 pub fn current_tid() -> u32 {
     THREAD_STATE.with(|ts| ts.borrow().tid)
@@ -1923,6 +1965,43 @@ pub fn with_thread<R>(f: impl FnOnce(&ThreadLocalState) -> R) -> R {
 #[inline]
 pub fn with_thread_mut<R>(f: impl FnOnce(&mut ThreadLocalState) -> R) -> R {
     THREAD_STATE.with(|ts| f(&mut ts.borrow_mut()))
+}
+
+/// Snapshots all live stack roots held by the calling thread (for stop-the-world safepoint GC).
+pub fn snapshot_current_thread_roots() -> Vec<ObjId> {
+    with_thread(|ts| {
+        let mut roots = Vec::new();
+        if let Some(exc) = ts.pending_exc
+            && let Some(id) = exc.as_obj()
+        {
+            roots.push(id);
+        }
+        for frame in &ts.env_stack {
+            for &v in frame {
+                if let Some(id) = v.as_obj() {
+                    roots.push(id);
+                }
+            }
+        }
+        for frame in &ts.temp_frames {
+            roots.extend_from_slice(frame);
+        }
+        for &(c, s) in &ts.call_stack {
+            if let Some(id) = c.and_then(PyVal::as_obj) {
+                roots.push(id);
+            }
+            if let Some(id) = s.and_then(PyVal::as_obj) {
+                roots.push(id);
+            }
+        }
+        for &(_, v) in &ts.context_vars {
+            if let Some(id) = v.as_obj() {
+                roots.push(id);
+            }
+        }
+        roots.extend_from_slice(&ts.event_loop_tasks);
+        roots
+    })
 }
 
 #[inline]
@@ -1946,6 +2025,11 @@ pub fn has_active_temp_frame() -> bool {
 }
 
 #[inline]
+pub fn record_temp_alloc(id: ObjId) {
+    push_temp_root(id);
+}
+
+#[inline]
 pub fn push_temp_root(id: ObjId) {
     with_thread_mut(|ts| {
         if let Some(frame) = ts.temp_frames.last_mut() {
@@ -1954,36 +2038,30 @@ pub fn push_temp_root(id: ObjId) {
     });
 }
 
-/// Runs `f` with immutable access to the shared process-wide [`RuntimeState`].
+/// Runs `f` with concurrent shared read access (`RwLock::read`) to global [`RuntimeState`].
 #[inline]
 pub fn with_rt<R>(f: impl FnOnce(&RuntimeState) -> R) -> R {
-    let guard = match shared_rt().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let _depth = crate::arena::LockDepthGuard::enter();
+    let guard = crate::arena::read_rw(shared_rt());
     f(&guard)
 }
 
-/// Runs `f` with mutable access to the shared process-wide [`RuntimeState`].
+/// Runs `f` with exclusive write access (`RwLock::write`) to global [`RuntimeState`].
 #[inline]
 pub fn with_rt_mut<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
-    let mut guard = match shared_rt().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let _depth = crate::arena::LockDepthGuard::enter();
+    let mut guard = crate::arena::write_rw(shared_rt());
     f(&mut guard)
 }
 
-/// Increments the reference count of `val` (no-op for unboxed scalars).
+/// Increments the atomic/biased reference count of `val` (zero global lock!).
 #[inline]
 pub fn inc_ref(val: PyVal) {
-    if val.as_obj().is_some() {
-        with_rt_mut(|rt| rt.inc_ref_val(val));
-    }
+    crate::arena::inc_ref_val(val);
 }
 
 /// Decrements the reference count of `val`, invoking any `__del__` finalizers safely outside
-/// the runtime lock and recycling freed slots into `free_list`.
+/// locks and recycling freed slots into their home shard's `free_list` / `delayed_free`.
 pub fn dec_ref(val: PyVal) {
     let Some(id) = val.as_obj() else {
         return;
@@ -1991,14 +2069,13 @@ pub fn dec_ref(val: PyVal) {
     dec_ref_many([id]);
 }
 
-/// Batch-decrements `ids` and runs any triggered `__del__` finalizers safely outside the lock!
+/// Batch-decrements `ids` directly in [`crate::arena`] (zero global lock!) and runs any `__del__` finalizers.
 pub fn dec_ref_many(ids: impl IntoIterator<Item = ObjId>) {
-    let finalizers = with_rt_mut(|rt| rt.dec_ref_ids_collect_finalizers(ids));
+    let finalizers = crate::arena::dec_ref_ids_collect_finalizers(ids);
     run_finalizers(finalizers);
 }
 
-/// Executes pending `__del__` finalizers outside the runtime lock, then drops the temporary
-/// resurrection reference so each finalized object is reclaimed.
+/// Executes pending `__del__` finalizers outside locks, then drops the temporary resurrection ref.
 pub fn run_finalizers(finalizers: Vec<(PyVal, PyVal)>) {
     if finalizers.is_empty() {
         return;
@@ -2010,7 +2087,7 @@ pub fn run_finalizers(finalizers: Vec<(PyVal, PyVal)>) {
             ts.pending_exc = None;
         });
         if let Some(id) = inst.as_obj() {
-            let more = with_rt_mut(|rt| rt.dec_ref_ids_collect_finalizers([id]));
+            let more = crate::arena::dec_ref_ids_collect_finalizers([id]);
             if !more.is_empty() {
                 run_finalizers(more);
             }
@@ -2033,7 +2110,6 @@ pub fn frame_enter() {
 pub fn frame_exit(ret_val: PyVal) {
     if let Some(ret_id) = ret_val.as_obj() {
         with_thread_mut(|ts| {
-            // Transfer ownership of the pre-pinned `ret_val` to the caller's temp frame if one exists.
             if ts.temp_frames.len() >= 2 {
                 let caller_idx = ts.temp_frames.len() - 2;
                 ts.temp_frames[caller_idx].push(ret_id);
@@ -2044,11 +2120,13 @@ pub fn frame_exit(ret_val: PyVal) {
     if !popped.is_empty() {
         dec_ref_many(popped);
     }
+    crate::arena::safepoint_poll();
 }
 
 /// Drains temporary roots accumulated in the current frame (safe at statement boundaries
 /// and loop back-edges where zero `Dyn` SSA register values are live).
 pub fn drain_current_temp_frame() {
+    crate::arena::safepoint_poll();
     let drained = with_thread_mut(|ts| {
         ts.temp_frames
             .last_mut()
@@ -2058,8 +2136,7 @@ pub fn drain_current_temp_frame() {
     });
     if !drained.is_empty() {
         dec_ref_many(drained);
-        let should_gc = with_rt(|rt| rt.gc_enabled && !rt.gc_running && rt.allocs_since_gc >= 8_192);
-        if should_gc {
+        if gc_is_enabled() && crate::arena::allocs_since_gc() >= 8_192 {
             let _ = crate::gc::gc_collect();
         }
     }
@@ -2084,8 +2161,14 @@ pub fn init_runtime() {
     crate::builtins::init_builtins();
 }
 
-/// Resets runtime state cleanly (used in unit tests).
+/// Resets runtime state cleanly (used in single-threaded unit tests).
 pub fn reset_runtime() {
+    crate::arena::reset_arena();
+    with_shapes_mut(|s| *s = crate::shape::ShapeTable::new());
+    GC_ENABLED.store(true, Ordering::Release);
+    GC_COLLECTIONS.store(0, Ordering::Release);
+    GC_COLLECTED.store(0, Ordering::Release);
+    NOT_IMPLEMENTED_BITS.store(0, Ordering::Release);
     with_rt_mut(|rt| {
         *rt = RuntimeState::new();
     });

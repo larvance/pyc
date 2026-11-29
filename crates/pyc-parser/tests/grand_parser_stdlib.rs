@@ -73,7 +73,12 @@ fn parse_all_local_cpython_stdlibs_zero_errors() {
         "parse failures in {} of {} stdlib files:\n{}",
         failures.len(),
         total_files,
-        failures.iter().take(30).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(total_files >= 500);
 }
@@ -100,6 +105,10 @@ fn error_recovery_and_bounded_recursion_never_panic() {
     let res4 = parse_str(broken, ParseOptions::for_version(PythonVersion::Py314));
     assert!(res4.has_errors());
     if let pyc_ast::Mod::Module(m) = res4.module {
-        assert!(m.body.len() >= 3, "expected recovery to preserve subsequent statements, got {}", m.body.len());
+        assert!(
+            m.body.len() >= 3,
+            "expected recovery to preserve subsequent statements, got {}",
+            m.body.len()
+        );
     }
 }

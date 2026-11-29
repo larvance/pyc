@@ -53,7 +53,10 @@ static NAME_ALIASES: &[(&str, char)] = &[
     ("BREAK PERMITTED HERE", '\u{0082}'),
     ("BS", '\u{0008}'),
     ("BYTE ORDER MARK", '\u{FEFF}'),
-    ("BYZANTINE MUSICAL SYMBOL FHTORA SKLIRON CHROMA VASIS", '\u{1D0C5}'),
+    (
+        "BYZANTINE MUSICAL SYMBOL FHTORA SKLIRON CHROMA VASIS",
+        '\u{1D0C5}',
+    ),
     ("CAN", '\u{0018}'),
     ("CANCEL", '\u{0018}'),
     ("CANCEL CHARACTER", '\u{0094}'),
@@ -158,7 +161,10 @@ static NAME_ALIASES: &[(&str, char)] = &[
     ("PLD", '\u{008B}'),
     ("PLU", '\u{008C}'),
     ("PM", '\u{009E}'),
-    ("PRESENTATION FORM FOR VERTICAL RIGHT WHITE LENTICULAR BRAKCET", '\u{FE18}'),
+    (
+        "PRESENTATION FORM FOR VERTICAL RIGHT WHITE LENTICULAR BRAKCET",
+        '\u{FE18}',
+    ),
     ("PRIVACY MESSAGE", '\u{009E}'),
     ("PRIVATE USE ONE", '\u{0091}'),
     ("PRIVATE USE TWO", '\u{0092}'),
@@ -242,7 +248,10 @@ mod tests {
     fn exact_matching_and_aliases() {
         assert_eq!(lookup_unicode_name("BEL"), Some('\u{0007}'));
         assert_eq!(lookup_unicode_name("zwsp"), Some('\u{200B}'));
-        assert_eq!(lookup_unicode_name("LATIN CAPITAL LETTER GHA"), Some('\u{01A2}'));
+        assert_eq!(
+            lookup_unicode_name("LATIN CAPITAL LETTER GHA"),
+            Some('\u{01A2}')
+        );
         assert_eq!(lookup_unicode_name("SNOWMAN"), Some('\u{2603}'));
         assert_eq!(lookup_unicode_name("LOW LINE"), Some('_'));
         // Loose matches rejected!

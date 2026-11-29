@@ -192,9 +192,7 @@ impl Iterator for Codepoints<'_> {
             let b2 = self.bytes.get(self.pos + 2).copied().unwrap_or(0);
             self.pos = (self.pos + 3).min(self.bytes.len());
             return Some(
-                (u32::from(b0 & 0x0F) << 12)
-                    | (u32::from(b1 & 0x3F) << 6)
-                    | u32::from(b2 & 0x3F),
+                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F),
             );
         }
         let b1 = self.bytes.get(self.pos + 1).copied().unwrap_or(0);
@@ -372,7 +370,11 @@ fn is_py_printable(ch: char) -> bool {
 pub fn format_py_bytes_repr(bytes: &[u8]) -> String {
     let has_single = bytes.contains(&b'\'');
     let has_double = bytes.contains(&b'"');
-    let quote = if has_single && !has_double { b'"' } else { b'\'' };
+    let quote = if has_single && !has_double {
+        b'"'
+    } else {
+        b'\''
+    };
 
     let mut out = String::with_capacity(bytes.len() + 3);
     out.push('b');
@@ -417,7 +419,11 @@ fn format_py_real(value: f64, require_decimal_point: bool) -> String {
     let neg = value.is_sign_negative();
     let abs = value.abs();
     if abs.is_infinite() {
-        return if neg { "-inf".to_owned() } else { "inf".to_owned() };
+        return if neg {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
     }
     if abs == 0.0 {
         let base = if require_decimal_point { "0.0" } else { "0" };

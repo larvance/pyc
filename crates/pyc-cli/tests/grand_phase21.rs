@@ -36,8 +36,16 @@ fn run_cmd(exe: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 fn run_cpython(script: &Path) -> String {
-    let (code, stdout, stderr) = run_cmd(Path::new("/usr/bin/python3.14"), &[&script.to_string_lossy()]);
-    assert_eq!(code, 0, "CPython 3.14 failed on {}:\n{stderr}", script.display());
+    let (code, stdout, stderr) = run_cmd(
+        Path::new("/usr/bin/python3.14"),
+        &[&script.to_string_lossy()],
+    );
+    assert_eq!(
+        code,
+        0,
+        "CPython 3.14 failed on {}:\n{stderr}",
+        script.display()
+    );
     stdout
 }
 
@@ -140,12 +148,13 @@ print(fib(10), square(9))
     let sp = script.to_string_lossy().into_owned();
 
     // Slice to `fib` + `--no-decls` on lowered LLVM IR
-    let (code, sliced, stderr) = run_cmd(
-        &pyc_bin(),
-        &["dump-llvm", "--fn", "fib", "--no-decls", &sp],
-    );
+    let (code, sliced, stderr) =
+        run_cmd(&pyc_bin(), &["dump-llvm", "--fn", "fib", "--no-decls", &sp]);
     assert_eq!(code, 0, "dump-llvm --fn fib failed:\n{stderr}");
-    assert!(sliced.contains("; pyc-fn: fib\n"), "missing generic fib:\n{sliced}");
+    assert!(
+        sliced.contains("; pyc-fn: fib\n"),
+        "missing generic fib:\n{sliced}"
+    );
     assert!(
         sliced.contains("; pyc-fn: fib$i64\n"),
         "missing specialized fib$i64:\n{sliced}"
@@ -170,10 +179,8 @@ print(fib(10), square(9))
         "expected sliced post-O3 IR for fib:\n{opt_fib}"
     );
 
-    let (code, asm_fib, stderr) = run_cmd(
-        &pyc_bin(),
-        &["dump-llvm", "--stage=asm", "--fn=fib", &sp],
-    );
+    let (code, asm_fib, stderr) =
+        run_cmd(&pyc_bin(), &["dump-llvm", "--stage=asm", "--fn=fib", &sp]);
     assert_eq!(code, 0, "dump-llvm --stage=asm --fn=fib failed:\n{stderr}");
     assert!(
         asm_fib.contains("# pyc-fn: fib"),
@@ -229,7 +236,10 @@ print(helper.helper_mul(6, 7))
         .unwrap_or_else(|e| panic!("missing __main__.ll: {e}"));
     let helper_ll = fs::read_to_string(out_dir.join("helper.ll"))
         .unwrap_or_else(|e| panic!("missing helper.ll: {e}"));
-    assert!(main_ll.contains("define i32 @main()"), "missing main() in __main__.ll");
+    assert!(
+        main_ll.contains("define i32 @main()"),
+        "missing main() in __main__.ll"
+    );
     assert!(
         helper_ll.contains("; pyc-fn: helper_mul")
             && helper_ll.contains("define i64 @pyc_m0_entry()")
@@ -250,7 +260,10 @@ print(helper.helper_mul(6, 7))
             &main_py.to_string_lossy(),
         ],
     );
-    assert_eq!(code, 0, "dump-llvm --stage opt --all-modules failed:\n{stderr}");
+    assert_eq!(
+        code, 0,
+        "dump-llvm --stage opt --all-modules failed:\n{stderr}"
+    );
     assert!(opt_dir.join("__main__.opt.ll").is_file());
     assert!(opt_dir.join("helper.opt.ll").is_file());
 
@@ -298,7 +311,11 @@ print("sum_sq:", sum_sq(100))
         let p = PathBuf::from(os);
         let text = fs::read_to_string(&p)
             .unwrap_or_else(|e| panic!("expected emitted artifact {}: {e}", p.display()));
-        assert!(!text.trim().is_empty(), "emitted artifact {} was empty", p.display());
+        assert!(
+            !text.trim().is_empty(),
+            "emitted artifact {} was empty",
+            p.display()
+        );
     }
     let (rcode, rstdout, rstderr) = run_cmd(&out_bin, &[]);
     assert_eq!(rcode, 0, "built binary failed:\n{rstderr}");
@@ -317,20 +334,26 @@ print("sum_sq:", sum_sq(100))
             &script.to_string_lossy(),
         ],
     );
-    assert_eq!(code, 0, "pyc build --emit-clif --emit-llvm failed:\n{stderr}");
+    assert_eq!(
+        code, 0,
+        "pyc build --emit-clif --emit-llvm failed:\n{stderr}"
+    );
     let clif_txt = fs::read_to_string(dir.join("prog_clif.clif"))
         .unwrap_or_else(|e| panic!("expected prog_clif.clif: {e}"));
     let ll_txt = fs::read_to_string(dir.join("prog_clif.ll"))
         .unwrap_or_else(|e| panic!("expected prog_clif.ll: {e}"));
-    assert!(clif_txt.contains("function "), "expected Cranelift CLIF functions");
-    assert!(ll_txt.contains("define i32 @main()"), "expected LLVM IR main()");
+    assert!(
+        clif_txt.contains("function "),
+        "expected Cranelift CLIF functions"
+    );
+    assert!(
+        ll_txt.contains("define i32 @main()"),
+        "expected LLVM IR main()"
+    );
 
     // 3. Multi-module `pyc build --emit=ir,llvm`
-    fs::write(
-        dir.join("mylib.py"),
-        "def cube(x):\n    return x * x * x\n",
-    )
-    .unwrap_or_else(|e| panic!("write mylib.py failed: {e}"));
+    fs::write(dir.join("mylib.py"), "def cube(x):\n    return x * x * x\n")
+        .unwrap_or_else(|e| panic!("write mylib.py failed: {e}"));
     let multi_py = dir.join("multi.py");
     fs::write(&multi_py, "import mylib\nprint(mylib.cube(5))\n")
         .unwrap_or_else(|e| panic!("write multi.py failed: {e}"));

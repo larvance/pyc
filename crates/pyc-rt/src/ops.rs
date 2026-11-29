@@ -13,7 +13,7 @@ use crate::fmt;
 use crate::gc;
 use crate::heap::{
     BuiltinMethodKind, BuiltinType, CompiledThunk, PyException, PyFunc, PyGenKind, PyInstance,
-    PyIter, PyObject, dec_ref, with_rt, with_rt_mut, with_thread, with_thread_mut,
+    PyIter, PyObject, dec_ref, with_rt, with_thread, with_thread_mut,
 };
 use crate::object_model;
 use crate::val::{ObjId, PyVal};
@@ -76,28 +76,33 @@ pub fn clear_exc() {
 /// Sets a pending exception on the calling thread from `raise [exc]`.
 pub fn raise_val(exc: Option<PyVal>) {
     if let Some(v) = exc {
-        let to_set = with_rt_mut(|rt| {
+        let to_set = (|| {
             if let Some(id) = v.as_obj() {
-                if matches!(rt.get(id), Some(PyObject::Exception(_))) {
-                    rt.inc_ref_val(v);
+                if crate::arena::with_obj(id, |o| matches!(o, PyObject::Exception(_)))
+                    .unwrap_or(false)
+                {
+                    crate::arena::inc_ref_val(v);
                     return Some(v);
                 }
-                if let Some(PyObject::Class(c)) = rt.get(id).cloned()
-                    && c.is_exception
+                if let Some((cname, true)) = crate::arena::with_obj(id, |o| match o {
+                    PyObject::Class(c) => Some((c.name.clone(), c.is_exception)),
+                    _ => None,
+                })
+                .flatten()
                 {
-                    let inst = rt.alloc(PyObject::Exception(PyException {
+                    let inst = crate::heap::alloc(PyObject::Exception(PyException {
                         class: v,
-                        type_name: c.name,
+                        type_name: cname,
                         args: Vec::new(),
                         exceptions: None,
                     }));
-                    rt.inc_ref_val(inst);
+                    crate::arena::inc_ref_val(inst);
                     return Some(inst);
                 }
             }
-            rt.raise_msg("TypeError", "exceptions must derive from BaseException");
+            crate::heap::raise_msg("TypeError", "exceptions must derive from BaseException");
             None
-        });
+        })();
         if let Some(inst) = to_set {
             let old = with_thread_mut(|ts| {
                 if ts.captured_tb.is_empty() && !ts.tb_stack.is_empty() {
@@ -110,36 +115,41 @@ pub fn raise_val(exc: Option<PyVal>) {
             }
         }
     } else if !has_exc() {
-        with_rt_mut(|rt| {
-            rt.raise_msg("RuntimeError", "No active exception to reraise");
-        });
+        {
+            crate::heap::raise_msg("RuntimeError", "No active exception to reraise");
+        };
     }
 }
 
 /// Checks if exception `exc` matches `exc_type` (single exception class or tuple of classes).
 pub fn exc_matches(exc: PyVal, exc_type: PyVal) -> bool {
-    with_rt(|rt| {
-        let Some(exc_cls) = exc.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Exception(e)) => Some(e.class),
-            _ => None,
+    (|| {
+        let Some(exc_cls) = exc.as_obj().and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Exception(e) => Some(e.class),
+                _ => None,
+            }))
+            .flatten()
         }) else {
             return false;
         };
         if let Some(tid) = exc_type.as_obj()
-            && let Some(PyObject::Tuple(elts)) = rt.get(tid)
+            && let Some(PyObject::Tuple(elts)) = &crate::arena::snap(tid)
         {
-            return elts.iter().any(|&t| rt.is_subclass(exc_cls, t));
+            return elts
+                .iter()
+                .any(|&t| crate::heap::is_subclass_arena(exc_cls, t));
         }
-        rt.is_subclass(exc_cls, exc_type)
-    })
+        crate::heap::is_subclass_arena(exc_cls, exc_type)
+    })()
 }
 
 /// Exact Python floor division toward `-inf` for `i64` (sets `ZeroDivisionError` if `b == 0`).
 pub fn py_i64_floordiv(a: i64, b: i64) -> i64 {
     if b == 0 {
-        with_rt_mut(|rt| {
-            rt.raise_msg("ZeroDivisionError", "integer division or modulo by zero");
-        });
+        {
+            crate::heap::raise_msg("ZeroDivisionError", "integer division or modulo by zero");
+        };
         return 0;
     }
     let q = a.wrapping_div(b);
@@ -154,9 +164,9 @@ pub fn py_i64_floordiv(a: i64, b: i64) -> i64 {
 /// Exact Python modulo toward `-inf` for `i64` (sets `ZeroDivisionError` if `b == 0`).
 pub fn py_i64_mod(a: i64, b: i64) -> i64 {
     if b == 0 {
-        with_rt_mut(|rt| {
-            rt.raise_msg("ZeroDivisionError", "integer modulo by zero");
-        });
+        {
+            crate::heap::raise_msg("ZeroDivisionError", "integer modulo by zero");
+        };
         return 0;
     }
     let r = a.wrapping_rem(b);
@@ -200,68 +210,75 @@ pub fn py_truthy(v: PyVal) -> bool {
     if let Some(f) = v.as_float() {
         return f != 0.0;
     }
+    let Some(id) = v.as_obj() else {
+        return false;
+    };
 
-    // Check custom instance or NativeObj `__bool__` / `__len__` without holding lock!
-    let custom = with_rt(|rt| {
-        let id = v.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => {
-                if let Some(m) = rt.class_lookup(inst.class, "__bool__") {
-                    return Some((m, true, false));
-                }
-                if let Some(m) = rt.class_lookup(inst.class, "__len__") {
-                    return Some((m, false, false));
-                }
-                None
-            }
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__bool__") {
-                    return Some((*m, true, true));
-                }
-                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__len__") {
-                    return Some((*m, false, true));
-                }
-                None
-            }
-            _ => None,
-        }
-    });
-    if let Some((method, is_bool, bound)) = custom {
-        let res = if bound {
-            call_value(method, &[], &[])
-        } else {
-            call_value(method, &[v], &[])
-        };
-        if has_exc() {
-            return false;
-        }
-        return if is_bool {
-            res.as_bool().unwrap_or(true)
-        } else {
-            with_rt(|rt| rt.as_i64(res).unwrap_or(1) != 0)
-        };
+    enum T {
+        Val(bool),
+        Inst(PyVal),
+        Custom(PyVal, bool, bool),
+        View(ObjId),
     }
-
-    with_rt(|rt| {
-        let Some(id) = v.as_obj() else {
-            return false;
-        };
-        match rt.get(id) {
-            Some(PyObject::BigInt(bi)) => !bi.is_zero(),
-            Some(PyObject::Complex(r, i)) => *r != 0.0 || *i != 0.0,
-            Some(PyObject::Str(s)) => !s.is_empty(),
-            Some(PyObject::Bytes(b)) => !b.is_empty(),
-            Some(PyObject::List(xs)) => !xs.is_empty(),
-            Some(PyObject::Tuple(xs)) => !xs.is_empty(),
-            Some(PyObject::Dict(d)) => !d.is_empty(),
-            Some(PyObject::Set(s)) => !s.is_empty(),
-            Some(PyObject::DictView { dict_id, .. }) => {
-                matches!(rt.get(*dict_id), Some(PyObject::Dict(d)) if !d.is_empty())
+    // Single per-object read (zero lock for immutable str/bytes/tuple/bigint).
+    let t = crate::arena::with_obj(id, |o| match o {
+        PyObject::Instance(inst) => T::Inst(inst.class),
+        PyObject::NativeObj { attrs, .. } => {
+            if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__bool__") {
+                T::Custom(*m, true, true)
+            } else if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__len__") {
+                T::Custom(*m, false, true)
+            } else {
+                T::Val(true)
             }
-            Some(PyObject::Range { start, stop, step }) => range_len(*start, *stop, *step) > 0,
-            _ => true,
         }
+        PyObject::BigInt(bi) => T::Val(!bi.is_zero()),
+        PyObject::Complex(r, i) => T::Val(*r != 0.0 || *i != 0.0),
+        PyObject::Str(s) => T::Val(!s.is_empty()),
+        PyObject::Bytes(b) => T::Val(!b.is_empty()),
+        PyObject::List(xs) => T::Val(!xs.is_empty()),
+        PyObject::Tuple(xs) => T::Val(!xs.is_empty()),
+        PyObject::Dict(d) => T::Val(!d.is_empty()),
+        PyObject::Set(s) => T::Val(!s.is_empty()),
+        PyObject::DictView { dict_id, .. } => T::View(*dict_id),
+        PyObject::Range { start, stop, step } => T::Val(range_len(*start, *stop, *step) > 0),
+        _ => T::Val(true),
     })
+    .unwrap_or(T::Val(true));
+
+    let (method, is_bool, bound) = match t {
+        T::Val(b) => return b,
+        T::View(did) => {
+            return crate::arena::with_obj(
+                did,
+                |o| matches!(o, PyObject::Dict(d) if !d.is_empty()),
+            )
+            .unwrap_or(false);
+        }
+        T::Inst(cls) => {
+            if let Some(m) = crate::heap::class_lookup_arena(cls, "__bool__") {
+                (m, true, false)
+            } else if let Some(m) = crate::heap::class_lookup_arena(cls, "__len__") {
+                (m, false, false)
+            } else {
+                return true;
+            }
+        }
+        T::Custom(m, b, bound) => (m, b, bound),
+    };
+    let res = if bound {
+        call_value(method, &[], &[])
+    } else {
+        call_value(method, &[v], &[])
+    };
+    if has_exc() {
+        return false;
+    }
+    if is_bool {
+        res.as_bool().unwrap_or(true)
+    } else {
+        crate::heap::as_i64(res).unwrap_or(1) != 0
+    }
 }
 
 /// Computes `len(range(start, stop, step))` matching CPython exactly.
@@ -277,46 +294,52 @@ pub fn range_len(start: i64, stop: i64, step: i64) -> i64 {
 
 /// Evaluates `len(v)` (calling `__len__` on instances and NativeObjs).
 pub fn py_len(v: PyVal) -> Option<i64> {
-    let custom = with_rt(|rt| {
-        let id = v.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt.class_lookup(inst.class, "__len__").map(|m| (m, false)),
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == "__len__")
-                .map(|(_, m)| (*m, true)),
-            _ => None,
-        }
-    });
-    if let Some((method, bound)) = custom {
-        let res = if bound {
-            call_value(method, &[], &[])
-        } else {
-            call_value(method, &[v], &[])
-        };
-        if has_exc() {
-            return None;
-        }
-        return with_rt(|rt| rt.as_i64(res));
+    enum L {
+        Val(Option<i64>),
+        Inst(PyVal),
+        Custom(PyVal),
+        View(ObjId),
     }
-
-    with_rt(|rt| {
-        let id = v.as_obj()?;
-        match rt.get(id)? {
-            PyObject::Str(s) => Some(s.char_len() as i64),
-            PyObject::Bytes(b) => Some(b.len() as i64),
-            PyObject::List(xs) => Some(xs.len() as i64),
-            PyObject::Tuple(xs) => Some(xs.len() as i64),
-            PyObject::Dict(d) => Some(d.len() as i64),
-            PyObject::Set(s) => Some(s.len() as i64),
-            PyObject::DictView { dict_id, .. } => match rt.get(*dict_id) {
-                Some(PyObject::Dict(d)) => Some(d.len() as i64),
-                _ => Some(0),
-            },
-            PyObject::Range { start, stop, step } => Some(range_len(*start, *stop, *step)),
-            _ => None,
+    let id = v.as_obj()?;
+    let l = crate::arena::with_obj(id, |o| match o {
+        PyObject::Instance(inst) => L::Inst(inst.class),
+        PyObject::NativeObj { attrs, .. } => match attrs.iter().find(|(k, _)| k == "__len__") {
+            Some((_, m)) => L::Custom(*m),
+            None => L::Val(None),
+        },
+        PyObject::Str(s) => L::Val(Some(s.char_len() as i64)),
+        PyObject::Bytes(b) => L::Val(Some(b.len() as i64)),
+        PyObject::List(xs) => L::Val(Some(xs.len() as i64)),
+        PyObject::Tuple(xs) => L::Val(Some(xs.len() as i64)),
+        PyObject::Dict(d) => L::Val(Some(d.len() as i64)),
+        PyObject::Set(s) => L::Val(Some(s.len() as i64)),
+        PyObject::DictView { dict_id, .. } => L::View(*dict_id),
+        PyObject::Range { start, stop, step } => L::Val(Some(range_len(*start, *stop, *step))),
+        _ => L::Val(None),
+    })?;
+    let (method, bound) = match l {
+        L::Val(r) => return r,
+        L::View(did) => {
+            return Some(
+                crate::arena::with_obj(did, |o| match o {
+                    PyObject::Dict(d) => d.len() as i64,
+                    _ => 0,
+                })
+                .unwrap_or(0),
+            );
         }
-    })
+        L::Inst(cls) => (crate::heap::class_lookup_arena(cls, "__len__")?, false),
+        L::Custom(m) => (m, true),
+    };
+    let res = if bound {
+        call_value(method, &[], &[])
+    } else {
+        call_value(method, &[v], &[])
+    };
+    if has_exc() {
+        return None;
+    }
+    crate::heap::as_i64(res)
 }
 
 /// Dynamic binary operator with full Python semantics, BigInt auto-promotion, and reflected dunder dispatch.
@@ -340,28 +363,35 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
     };
 
     // 0. NativeObj forward & reflected dunder dispatch (`Path / "sub"`, `Counter + Counter`, `Fraction + Fraction`, etc.).
-    let (nat_lm, nat_rm) = with_rt(|rt| {
-        let lm = lhs.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                attrs.iter().find(|(k, _)| k == dunder_name).map(|(_, v)| *v)
-            }
-            _ => None,
+    let (nat_lm, nat_rm) = {
+        let lm = lhs.as_obj().and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::NativeObj { attrs, .. } => attrs
+                    .iter()
+                    .find(|(k, _)| k == dunder_name)
+                    .map(|(_, v)| *v),
+                _ => None,
+            }))
+            .flatten()
         });
-        let rm = rhs.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == rdunder_name)
-                .map(|(_, v)| *v),
-            _ => None,
+        let rm = rhs.as_obj().and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::NativeObj { attrs, .. } => attrs
+                    .iter()
+                    .find(|(k, _)| k == rdunder_name)
+                    .map(|(_, v)| *v),
+                _ => None,
+            }))
+            .flatten()
         });
         (lm, rm)
-    });
+    };
     if let Some(m) = nat_lm {
         let r = call_value(m, &[rhs], &[]);
         if has_exc() {
             return PyVal::NONE;
         }
-        if !with_rt(|rt| rt.is_not_implemented(r)) {
+        if !crate::heap::is_not_implemented_val(r) {
             return r;
         }
     }
@@ -370,28 +400,38 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         if has_exc() {
             return PyVal::NONE;
         }
-        if !with_rt(|rt| rt.is_not_implemented(r)) {
+        if !crate::heap::is_not_implemented_val(r) {
             return r;
         }
     }
 
-    let (lhs_cls, rhs_cls, lhs_method, rhs_rmethod, rhs_is_strict_sub) = with_rt(|rt| {
-        let lc = lhs.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Instance(inst)) => Some(inst.class),
-            _ => None,
+    let (lhs_cls, rhs_cls, lhs_method, rhs_rmethod, rhs_is_strict_sub) = {
+        let lc = lhs.as_obj().and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Instance(inst) => Some(inst.class),
+                _ => None,
+            }))
+            .flatten()
         });
-        let rc = rhs.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Instance(inst)) => Some(inst.class),
-            _ => None,
+        let rc = rhs.as_obj().and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Instance(inst) => Some(inst.class),
+                _ => None,
+            }))
+            .flatten()
         });
-        let lm = lc.and_then(|c| rt.class_lookup(c, dunder_name));
-        let rm = rc.and_then(|c| rt.class_lookup(c, rdunder_name));
+        let lm = lc.and_then(|c| crate::heap::class_lookup_arena(c, dunder_name));
+        let rm = rc.and_then(|c| crate::heap::class_lookup_arena(c, rdunder_name));
         let strict_sub = match (lc, rc) {
-            (Some(l), Some(r)) if l != r => rt.is_subclass(r, l) && rm.is_some() && rt.class_lookup(l, rdunder_name) != rm,
+            (Some(l), Some(r)) if l != r => {
+                crate::heap::is_subclass_arena(r, l)
+                    && rm.is_some()
+                    && crate::heap::class_lookup_arena(l, rdunder_name) != rm
+            }
             _ => false,
         };
         (lc, rc, lm, rm, strict_sub)
-    });
+    };
 
     if lhs_cls.is_some() || rhs_cls.is_some() {
         let mut tried_r = false;
@@ -402,7 +442,7 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             if has_exc() {
                 return PyVal::NONE;
             }
-            if !with_rt(|rt| rt.is_not_implemented(r)) {
+            if !crate::heap::is_not_implemented_val(r) {
                 return r;
             }
         }
@@ -411,7 +451,7 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             if has_exc() {
                 return PyVal::NONE;
             }
-            if !with_rt(|rt| rt.is_not_implemented(r)) {
+            if !crate::heap::is_not_implemented_val(r) {
                 return r;
             }
         }
@@ -420,14 +460,15 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             if has_exc() {
                 return PyVal::NONE;
             }
-            if !with_rt(|rt| rt.is_not_implemented(r)) {
+            if !crate::heap::is_not_implemented_val(r) {
                 return r;
             }
         }
         // Both returned NotImplemented (or neither defined the op) -> TypeError!
-        return with_rt_mut(|rt| {
-            rt.raise_msg("TypeError", "unsupported operand type(s) for binary operator")
-        });
+        return crate::heap::raise_msg(
+            "TypeError",
+            "unsupported operand type(s) for binary operator",
+        );
     }
 
     // 2. Fast inline int + inline int path!
@@ -459,49 +500,48 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             }
             BINOP_DIV => {
                 if b == 0 {
-                    return with_rt_mut(|rt| rt.raise_msg("ZeroDivisionError", "division by zero"));
+                    return crate::heap::raise_msg("ZeroDivisionError", "division by zero");
                 }
                 return PyVal::from_float((a as f64) / (b as f64));
             }
             BINOP_FLOORDIV => {
                 if b == 0 {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("ZeroDivisionError", "integer division or modulo by zero")
-                    });
+                    return crate::heap::raise_msg(
+                        "ZeroDivisionError",
+                        "integer division or modulo by zero",
+                    );
                 }
                 let q = py_i64_floordiv(a, b);
-                return with_rt_mut(|rt| rt.make_int(q));
+                return crate::heap::make_int(q);
             }
             BINOP_MOD => {
                 if b == 0 {
-                    return with_rt_mut(|rt| {
-                        rt.raise_msg("ZeroDivisionError", "integer modulo by zero")
-                    });
+                    return crate::heap::raise_msg("ZeroDivisionError", "integer modulo by zero");
                 }
                 let r = py_i64_mod(a, b);
-                return with_rt_mut(|rt| rt.make_int(r));
+                return crate::heap::make_int(r);
             }
-            BINOP_BITAND => return with_rt_mut(|rt| rt.make_int(a & b)),
-            BINOP_BITOR => return with_rt_mut(|rt| rt.make_int(a | b)),
-            BINOP_BITXOR => return with_rt_mut(|rt| rt.make_int(a ^ b)),
+            BINOP_BITAND => return crate::heap::make_int(a & b),
+            BINOP_BITOR => return crate::heap::make_int(a | b),
+            BINOP_BITXOR => return crate::heap::make_int(a ^ b),
             _ => {}
         }
     }
 
     // 3. General BigInt / Float / Complex / Str / List / Tuple / Set / Dict operations.
-    let res = with_rt_mut(|rt| {
+    let res = (|| {
         // Exact arbitrary-precision integer arithmetic (`int` / `bool` / `BigInt`).
-        if let (Some(a), Some(b)) = (rt.as_bigint(lhs), rt.as_bigint(rhs))
+        if let (Some(a), Some(b)) = (crate::heap::as_bigint(lhs), crate::heap::as_bigint(rhs))
             && !lhs.is_float()
             && !rhs.is_float()
         {
             return match op {
-                BINOP_ADD => rt.make_bigint(a + b),
-                BINOP_SUB => rt.make_bigint(a - b),
-                BINOP_MUL => rt.make_bigint(a * b),
+                BINOP_ADD => crate::heap::make_bigint(a + b),
+                BINOP_SUB => crate::heap::make_bigint(a - b),
+                BINOP_MUL => crate::heap::make_bigint(a * b),
                 BINOP_DIV => {
                     if b.is_zero() {
-                        rt.raise_msg("ZeroDivisionError", "division by zero")
+                        crate::heap::raise_msg("ZeroDivisionError", "division by zero")
                     } else {
                         PyVal::from_float(
                             a.to_f64().unwrap_or(f64::INFINITY)
@@ -511,16 +551,19 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 }
                 BINOP_FLOORDIV => {
                     if b.is_zero() {
-                        rt.raise_msg("ZeroDivisionError", "integer division or modulo by zero")
+                        crate::heap::raise_msg(
+                            "ZeroDivisionError",
+                            "integer division or modulo by zero",
+                        )
                     } else {
-                        rt.make_bigint(bigint_div_floor(&a, &b))
+                        crate::heap::make_bigint(bigint_div_floor(&a, &b))
                     }
                 }
                 BINOP_MOD => {
                     if b.is_zero() {
-                        rt.raise_msg("ZeroDivisionError", "integer modulo by zero")
+                        crate::heap::raise_msg("ZeroDivisionError", "integer modulo by zero")
                     } else {
-                        rt.make_bigint(bigint_mod_floor(&a, &b))
+                        crate::heap::make_bigint(bigint_mod_floor(&a, &b))
                     }
                 }
                 BINOP_POW => {
@@ -528,44 +571,47 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                         let af = a.to_f64().unwrap_or(0.0);
                         let bf = b.to_f64().unwrap_or(0.0);
                         if af == 0.0 {
-                            rt.raise_msg("ZeroDivisionError", "0.0 cannot be raised to a negative power")
+                            crate::heap::raise_msg(
+                                "ZeroDivisionError",
+                                "0.0 cannot be raised to a negative power",
+                            )
                         } else {
                             PyVal::from_float(af.powf(bf))
                         }
                     } else if let Some(exp) = b.to_u32() {
-                        rt.make_bigint(a.pow(exp))
+                        crate::heap::make_bigint(a.pow(exp))
                     } else {
-                        rt.raise_msg("OverflowError", "exponent too large")
+                        crate::heap::raise_msg("OverflowError", "exponent too large")
                     }
                 }
-                BINOP_BITAND => rt.make_bigint(a & b),
-                BINOP_BITOR => rt.make_bigint(a | b),
-                BINOP_BITXOR => rt.make_bigint(a ^ b),
+                BINOP_BITAND => crate::heap::make_bigint(a & b),
+                BINOP_BITOR => crate::heap::make_bigint(a | b),
+                BINOP_BITXOR => crate::heap::make_bigint(a ^ b),
                 BINOP_LSHIFT => {
                     if b.is_negative() {
-                        rt.raise_msg("ValueError", "negative shift count")
+                        crate::heap::raise_msg("ValueError", "negative shift count")
                     } else if let Some(sh) = b.to_usize() {
-                        rt.make_bigint(a << sh)
+                        crate::heap::make_bigint(a << sh)
                     } else {
-                        rt.raise_msg("OverflowError", "shift count too large")
+                        crate::heap::raise_msg("OverflowError", "shift count too large")
                     }
                 }
                 BINOP_RSHIFT => {
                     if b.is_negative() {
-                        rt.raise_msg("ValueError", "negative shift count")
+                        crate::heap::raise_msg("ValueError", "negative shift count")
                     } else if let Some(sh) = b.to_usize() {
-                        rt.make_bigint(a >> sh)
+                        crate::heap::make_bigint(a >> sh)
                     } else {
-                        rt.make_int(if a.is_negative() { -1 } else { 0 })
+                        crate::heap::make_int(if a.is_negative() { -1 } else { 0 })
                     }
                 }
-                _ => rt.raise_msg("TypeError", "unsupported operand type(s)"),
+                _ => crate::heap::raise_msg("TypeError", "unsupported operand type(s)"),
             };
         }
 
         // Float / mixed numeric arithmetic.
         if (lhs.is_float() || rhs.is_float())
-            && let (Some(a), Some(b)) = (rt.as_f64(lhs), rt.as_f64(rhs))
+            && let (Some(a), Some(b)) = (crate::heap::as_f64(lhs), crate::heap::as_f64(rhs))
         {
             return match op {
                 BINOP_ADD => PyVal::from_float(a + b),
@@ -573,83 +619,85 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 BINOP_MUL => PyVal::from_float(a * b),
                 BINOP_DIV => {
                     if b == 0.0 {
-                        rt.raise_msg("ZeroDivisionError", "float division by zero")
+                        crate::heap::raise_msg("ZeroDivisionError", "float division by zero")
                     } else {
                         PyVal::from_float(a / b)
                     }
                 }
                 BINOP_FLOORDIV => {
                     if b == 0.0 {
-                        rt.raise_msg("ZeroDivisionError", "float floor division by zero")
+                        crate::heap::raise_msg("ZeroDivisionError", "float floor division by zero")
                     } else {
                         PyVal::from_float((a / b).floor())
                     }
                 }
                 BINOP_MOD => {
                     if b == 0.0 {
-                        rt.raise_msg("ZeroDivisionError", "float modulo")
+                        crate::heap::raise_msg("ZeroDivisionError", "float modulo")
                     } else {
                         let q = (a / b).floor();
                         PyVal::from_float(a - q * b)
                     }
                 }
                 BINOP_POW => PyVal::from_float(a.powf(b)),
-                _ => rt.raise_msg("TypeError", "unsupported float operand"),
+                _ => crate::heap::raise_msg("TypeError", "unsupported float operand"),
             };
         }
 
         // Complex arithmetic.
         let as_complex = |v: PyVal| -> Option<(f64, f64)> {
             if let Some(id) = v.as_obj()
-                && let Some(PyObject::Complex(r, i)) = rt.get(id)
+                && let Some(PyObject::Complex(r, i)) = &crate::arena::snap(id)
             {
                 return Some((*r, *i));
             }
-            rt.as_f64(v).map(|r| (r, 0.0))
+            crate::heap::as_f64(v).map(|r| (r, 0.0))
         };
-        let lhs_is_complex = lhs
-            .as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Complex(_, _))));
-        let rhs_is_complex = rhs
-            .as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Complex(_, _))));
+        let lhs_is_complex = lhs.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::Complex(_, _))).unwrap_or(false)
+        });
+        let rhs_is_complex = rhs.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::Complex(_, _))).unwrap_or(false)
+        });
         if (lhs_is_complex || rhs_is_complex)
             && let (Some((ar, ai)), Some((br, bi))) = (as_complex(lhs), as_complex(rhs))
         {
             return match op {
-                BINOP_ADD => rt.alloc(PyObject::Complex(ar + br, ai + bi)),
-                BINOP_SUB => rt.alloc(PyObject::Complex(ar - br, ai - bi)),
-                BINOP_MUL => rt.alloc(PyObject::Complex(ar * br - ai * bi, ar * bi + ai * br)),
+                BINOP_ADD => crate::heap::alloc(PyObject::Complex(ar + br, ai + bi)),
+                BINOP_SUB => crate::heap::alloc(PyObject::Complex(ar - br, ai - bi)),
+                BINOP_MUL => {
+                    crate::heap::alloc(PyObject::Complex(ar * br - ai * bi, ar * bi + ai * br))
+                }
                 BINOP_DIV => {
                     let denom = br * br + bi * bi;
                     if denom == 0.0 {
-                        rt.raise_msg("ZeroDivisionError", "complex division by zero")
+                        crate::heap::raise_msg("ZeroDivisionError", "complex division by zero")
                     } else {
-                        rt.alloc(PyObject::Complex(
+                        crate::heap::alloc(PyObject::Complex(
                             (ar * br + ai * bi) / denom,
                             (ai * br - ar * bi) / denom,
                         ))
                     }
                 }
-                _ => rt.raise_msg("TypeError", "unsupported complex operation"),
+                _ => crate::heap::raise_msg("TypeError", "unsupported complex operation"),
             };
         }
 
         // String concatenation & repetition (`"a" + "b"`, `"a" * 3`, `3 * "a"`).
-        let lhs_obj = lhs.as_obj().and_then(|id| rt.get(id).cloned());
-        let rhs_obj = rhs.as_obj().and_then(|id| rt.get(id).cloned());
+        let lhs_obj = lhs.as_obj().and_then(crate::arena::snap);
+        let rhs_obj = rhs.as_obj().and_then(crate::arena::snap);
 
         match (op, lhs_obj, rhs_obj) {
             (BINOP_ADD, Some(PyObject::Str(a)), Some(PyObject::Str(b))) => {
-                rt.make_pystr(a.concat(&b))
+                crate::heap::make_pystr(a.concat(&b))
             }
-            (BINOP_MUL, Some(PyObject::Str(s)), _) if rt.as_i64(rhs).is_some() => {
-                let n = rt.as_i64(rhs).unwrap_or(0).max(0) as usize;
-                rt.make_pystr(s.repeat(n))
+            (BINOP_MUL, Some(PyObject::Str(s)), _) if crate::heap::as_i64(rhs).is_some() => {
+                let n = crate::heap::as_i64(rhs).unwrap_or(0).max(0) as usize;
+                crate::heap::make_pystr(s.repeat(n))
             }
-            (BINOP_MUL, _, Some(PyObject::Str(s))) if rt.as_i64(lhs).is_some() => {
-                let n = rt.as_i64(lhs).unwrap_or(0).max(0) as usize;
-                rt.make_pystr(s.repeat(n))
+            (BINOP_MUL, _, Some(PyObject::Str(s))) if crate::heap::as_i64(lhs).is_some() => {
+                let n = crate::heap::as_i64(lhs).unwrap_or(0).max(0) as usize;
+                crate::heap::make_pystr(s.repeat(n))
             }
             (BINOP_MOD, Some(PyObject::Str(_)), _) => {
                 // Handled below via re-entrancy-safe `fmt::py_printf_format`.
@@ -657,47 +705,47 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             }
             (BINOP_ADD, Some(PyObject::Bytes(mut a)), Some(PyObject::Bytes(b))) => {
                 a.extend_from_slice(&b);
-                rt.alloc(PyObject::Bytes(a))
+                crate::heap::alloc(PyObject::Bytes(a))
             }
-            (BINOP_MUL, Some(PyObject::Bytes(bs)), _) if rt.as_i64(rhs).is_some() => {
-                let n = rt.as_i64(rhs).unwrap_or(0).max(0) as usize;
-                rt.alloc(PyObject::Bytes(bs.repeat(n)))
+            (BINOP_MUL, Some(PyObject::Bytes(bs)), _) if crate::heap::as_i64(rhs).is_some() => {
+                let n = crate::heap::as_i64(rhs).unwrap_or(0).max(0) as usize;
+                crate::heap::alloc(PyObject::Bytes(bs.repeat(n)))
             }
-            (BINOP_MUL, _, Some(PyObject::Bytes(bs))) if rt.as_i64(lhs).is_some() => {
-                let n = rt.as_i64(lhs).unwrap_or(0).max(0) as usize;
-                rt.alloc(PyObject::Bytes(bs.repeat(n)))
+            (BINOP_MUL, _, Some(PyObject::Bytes(bs))) if crate::heap::as_i64(lhs).is_some() => {
+                let n = crate::heap::as_i64(lhs).unwrap_or(0).max(0) as usize;
+                crate::heap::alloc(PyObject::Bytes(bs.repeat(n)))
             }
             (BINOP_ADD, Some(PyObject::List(a)), Some(PyObject::List(b))) => {
-                let res = a.concat_with(&b, |bi| rt.alloc(PyObject::BigInt(bi)));
-                rt.alloc_pylist(res)
+                let res = a.concat_with(&b, |bi| crate::heap::alloc(PyObject::BigInt(bi)));
+                crate::heap::alloc_pylist(res)
             }
-            (BINOP_MUL, Some(PyObject::List(xs)), _) if rt.as_i64(rhs).is_some() => {
-                let n = rt.as_i64(rhs).unwrap_or(0).max(0) as usize;
-                rt.alloc_pylist(xs.repeat(n))
+            (BINOP_MUL, Some(PyObject::List(xs)), _) if crate::heap::as_i64(rhs).is_some() => {
+                let n = crate::heap::as_i64(rhs).unwrap_or(0).max(0) as usize;
+                crate::heap::alloc_pylist(xs.repeat(n))
             }
-            (BINOP_MUL, _, Some(PyObject::List(xs))) if rt.as_i64(lhs).is_some() => {
-                let n = rt.as_i64(lhs).unwrap_or(0).max(0) as usize;
-                rt.alloc_pylist(xs.repeat(n))
+            (BINOP_MUL, _, Some(PyObject::List(xs))) if crate::heap::as_i64(lhs).is_some() => {
+                let n = crate::heap::as_i64(lhs).unwrap_or(0).max(0) as usize;
+                crate::heap::alloc_pylist(xs.repeat(n))
             }
             (BINOP_ADD, Some(PyObject::Tuple(mut a)), Some(PyObject::Tuple(b))) => {
                 a.extend(b);
-                rt.alloc(PyObject::Tuple(a))
+                crate::heap::alloc(PyObject::Tuple(a))
             }
-            (BINOP_MUL, Some(PyObject::Tuple(xs)), _) if rt.as_i64(rhs).is_some() => {
-                let n = rt.as_i64(rhs).unwrap_or(0).max(0) as usize;
+            (BINOP_MUL, Some(PyObject::Tuple(xs)), _) if crate::heap::as_i64(rhs).is_some() => {
+                let n = crate::heap::as_i64(rhs).unwrap_or(0).max(0) as usize;
                 let mut out = Vec::with_capacity(xs.len().saturating_mul(n));
                 for _ in 0..n {
                     out.extend_from_slice(&xs);
                 }
-                rt.alloc(PyObject::Tuple(out))
+                crate::heap::alloc(PyObject::Tuple(out))
             }
-            (BINOP_MUL, _, Some(PyObject::Tuple(xs))) if rt.as_i64(lhs).is_some() => {
-                let n = rt.as_i64(lhs).unwrap_or(0).max(0) as usize;
+            (BINOP_MUL, _, Some(PyObject::Tuple(xs))) if crate::heap::as_i64(lhs).is_some() => {
+                let n = crate::heap::as_i64(lhs).unwrap_or(0).max(0) as usize;
                 let mut out = Vec::with_capacity(xs.len().saturating_mul(n));
                 for _ in 0..n {
                     out.extend_from_slice(&xs);
                 }
-                rt.alloc(PyObject::Tuple(out))
+                crate::heap::alloc(PyObject::Tuple(out))
             }
             (BINOP_BITOR, Some(PyObject::Dict(_)), Some(PyObject::Dict(_)))
             | (
@@ -724,9 +772,12 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 // Handled below using O(N) hash operations without holding `RUNTIME` borrow!
                 PyVal::STOP_ITER
             }
-            _ => rt.raise_msg("TypeError", "unsupported operand type(s) for binary operator"),
+            _ => crate::heap::raise_msg(
+                "TypeError",
+                "unsupported operand type(s) for binary operator",
+            ),
         }
-    });
+    })();
 
     // Finish Str `%`, Dict `|`, Set `|`, `&`, `-`, `^`, and DictView set algebra without holding lock.
     if !res.is_stop_iter() {
@@ -742,30 +793,38 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         Set(ObjId, ObjId),
         ViewSetLike,
     }
-    let sd = with_rt(|rt| {
+    let sd = (|| {
         let (aid, bid) = (lhs.as_obj(), rhs.as_obj());
-        match (aid.and_then(|i| rt.get(i)), bid.and_then(|i| rt.get(i))) {
-            (Some(PyObject::Dict(_)), Some(PyObject::Dict(_))) => {
-                Some(SetOrDict::Dict(aid?, bid?))
-            }
-            (Some(PyObject::Set(_)), Some(PyObject::Set(_))) => {
-                Some(SetOrDict::Set(aid?, bid?))
-            }
+        let kind_of = |id: Option<ObjId>| {
+            id.and_then(|i| {
+                crate::arena::with_obj(i, |o| match o {
+                    PyObject::Dict(_) => 1u8,
+                    PyObject::Set(_) => 2u8,
+                    _ => 0u8,
+                })
+            })
+            .unwrap_or(0)
+        };
+        match (kind_of(aid), kind_of(bid)) {
+            (1, 1) => Some(SetOrDict::Dict(aid?, bid?)),
+            (2, 2) => Some(SetOrDict::Set(aid?, bid?)),
             _ => Some(SetOrDict::ViewSetLike),
         }
-    });
+    })();
 
     match sd {
         Some(SetOrDict::Dict(aid, bid)) => {
-            let base = with_rt(|rt| match rt.get(aid) {
-                Some(PyObject::Dict(a)) => a.clone(),
+            let base = crate::arena::with_obj(aid, |o| match o {
+                PyObject::Dict(a) => a.clone(),
                 _ => crate::dict_storage::PyDict::new(),
-            });
-            let out = with_rt_mut(|rt| rt.alloc(PyObject::Dict(base)));
-            let b_pairs = with_rt(|rt| match rt.get(bid) {
-                Some(PyObject::Dict(b)) => b.pairs_vec(),
+            })
+            .unwrap_or_default();
+            let out = crate::heap::alloc(PyObject::Dict(base));
+            let b_pairs = crate::arena::with_obj(bid, |o| match o {
+                PyObject::Dict(b) => b.pairs_vec(),
                 _ => Vec::new(),
-            });
+            })
+            .unwrap_or_default();
             if let Some(oid) = out.as_obj() {
                 for (k, v) in b_pairs {
                     if dict_storage::dict_set(oid, k, v).is_err() {
@@ -809,20 +868,20 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         BINOP_RSHIFT => "__irshift__",
         _ => "",
     };
-    let inst_method = with_rt(|rt| {
+    let inst_method = (|| {
         if let Some(id) = lhs.as_obj()
-            && let Some(PyObject::Instance(inst)) = rt.get(id)
+            && let Some(PyObject::Instance(inst)) = &crate::arena::snap(id)
         {
-            return rt.class_lookup(inst.class, idunder);
+            return crate::heap::class_lookup_arena(inst.class, idunder);
         }
         None
-    });
+    })();
     if let Some(method) = inst_method {
         let res = call_value(method, &[lhs, rhs], &[]);
         if has_exc() {
             return PyVal::NONE;
         }
-        if !with_rt(|rt| rt.is_not_implemented(res)) {
+        if !crate::heap::is_not_implemented_val(res) {
             return res;
         }
     }
@@ -835,11 +894,11 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         SetInplaceOp(u8),
         Fallback,
     }
-    let kind = with_rt(|rt| {
+    let kind = (|| {
         let Some(lid) = lhs.as_obj() else {
             return InplaceBuiltin::Fallback;
         };
-        match (op, rt.get(lid)) {
+        match (op, &crate::arena::snap(lid)) {
             (BINOP_ADD, Some(PyObject::List(_))) => InplaceBuiltin::ListExtend,
             (BINOP_BITOR, Some(PyObject::Dict(_))) => InplaceBuiltin::DictUpdate,
             (BINOP_BITOR, Some(PyObject::Set(_))) => InplaceBuiltin::SetUpdate,
@@ -848,7 +907,7 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             }
             _ => InplaceBuiltin::Fallback,
         }
-    });
+    })();
     match kind {
         InplaceBuiltin::ListExtend => {
             py_list_extend(lhs, rhs);
@@ -867,40 +926,47 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 return lhs;
             };
             let Some(rid) = rhs.as_obj() else {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "unsupported operand type(s) for set in-place op")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "unsupported operand type(s) for set in-place op",
+                );
             };
-            let is_rhs_set = with_rt(|rt| matches!(rt.get(rid), Some(PyObject::Set(_))));
+            let is_rhs_set =
+                crate::arena::with_obj(rid, |o| matches!(o, PyObject::Set(_))).unwrap_or(false);
             if !is_rhs_set {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg("TypeError", "unsupported operand type(s) for set in-place op")
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "unsupported operand type(s) for set in-place op",
+                );
             }
             let new_set_val = dict_storage::set_binop(sop, lid, rid);
             if has_exc() {
                 return PyVal::NONE;
             }
-            let new_set = with_rt(|rt| {
-                new_set_val.as_obj().and_then(|nid| match rt.get(nid) {
-                    Some(PyObject::Set(s)) => Some(s.clone()),
+            let new_set = new_set_val.as_obj().and_then(|nid| {
+                (crate::arena::with_obj(nid, |__o| match __o {
+                    PyObject::Set(s) => Some(s.clone()),
                     _ => None,
-                })
+                }))
+                .flatten()
             });
             if let Some(ns) = new_set {
-                let evicted: Vec<_> = with_rt_mut(|rt| {
+                let evicted: Vec<_> = {
                     let new_items: Vec<PyVal> = ns.items_vec();
                     for v in new_items {
-                        rt.inc_ref_val(v);
+                        crate::arena::inc_ref_val(v);
                     }
-                    if let Some(PyObject::Set(cur)) = rt.get_mut(lid) {
-                        let old = cur.clear();
-                        *cur = ns;
-                        old.into_iter().filter_map(PyVal::as_obj).collect()
-                    } else {
-                        Vec::new()
-                    }
-                });
+                    crate::arena::with_obj_mut(lid, |o| {
+                        if let PyObject::Set(cur) = o {
+                            let old = cur.clear();
+                            *cur = ns;
+                            old.into_iter().filter_map(PyVal::as_obj).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default()
+                };
                 if !evicted.is_empty() {
                     crate::heap::dec_ref_many(evicted);
                 }
@@ -923,17 +989,19 @@ pub fn py_unaryop(op: u8, val: PyVal) -> PyVal {
         UNARY_INVERT => "__invert__",
         _ => "",
     };
-    let custom = with_rt(|rt| {
+    let custom = (|| {
         let id = val.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt.class_lookup(inst.class, dunder).map(|m| (m, false)),
+        match &crate::arena::snap(id) {
+            Some(PyObject::Instance(inst)) => {
+                crate::heap::class_lookup_arena(inst.class, dunder).map(|m| (m, false))
+            }
             Some(PyObject::NativeObj { attrs, .. }) => attrs
                 .iter()
                 .find(|(k, _)| k == dunder)
                 .map(|(_, m)| (*m, true)),
             _ => None,
         }
-    });
+    })();
     if let Some((m, bound)) = custom {
         return if bound {
             call_value(m, &[], &[])
@@ -942,14 +1010,14 @@ pub fn py_unaryop(op: u8, val: PyVal) -> PyVal {
         };
     }
 
-    with_rt_mut(|rt| {
-        if let Some(bi) = rt.as_bigint(val)
+    (|| {
+        if let Some(bi) = crate::heap::as_bigint(val)
             && !val.is_float()
         {
             return match op {
-                UNARY_POS => rt.make_bigint(bi),
-                UNARY_NEG => rt.make_bigint(-bi),
-                UNARY_INVERT => rt.make_bigint(!bi),
+                UNARY_POS => crate::heap::make_bigint(bi),
+                UNARY_NEG => crate::heap::make_bigint(-bi),
+                UNARY_INVERT => crate::heap::make_bigint(!bi),
                 _ => PyVal::NONE,
             };
         }
@@ -957,11 +1025,11 @@ pub fn py_unaryop(op: u8, val: PyVal) -> PyVal {
             return match op {
                 UNARY_POS => PyVal::from_float(f),
                 UNARY_NEG => PyVal::from_float(-f),
-                _ => rt.raise_msg("TypeError", "bad operand type for unary ~: 'float'"),
+                _ => crate::heap::raise_msg("TypeError", "bad operand type for unary ~: 'float'"),
             };
         }
-        rt.raise_msg("TypeError", "bad operand type for unary operator")
-    })
+        crate::heap::raise_msg("TypeError", "bad operand type for unary operator")
+    })()
 }
 
 /// Exact structural Python equality (`a == b`), handling `int`/`float`/`bool`, containers, and `__eq__`.
@@ -975,10 +1043,10 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
     }
 
     // Custom `__eq__` on user instance or NativeObj (with CPython `NotImplemented` reflection!).
-    let (lhs_eq, rhs_eq) = with_rt(|rt| {
-        let le = a.as_obj().and_then(|id| match rt.get(id) {
+    let (lhs_eq, rhs_eq) = {
+        let le = a.as_obj().and_then(|id| match &crate::arena::snap(id) {
             Some(PyObject::Instance(inst)) => {
-                rt.class_lookup(inst.class, "__eq__").map(|m| (m, false))
+                crate::heap::class_lookup_arena(inst.class, "__eq__").map(|m| (m, false))
             }
             Some(PyObject::NativeObj { attrs, .. }) => attrs
                 .iter()
@@ -986,9 +1054,9 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
                 .map(|(_, m)| (*m, true)),
             _ => None,
         });
-        let re = b.as_obj().and_then(|id| match rt.get(id) {
+        let re = b.as_obj().and_then(|id| match &crate::arena::snap(id) {
             Some(PyObject::Instance(inst)) => {
-                rt.class_lookup(inst.class, "__eq__").map(|m| (m, false))
+                crate::heap::class_lookup_arena(inst.class, "__eq__").map(|m| (m, false))
             }
             Some(PyObject::NativeObj { attrs, .. }) => attrs
                 .iter()
@@ -997,7 +1065,7 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
             _ => None,
         });
         (le, re)
-    });
+    };
     if let Some((m, bound)) = lhs_eq {
         let res = if bound {
             call_value(m, &[b], &[])
@@ -1007,7 +1075,7 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
         if has_exc() {
             return false;
         }
-        if !with_rt(|rt| rt.is_not_implemented(res)) {
+        if !crate::heap::is_not_implemented_val(res) {
             return py_truthy(res);
         }
     }
@@ -1020,26 +1088,26 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
         if has_exc() {
             return false;
         }
-        if !with_rt(|rt| rt.is_not_implemented(res)) {
+        if !crate::heap::is_not_implemented_val(res) {
             return py_truthy(res);
         }
     }
 
     // Numeric cross-type equality (`1 == 1.0 == True`).
-    let num_eq = with_rt(|rt| {
-        if let (Some(ai), Some(bi)) = (rt.as_bigint(a), rt.as_bigint(b))
+    let num_eq = (|| {
+        if let (Some(ai), Some(bi)) = (crate::heap::as_bigint(a), crate::heap::as_bigint(b))
             && !a.is_float()
             && !b.is_float()
         {
             return Some(ai == bi);
         }
         if (a.is_float() || b.is_float())
-            && let (Some(af), Some(bf)) = (rt.as_f64(a), rt.as_f64(b))
+            && let (Some(af), Some(bf)) = (crate::heap::as_f64(a), crate::heap::as_f64(b))
         {
             return Some(af == bf);
         }
         None
-    });
+    })();
     if let Some(eq) = num_eq {
         return eq;
     }
@@ -1053,29 +1121,31 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
         SetLike,
     }
 
-    let pair = with_rt_mut(|rt| {
+    let pair = (|| {
         let (Some(aid), Some(bid)) = (a.as_obj(), b.as_obj()) else {
             return Pair::Bool(false);
         };
-        if matches!(rt.get(aid), Some(PyObject::List(_)))
-            && matches!(rt.get(bid), Some(PyObject::List(_)))
+        if crate::arena::with_obj(aid, |o| matches!(o, PyObject::List(_))).unwrap_or(false)
+            && crate::arena::with_obj(bid, |o| matches!(o, PyObject::List(_))).unwrap_or(false)
         {
-            let la = match rt.get(aid) {
-                Some(PyObject::List(x)) => x.len(),
+            let la = (crate::arena::with_obj(aid, |__o| match __o {
+                PyObject::List(x) => x.len(),
                 _ => 0,
-            };
-            let lb = match rt.get(bid) {
-                Some(PyObject::List(y)) => y.len(),
+            }))
+            .unwrap_or(0);
+            let lb = (crate::arena::with_obj(bid, |__o| match __o {
+                PyObject::List(y) => y.len(),
                 _ => 0,
-            };
+            }))
+            .unwrap_or(0);
             if la != lb {
                 return Pair::Bool(false);
             }
-            let xs = rt.list_to_vals(aid).unwrap_or_default();
-            let ys = rt.list_to_vals(bid).unwrap_or_default();
+            let xs = crate::heap::list_to_vals(aid).unwrap_or_default();
+            let ys = crate::heap::list_to_vals(bid).unwrap_or_default();
             return Pair::Seq(xs, ys);
         }
-        match (rt.get(aid), rt.get(bid)) {
+        match (&crate::arena::snap(aid), &crate::arena::snap(bid)) {
             (Some(PyObject::Str(x)), Some(PyObject::Str(y))) => Pair::Bool(x == y),
             (Some(PyObject::Bytes(x)), Some(PyObject::Bytes(y))) => Pair::Bool(x == y),
             (Some(PyObject::Complex(ar, ai)), Some(PyObject::Complex(br, bi))) => {
@@ -1120,7 +1190,7 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
             ) => Pair::SetLike,
             _ => Pair::Bool(false),
         }
-    });
+    })();
 
     match pair {
         Pair::Bool(eq) => eq,
@@ -1138,20 +1208,20 @@ pub fn py_order(a: PyVal, b: PyVal) -> Option<Ordering> {
         return Some(ai.cmp(&bi));
     }
 
-    let num_ord = with_rt(|rt| {
-        if let (Some(ai), Some(bi)) = (rt.as_bigint(a), rt.as_bigint(b))
+    let num_ord = (|| {
+        if let (Some(ai), Some(bi)) = (crate::heap::as_bigint(a), crate::heap::as_bigint(b))
             && !a.is_float()
             && !b.is_float()
         {
             return Some(Some(ai.cmp(&bi)));
         }
         if (a.is_float() || b.is_float())
-            && let (Some(af), Some(bf)) = (rt.as_f64(a), rt.as_f64(b))
+            && let (Some(af), Some(bf)) = (crate::heap::as_f64(a), crate::heap::as_f64(b))
         {
             return Some(af.partial_cmp(&bf));
         }
         None
-    });
+    })();
     if let Some(ord) = num_ord {
         return ord;
     }
@@ -1161,18 +1231,18 @@ pub fn py_order(a: PyVal, b: PyVal) -> Option<Ordering> {
         Seq(Vec<PyVal>, Vec<PyVal>),
     }
 
-    let sp = with_rt_mut(|rt| {
+    let sp = (|| {
         let (Some(aid), Some(bid)) = (a.as_obj(), b.as_obj()) else {
             return SeqPair::Done(None);
         };
-        if matches!(rt.get(aid), Some(PyObject::List(_)))
-            && matches!(rt.get(bid), Some(PyObject::List(_)))
+        if crate::arena::with_obj(aid, |o| matches!(o, PyObject::List(_))).unwrap_or(false)
+            && crate::arena::with_obj(bid, |o| matches!(o, PyObject::List(_))).unwrap_or(false)
         {
-            let xs = rt.list_to_vals(aid).unwrap_or_default();
-            let ys = rt.list_to_vals(bid).unwrap_or_default();
+            let xs = crate::heap::list_to_vals(aid).unwrap_or_default();
+            let ys = crate::heap::list_to_vals(bid).unwrap_or_default();
             return SeqPair::Seq(xs, ys);
         }
-        match (rt.get(aid), rt.get(bid)) {
+        match (&crate::arena::snap(aid), &crate::arena::snap(bid)) {
             (Some(PyObject::Str(x)), Some(PyObject::Str(y))) => SeqPair::Done(Some(x.cmp(y))),
             (Some(PyObject::Bytes(x)), Some(PyObject::Bytes(y))) => SeqPair::Done(Some(x.cmp(y))),
             (Some(PyObject::Tuple(x)), Some(PyObject::Tuple(y))) => {
@@ -1180,7 +1250,7 @@ pub fn py_order(a: PyVal, b: PyVal) -> Option<Ordering> {
             }
             _ => SeqPair::Done(None),
         }
-    });
+    })();
 
     match sp {
         SeqPair::Done(o) => o,
@@ -1207,60 +1277,67 @@ pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
         Iter(PyVal),
     }
 
-    let chk = with_rt_mut(|rt| {
-        let Some(cid) = container.as_obj() else {
-            return Check::Result(false);
-        };
-        if matches!(rt.get(cid), Some(PyObject::List(_))) {
-            return Check::Items(rt.list_to_vals(cid).unwrap_or_default());
-        }
-        match rt.get(cid) {
-            Some(PyObject::Dict(d)) => match dict_storage::dict_get_in_rt(rt, d, needle) {
-                Ok(opt) => Check::Result(opt.is_some()),
-                Err(err) => Check::DictSlow(cid, err),
-            },
-            Some(PyObject::Set(s)) => match dict_storage::set_contains_in_rt(rt, s, needle) {
-                Ok(b) => Check::Result(b),
-                Err(err) => Check::SetSlow(cid, err),
-            },
-            Some(PyObject::Instance(inst)) => match rt.class_lookup(inst.class, "__contains__") {
-                Some(m) => Check::Custom(m, false),
+    let Some(cid) = container.as_obj() else {
+        return false;
+    };
+    enum Pre {
+        Chk(Check),
+        List,
+        Inst(PyVal),
+    }
+    let pre = crate::arena::with_obj(cid, |o| match o {
+        PyObject::List(_) => Pre::List,
+        PyObject::Dict(d) => Pre::Chk(match dict_storage::dict_get_in(d, needle) {
+            Ok(opt) => Check::Result(opt.is_some()),
+            Err(err) => Check::DictSlow(cid, err),
+        }),
+        PyObject::Set(s) => Pre::Chk(match dict_storage::set_contains_in(s, needle) {
+            Ok(b) => Check::Result(b),
+            Err(err) => Check::SetSlow(cid, err),
+        }),
+        PyObject::Instance(inst) => Pre::Inst(inst.class),
+        PyObject::NativeObj { attrs, .. } => {
+            Pre::Chk(match attrs.iter().find(|(k, _)| k == "__contains__") {
+                Some((_, m)) => Check::Custom(*m, true),
                 None => Check::Iter(container),
-            },
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                match attrs.iter().find(|(k, _)| k == "__contains__") {
-                    Some((_, m)) => Check::Custom(*m, true),
-                    None => Check::Iter(container),
-                }
-            }
-            Some(PyObject::Str(hay)) => {
-                let sub = needle.as_obj().and_then(|nid| match rt.get(nid) {
-                    Some(PyObject::Str(s)) => Some(s),
-                    _ => None,
-                });
-                match sub {
-                    Some(s) => Check::Result(hay.contains_sub(s)),
-                    None => Check::Result(false),
-                }
-            }
-            Some(PyObject::Tuple(xs)) => Check::Items(xs.clone()),
-            Some(PyObject::DictView { dict_id, kind }) => Check::DictView(*dict_id, *kind),
-            Some(PyObject::Range { start, stop, step }) => {
-                let Some(n) = rt.as_i64(needle) else {
-                    return Check::Result(false);
-                };
-                let in_bounds = if *step > 0 {
-                    n >= *start && n < *stop && (n - *start) % *step == 0
-                } else if *step < 0 {
-                    n <= *start && n > *stop && (*start - n) % (-*step) == 0
-                } else {
-                    false
-                };
-                Check::Result(in_bounds)
-            }
-            _ => Check::Iter(container),
+            })
         }
-    });
+        PyObject::Str(hay) => {
+            let found = needle.as_obj().and_then(|nid| {
+                crate::arena::with_obj(nid, |n| match n {
+                    PyObject::Str(sub) => Some(hay.contains_sub(sub)),
+                    _ => None,
+                })
+                .flatten()
+            });
+            Pre::Chk(Check::Result(found.unwrap_or(false)))
+        }
+        PyObject::Tuple(xs) => Pre::Chk(Check::Items(xs.clone())),
+        PyObject::DictView { dict_id, kind } => Pre::Chk(Check::DictView(*dict_id, *kind)),
+        PyObject::Range { start, stop, step } => {
+            let Some(n) = crate::heap::as_i64(needle) else {
+                return Pre::Chk(Check::Result(false));
+            };
+            let in_bounds = if *step > 0 {
+                n >= *start && n < *stop && (n - *start) % *step == 0
+            } else if *step < 0 {
+                n <= *start && n > *stop && (*start - n) % (-*step) == 0
+            } else {
+                false
+            };
+            Pre::Chk(Check::Result(in_bounds))
+        }
+        _ => Pre::Chk(Check::Iter(container)),
+    })
+    .unwrap_or(Pre::Chk(Check::Iter(container)));
+    let chk = match pre {
+        Pre::Chk(c) => c,
+        Pre::List => Check::Items(crate::heap::list_to_vals(cid).unwrap_or_default()),
+        Pre::Inst(cls) => match crate::heap::class_lookup_arena(cls, "__contains__") {
+            Some(m) => Check::Custom(m, false),
+            None => Check::Iter(container),
+        },
+    };
 
     match chk {
         Check::Result(b) => b,
@@ -1270,11 +1347,7 @@ pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
             } else {
                 call_value(m, &[container, needle], &[])
             };
-            if has_exc() {
-                false
-            } else {
-                py_truthy(res)
-            }
+            if has_exc() { false } else { py_truthy(res) }
         }
         Check::Items(xs) => xs.iter().any(|&x| py_eq(needle, x)),
         Check::DictSlow(did, err) => dict_storage::dict_get_finish(did, needle, Err(err))
@@ -1310,17 +1383,15 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         CMP_ISNOT => PyVal::from_bool(lhs != rhs),
         CMP_EQ => PyVal::from_bool(py_eq(lhs, rhs)),
         CMP_NOTEQ => {
-            let custom_ne = with_rt(|rt| {
-                lhs.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Instance(inst)) => {
-                        rt.class_lookup(inst.class, "__ne__").map(|m| (m, false))
-                    }
-                    Some(PyObject::NativeObj { attrs, .. }) => attrs
-                        .iter()
-                        .find(|(k, _)| k == "__ne__")
-                        .map(|(_, m)| (*m, true)),
-                    _ => None,
-                })
+            let custom_ne = lhs.as_obj().and_then(|id| match &crate::arena::snap(id) {
+                Some(PyObject::Instance(inst)) => {
+                    crate::heap::class_lookup_arena(inst.class, "__ne__").map(|m| (m, false))
+                }
+                Some(PyObject::NativeObj { attrs, .. }) => attrs
+                    .iter()
+                    .find(|(k, _)| k == "__ne__")
+                    .map(|(_, m)| (*m, true)),
+                _ => None,
             });
             if let Some((m, bound)) = custom_ne {
                 let r = if bound {
@@ -1331,7 +1402,7 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 if has_exc() {
                     return PyVal::NONE;
                 }
-                if !with_rt(|rt| rt.is_not_implemented(r)) {
+                if !crate::heap::is_not_implemented_val(r) {
                     return r;
                 }
             }
@@ -1347,10 +1418,10 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 CMP_GTE => ("__ge__", "__le__"),
                 _ => ("", ""),
             };
-            let (lm, rm) = with_rt(|rt| {
-                let l = lhs.as_obj().and_then(|id| match rt.get(id) {
+            let (lm, rm) = {
+                let l = lhs.as_obj().and_then(|id| match &crate::arena::snap(id) {
                     Some(PyObject::Instance(inst)) => {
-                        rt.class_lookup(inst.class, dunder).map(|m| (m, false))
+                        crate::heap::class_lookup_arena(inst.class, dunder).map(|m| (m, false))
                     }
                     Some(PyObject::NativeObj { attrs, .. }) => attrs
                         .iter()
@@ -1358,9 +1429,9 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                         .map(|(_, m)| (*m, true)),
                     _ => None,
                 });
-                let r = rhs.as_obj().and_then(|id| match rt.get(id) {
+                let r = rhs.as_obj().and_then(|id| match &crate::arena::snap(id) {
                     Some(PyObject::Instance(inst)) => {
-                        rt.class_lookup(inst.class, rdunder).map(|m| (m, false))
+                        crate::heap::class_lookup_arena(inst.class, rdunder).map(|m| (m, false))
                     }
                     Some(PyObject::NativeObj { attrs, .. }) => attrs
                         .iter()
@@ -1369,7 +1440,7 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                     _ => None,
                 });
                 (l, r)
-            });
+            };
             if let Some((m, bound)) = lm {
                 let res = if bound {
                     call_value(m, &[rhs], &[])
@@ -1379,7 +1450,7 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 if has_exc() {
                     return PyVal::NONE;
                 }
-                if !with_rt(|rt| rt.is_not_implemented(res)) {
+                if !crate::heap::is_not_implemented_val(res) {
                     return res;
                 }
             }
@@ -1392,27 +1463,28 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 if has_exc() {
                     return PyVal::NONE;
                 }
-                if !with_rt(|rt| rt.is_not_implemented(res)) {
+                if !crate::heap::is_not_implemented_val(res) {
                     return res;
                 }
             }
-            let is_set_like_pair = with_rt(|rt| {
+            let is_set_like_pair = {
                 let is_sl = |v: PyVal| {
                     v.as_obj().is_some_and(|id| {
-                        matches!(
-                            rt.get(id),
-                            Some(
+                        crate::arena::with_obj(id, |o| {
+                            matches!(
+                                o,
                                 PyObject::Set(_)
                                     | PyObject::DictView {
                                         kind: DictViewKind::Keys | DictViewKind::Items,
                                         ..
                                     }
                             )
-                        )
+                        })
+                        .unwrap_or(false)
                     })
                 };
                 is_sl(lhs) && is_sl(rhs)
-            });
+            };
             if is_set_like_pair {
                 if let Some(b) = dict_storage::set_like_cmp(op, lhs, rhs) {
                     return PyVal::from_bool(b);
@@ -1433,7 +1505,7 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             {
                 PyVal::FALSE
             } else {
-                with_rt_mut(|rt| rt.raise_msg("TypeError", "unorderable types in comparison"))
+                crate::heap::raise_msg("TypeError", "unorderable types in comparison")
             }
         }
         _ => PyVal::FALSE,
@@ -1515,47 +1587,45 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
         DictSlow(ObjId, dict_storage::FastPathErr),
     }
 
-    let outcome = with_rt_mut(|rt| {
-        let Some(oid) = obj.as_obj() else {
-            return GetOutcome::Done(rt.raise_msg("TypeError", "object is not subscriptable"));
-        };
-        match rt.get(oid) {
-            Some(PyObject::Dict(d)) => match dict_storage::dict_get_in_rt(rt, d, key) {
-                Ok(Some(v)) => return GetOutcome::Done(v),
-                Ok(None) => return GetOutcome::DictMissing,
-                Err(err) => return GetOutcome::DictSlow(oid, err),
-            },
-            Some(PyObject::Instance(inst)) => {
-                if let Some(m) = rt.class_lookup(inst.class, "__getitem__") {
-                    return GetOutcome::Custom(m, false);
-                }
-                return GetOutcome::Done(rt.raise_msg("TypeError", "object is not subscriptable"));
-            }
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__getitem__") {
-                    return GetOutcome::Custom(*m, true);
-                }
-                return GetOutcome::Done(rt.raise_msg("TypeError", "object is not subscriptable"));
-            }
-            _ => {}
-        }
-
-        let slice_spec = key.as_obj().and_then(|kid| match rt.get(kid) {
-            Some(PyObject::Slice { start, stop, step }) => Some((*start, *stop, *step)),
+    let Some(oid) = obj.as_obj() else {
+        return crate::heap::raise_msg("TypeError", "object is not subscriptable");
+    };
+    let slice_spec = key.as_obj().and_then(|kid| {
+        crate::arena::with_obj(kid, |o| match o {
+            PyObject::Slice { start, stop, step } => Some((*start, *stop, *step)),
             _ => None,
-        });
-        let int_idx = rt.as_i64(key);
+        })
+        .flatten()
+    });
+    let int_idx = crate::heap::as_i64(key);
 
-        #[allow(clippy::large_enum_variant)]
-        enum GetRes {
-            Val(PyVal),
-            Alloc(PyObject),
-            Int(i64),
-            Err(&'static str, &'static str),
-        }
-
-        let res = match rt.get(oid) {
-            Some(PyObject::List(xs)) => {
+    #[allow(clippy::large_enum_variant)]
+    enum GetRes {
+        Val(PyVal),
+        Alloc(PyObject),
+        Int(i64),
+        Err(&'static str, &'static str),
+    }
+    #[allow(clippy::large_enum_variant)]
+    enum Pre {
+        Out(GetOutcome),
+        Res(GetRes),
+        Inst(PyVal),
+    }
+    // One per-object read: lock-free for str/bytes/tuple, exclusive-free shared read for list/dict.
+    let pre = crate::arena::with_obj(oid, |o| match o {
+        PyObject::Dict(d) => Pre::Out(match dict_storage::dict_get_in(d, key) {
+            Ok(Some(v)) => GetOutcome::Done(v),
+            Ok(None) => GetOutcome::DictMissing,
+            Err(err) => GetOutcome::DictSlow(oid, err),
+        }),
+        PyObject::Instance(inst) => Pre::Inst(inst.class),
+        PyObject::NativeObj { attrs, .. } => match attrs.iter().find(|(k, _)| k == "__getitem__") {
+            Some((_, m)) => Pre::Out(GetOutcome::Custom(*m, true)),
+            None => Pre::Res(GetRes::Err("TypeError", "object is not subscriptable")),
+        },
+        _ => Pre::Res(match o {
+            PyObject::List(xs) => {
                 if let Some((s, e, st)) = slice_spec {
                     match compute_slice_indices(xs.len(), s, e, st) {
                         Ok(idxs) => GetRes::Alloc(PyObject::List(xs.slice_by_indices(&idxs))),
@@ -1578,7 +1648,7 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                     GetRes::Err("TypeError", "list indices must be integers or slices")
                 }
             }
-            Some(PyObject::Tuple(xs)) => {
+            PyObject::Tuple(xs) => {
                 if let Some((s, e, st)) = slice_spec {
                     match compute_slice_indices(xs.len(), s, e, st) {
                         Ok(idxs) => {
@@ -1600,7 +1670,7 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                     GetRes::Err("TypeError", "tuple indices must be integers or slices")
                 }
             }
-            Some(PyObject::Str(s)) => {
+            PyObject::Str(s) => {
                 if let Some((lo, hi, st)) = slice_spec {
                     match s.slice_range(lo, hi, st) {
                         Ok(sliced) => GetRes::Alloc(PyObject::Str(sliced)),
@@ -1614,7 +1684,7 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                     if i >= 0 && (i as usize) < (len as usize) {
                         let idx = i as usize;
                         if let Some(b) = s.ascii_byte_at(idx) {
-                            GetRes::Val(rt.ascii_char_val(b))
+                            GetRes::Val(crate::heap::ascii_char_val(b))
                         } else if let Some(ch_s) = s.index_str(idx) {
                             GetRes::Alloc(PyObject::Str(ch_s))
                         } else {
@@ -1627,7 +1697,7 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                     GetRes::Err("TypeError", "string indices must be integers or slices")
                 }
             }
-            Some(PyObject::Bytes(bs)) => {
+            PyObject::Bytes(bs) => {
                 if let Some((lo, hi, st)) = slice_spec {
                     match compute_slice_indices(bs.len(), lo, hi, st) {
                         Ok(idxs) => {
@@ -1649,7 +1719,7 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                     GetRes::Err("TypeError", "byte indices must be integers or slices")
                 }
             }
-            Some(PyObject::Range { start, stop, step }) => {
+            PyObject::Range { start, stop, step } => {
                 let len = range_len(*start, *stop, *step);
                 if let Some(mut i) = int_idx {
                     if i < 0 {
@@ -1665,17 +1735,30 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                 }
             }
             _ => GetRes::Err("TypeError", "object is not subscriptable"),
-        };
+        }),
+    })
+    .unwrap_or(Pre::Res(GetRes::Err(
+        "TypeError",
+        "object is not subscriptable",
+    )));
 
-        let val = match res {
+    let outcome = match pre {
+        Pre::Out(out) => out,
+        Pre::Inst(cls) => match crate::heap::class_lookup_arena(cls, "__getitem__") {
+            Some(m) => GetOutcome::Custom(m, false),
+            None => GetOutcome::Done(crate::heap::raise_msg(
+                "TypeError",
+                "object is not subscriptable",
+            )),
+        },
+        Pre::Res(res) => GetOutcome::Done(match res {
             GetRes::Val(v) => v,
-            GetRes::Alloc(PyObject::Str(ps)) => rt.make_pystr(ps),
-            GetRes::Alloc(o) => rt.alloc(o),
-            GetRes::Int(n) => rt.make_int(n),
-            GetRes::Err(kind, msg) => rt.raise_msg(kind, msg),
-        };
-        GetOutcome::Done(val)
-    });
+            GetRes::Alloc(PyObject::Str(ps)) => crate::heap::make_pystr(ps),
+            GetRes::Alloc(o) => crate::heap::alloc(o),
+            GetRes::Int(n) => crate::heap::make_int(n),
+            GetRes::Err(kind, msg) => crate::heap::raise_msg(kind, msg),
+        }),
+    };
 
     match outcome {
         GetOutcome::Done(v) => v,
@@ -1688,13 +1771,13 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
         }
         GetOutcome::DictMissing => {
             let kstr = fmt::py_repr(key);
-            with_rt_mut(|rt| rt.raise_msg("KeyError", kstr))
+            crate::heap::raise_msg("KeyError", kstr)
         }
         GetOutcome::DictSlow(did, err) => match dict_storage::dict_get_finish(did, key, Err(err)) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 let kstr = fmt::py_repr(key);
-                with_rt_mut(|rt| rt.raise_msg("KeyError", kstr))
+                crate::heap::raise_msg("KeyError", kstr)
             }
             Err(_) => PyVal::NONE,
         },
@@ -1703,167 +1786,102 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
 
 /// Subscript write (`obj[key] = val`).
 pub fn py_setitem(obj: PyVal, key: PyVal, val: PyVal) {
-    enum SetOutcome {
-        Done,
-        DecRef(PyVal),
-        Custom(PyVal, bool),
-        DictSlow(ObjId, dict_storage::FastPathErr),
+    let Some(oid) = obj.as_obj() else {
+        crate::heap::raise_msg("TypeError", "object does not support item assignment");
+        return;
+    };
+    // 1. Dict fast path under only the dict's own critical section.
+    match dict_storage::dict_set_in(oid, key, val) {
+        Err(dict_storage::FastPathErr::NotDict) => {}
+        Ok(Some(old)) => {
+            if old.as_obj().is_some() {
+                dec_ref(old);
+            }
+            return;
+        }
+        Ok(None) => return,
+        Err(err) => {
+            let _ = dict_storage::dict_set_finish(oid, key, val, Err(err));
+            return;
+        }
     }
-
-    let outcome = with_rt_mut(|rt| {
-        let Some(oid) = obj.as_obj() else {
-            rt.raise_msg("TypeError", "object does not support item assignment");
-            return SetOutcome::Done;
-        };
-        match rt.get(oid) {
-            Some(PyObject::Dict(_)) => match dict_storage::dict_set_in_rt(rt, oid, key, val) {
-                Ok(Some(old)) if old.as_obj().is_some() => SetOutcome::DecRef(old),
-                Ok(_) => SetOutcome::Done,
-                Err(err) => SetOutcome::DictSlow(oid, err),
-            },
-            Some(PyObject::Instance(inst)) => {
-                if let Some(m) = rt.class_lookup(inst.class, "__setitem__") {
-                    return SetOutcome::Custom(m, false);
-                }
-                rt.raise_msg("TypeError", "object does not support item assignment");
-                SetOutcome::Done
-            }
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__setitem__") {
-                    return SetOutcome::Custom(*m, true);
-                }
-                rt.raise_msg("TypeError", "object does not support item assignment");
-                SetOutcome::Done
-            }
-            Some(PyObject::List(xs)) => {
-                let len = xs.len();
-                if let Some(mut i) = rt.as_i64(key) {
-                    if i < 0 {
-                        i += len as i64;
-                    }
-                    if i >= 0 && (i as usize) < len {
-                        return match rt.list_set(oid, i as usize, val) {
-                            Some(old) if old.as_obj().is_some() => SetOutcome::DecRef(old),
-                            _ => SetOutcome::Done,
-                        };
-                    }
-                    rt.raise_msg("IndexError", "list assignment index out of range");
-                } else {
-                    rt.raise_msg("TypeError", "list indices must be integers");
-                }
-                SetOutcome::Done
-            }
-            _ => {
-                rt.raise_msg("TypeError", "object does not support item assignment");
-                SetOutcome::Done
-            }
-        }
-    });
-
-    match outcome {
-        SetOutcome::Done => {}
-        SetOutcome::DecRef(old) => dec_ref(old),
-        SetOutcome::Custom(m, bound) => {
-            let _ = if bound {
-                call_value(m, &[key, val], &[])
+    enum Kind {
+        Inst(PyVal),
+        Native(Option<PyVal>),
+        List(usize),
+        Other,
+    }
+    let kind = crate::arena::with_obj(oid, |o| match o {
+        PyObject::Instance(inst) => Kind::Inst(inst.class),
+        PyObject::NativeObj { attrs, .. } => Kind::Native(
+            attrs
+                .iter()
+                .find(|(k, _)| k == "__setitem__")
+                .map(|(_, m)| *m),
+        ),
+        PyObject::List(xs) => Kind::List(xs.len()),
+        _ => Kind::Other,
+    })
+    .unwrap_or(Kind::Other);
+    match kind {
+        Kind::Inst(cls) => {
+            if let Some(m) = crate::heap::class_lookup_arena(cls, "__setitem__") {
+                let _ = call_value(m, &[obj, key, val], &[]);
             } else {
-                call_value(m, &[obj, key, val], &[])
-            };
+                crate::heap::raise_msg("TypeError", "object does not support item assignment");
+            }
         }
-        SetOutcome::DictSlow(did, err) => {
-            let _ = dict_storage::dict_set_finish(did, key, val, Err(err));
+        Kind::Native(Some(m)) => {
+            let _ = call_value(m, &[key, val], &[]);
+        }
+        Kind::List(len) => {
+            if let Some(mut i) = crate::heap::as_i64(key) {
+                if i < 0 {
+                    i += len as i64;
+                }
+                if i >= 0 && (i as usize) < len {
+                    if let Some(old) = crate::heap::list_set(oid, i as usize, val)
+                        && old.as_obj().is_some()
+                    {
+                        dec_ref(old);
+                    }
+                    return;
+                }
+                crate::heap::raise_msg("IndexError", "list assignment index out of range");
+            } else {
+                crate::heap::raise_msg("TypeError", "list indices must be integers");
+            }
+        }
+        Kind::Native(None) | Kind::Other => {
+            crate::heap::raise_msg("TypeError", "object does not support item assignment");
         }
     }
 }
 
 /// Subscript delete (`del obj[key]`).
 pub fn py_delitem(obj: PyVal, key: PyVal) {
-    enum DelOutcome {
-        Done,
-        DecRef1(PyVal),
-        DecRef2(PyVal, PyVal),
-        Custom(PyVal, bool),
-        DictMissing,
-        DictSlow(ObjId, dict_storage::FastPathErr),
-    }
-
-    let outcome = with_rt_mut(|rt| {
-        let Some(oid) = obj.as_obj() else {
-            rt.raise_msg("TypeError", "object does not support item deletion");
-            return DelOutcome::Done;
-        };
-        match rt.get(oid) {
-            Some(PyObject::Dict(_)) => match dict_storage::dict_remove_in_rt(rt, oid, key) {
-                Ok(Some((ek, ev))) => match (ek.as_obj().is_some(), ev.as_obj().is_some()) {
-                    (true, true) => DelOutcome::DecRef2(ek, ev),
-                    (true, false) => DelOutcome::DecRef1(ek),
-                    (false, true) => DelOutcome::DecRef1(ev),
-                    (false, false) => DelOutcome::Done,
-                },
-                Ok(None) => DelOutcome::DictMissing,
-                Err(err) => DelOutcome::DictSlow(oid, err),
-            },
-            Some(PyObject::Instance(inst)) => {
-                if let Some(m) = rt.class_lookup(inst.class, "__delitem__") {
-                    return DelOutcome::Custom(m, false);
-                }
-                rt.raise_msg("TypeError", "object does not support item deletion");
-                DelOutcome::Done
+    let Some(oid) = obj.as_obj() else {
+        crate::heap::raise_msg("TypeError", "object does not support item deletion");
+        return;
+    };
+    match dict_storage::dict_remove_in(oid, key) {
+        Err(dict_storage::FastPathErr::NotDict) => {}
+        Ok(Some((ek, ev))) => {
+            if ek.as_obj().is_some() {
+                dec_ref(ek);
             }
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__delitem__") {
-                    return DelOutcome::Custom(*m, true);
-                }
-                rt.raise_msg("TypeError", "object does not support item deletion");
-                DelOutcome::Done
+            if ev.as_obj().is_some() {
+                dec_ref(ev);
             }
-            Some(PyObject::List(xs)) => {
-                let len = xs.len();
-                if let Some(mut i) = rt.as_i64(key) {
-                    if i < 0 {
-                        i += len as i64;
-                    }
-                    if i >= 0 && (i as usize) < len {
-                        return match rt.list_remove_at(oid, i as usize) {
-                            Some(old) if old.as_obj().is_some() => DelOutcome::DecRef1(old),
-                            _ => DelOutcome::Done,
-                        };
-                    }
-                    rt.raise_msg("IndexError", "list assignment index out of range");
-                } else {
-                    rt.raise_msg("TypeError", "list indices must be integers");
-                }
-                DelOutcome::Done
-            }
-            _ => {
-                rt.raise_msg("TypeError", "object does not support item deletion");
-                DelOutcome::Done
-            }
+            return;
         }
-    });
-
-    match outcome {
-        DelOutcome::Done => {}
-        DelOutcome::DecRef1(v) => dec_ref(v),
-        DelOutcome::DecRef2(a, b) => {
-            dec_ref(a);
-            dec_ref(b);
-        }
-        DelOutcome::Custom(m, bound) => {
-            let _ = if bound {
-                call_value(m, &[key], &[])
-            } else {
-                call_value(m, &[obj, key], &[])
-            };
-        }
-        DelOutcome::DictMissing => {
+        Ok(None) => {
             let ks = fmt::py_repr(key);
-            with_rt_mut(|rt| {
-                rt.raise_msg("KeyError", ks);
-            });
+            crate::heap::raise_msg("KeyError", ks);
+            return;
         }
-        DelOutcome::DictSlow(did, err) => {
-            match dict_storage::dict_remove_finish(did, key, Err(err)) {
+        Err(err) => {
+            match dict_storage::dict_remove_finish(oid, key, Err(err)) {
                 Ok(Some(ev)) => {
                     if ev.as_obj().is_some() {
                         dec_ref(ev);
@@ -1871,12 +1889,62 @@ pub fn py_delitem(obj: PyVal, key: PyVal) {
                 }
                 Ok(None) => {
                     let ks = fmt::py_repr(key);
-                    with_rt_mut(|rt| {
-                        rt.raise_msg("KeyError", ks);
-                    });
+                    crate::heap::raise_msg("KeyError", ks);
                 }
                 Err(_) => {}
             }
+            return;
+        }
+    }
+    enum Kind {
+        Inst(PyVal),
+        Native(Option<PyVal>),
+        List(usize),
+        Other,
+    }
+    let kind = crate::arena::with_obj(oid, |o| match o {
+        PyObject::Instance(inst) => Kind::Inst(inst.class),
+        PyObject::NativeObj { attrs, .. } => Kind::Native(
+            attrs
+                .iter()
+                .find(|(k, _)| k == "__delitem__")
+                .map(|(_, m)| *m),
+        ),
+        PyObject::List(xs) => Kind::List(xs.len()),
+        _ => Kind::Other,
+    })
+    .unwrap_or(Kind::Other);
+    match kind {
+        Kind::Inst(cls) => {
+            if let Some(m) = crate::heap::class_lookup_arena(cls, "__delitem__") {
+                let _ = call_value(m, &[obj, key], &[]);
+            } else {
+                crate::heap::raise_msg("TypeError", "object does not support item deletion");
+            }
+        }
+        Kind::Native(Some(m)) => {
+            let _ = call_value(m, &[key], &[]);
+        }
+        Kind::List(len) => {
+            if let Some(mut i) = crate::heap::as_i64(key) {
+                if i < 0 {
+                    i += len as i64;
+                }
+                if i >= 0 && (i as usize) < len {
+                    if let Some(old) = crate::heap::list_remove_at(oid, i as usize)
+                        && old.as_obj().is_some()
+                    {
+                        dec_ref(old);
+                    }
+                    return;
+                }
+                crate::heap::raise_msg("IndexError", "list assignment index out of range");
+            } else {
+                crate::heap::raise_msg("TypeError", "list indices must be integers");
+            }
+        }
+        Kind::Native(None) | Kind::Other => {
+            crate::heap::raise_msg("TypeError", "object does not support item deletion");
         }
     }
 }
@@ -1891,11 +1959,12 @@ pub fn py_dict_set(dict: PyVal, key: PyVal, val: PyVal) {
 
 /// Updates `dict` with all key-value pairs from `other` (mapping or iterable of `(k, v)` pairs).
 pub fn py_dict_update(dict: PyVal, other: PyVal) {
-    let pairs: Option<Vec<(PyVal, PyVal)>> = with_rt(|rt| {
-        other.as_obj().and_then(|oid| match rt.get(oid) {
-            Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
+    let pairs: Option<Vec<(PyVal, PyVal)>> = other.as_obj().and_then(|oid| {
+        (crate::arena::with_obj(oid, |__o| match __o {
+            PyObject::Dict(d) => Some(d.pairs_vec()),
             _ => None,
-        })
+        }))
+        .flatten()
     });
     if let Some(ps) = pairs {
         for (k, v) in ps {
@@ -1915,12 +1984,15 @@ pub fn py_dict_update(dict: PyVal, other: PyVal) {
                 return;
             }
             if kv.len() != 2 {
-                with_rt_mut(|rt| {
-                    rt.raise_msg(
+                {
+                    crate::heap::raise_msg(
                         "ValueError",
-                        format!("dictionary update sequence element has length {}; 2 is required", kv.len()),
+                        format!(
+                            "dictionary update sequence element has length {}; 2 is required",
+                            kv.len()
+                        ),
                     );
-                });
+                };
                 return;
             }
             py_dict_set(dict, kv[0], kv[1]);
@@ -1962,21 +2034,19 @@ pub fn py_list_extend(list: PyVal, other: PyVal) {
     let Some(lid) = list.as_obj() else {
         return;
     };
-    with_rt_mut(|rt| {
-        for v in items {
-            rt.list_push(lid, v);
-        }
-    });
+    for v in items {
+        crate::heap::list_push(lid, v);
+    }
 }
 
 /// Creates a Python iterator (`iter(obj)`).
 pub fn py_get_iter(obj: PyVal) -> PyVal {
     // Check user instance or NativeObj `__iter__`.
-    let custom = with_rt(|rt| {
+    let custom = (|| {
         let id = obj.as_obj()?;
-        match rt.get(id) {
+        match &crate::arena::snap(id) {
             Some(PyObject::Instance(inst)) => {
-                rt.class_lookup(inst.class, "__iter__").map(|m| (m, false))
+                crate::heap::class_lookup_arena(inst.class, "__iter__").map(|m| (m, false))
             }
             Some(PyObject::NativeObj { attrs, .. }) => attrs
                 .iter()
@@ -1984,7 +2054,7 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
                 .map(|(_, m)| (*m, true)),
             _ => None,
         }
-    });
+    })();
     if let Some((m, bound)) = custom {
         let res = if bound {
             call_value(m, &[], &[])
@@ -1994,21 +2064,23 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
         if has_exc() {
             return PyVal::NONE;
         }
-        let is_already_iter = with_rt(|rt| {
-            res.as_obj().is_some_and(|id| {
-                matches!(rt.get(id), Some(PyObject::Iterator(_)))
-                    || matches!(rt.get(id), Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator)
-            })
+        let is_already_iter = res.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(id, |o| matches!(o, PyObject::Iterator(_))).unwrap_or(false)
+                || crate::arena::with_obj(
+                    id,
+                    |o| matches!(o, PyObject::Generator(g) if g.kind == PyGenKind::Generator),
+                )
+                .unwrap_or(false)
         });
         if is_already_iter {
             return res;
         }
-        return with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Custom(res))));
+        return crate::heap::alloc(PyObject::Iterator(PyIter::Custom(res)));
     }
 
-    with_rt_mut(|rt| {
+    (|| {
         let Some(oid) = obj.as_obj() else {
-            return rt.raise_msg("TypeError", "object is not iterable");
+            return crate::heap::raise_msg("TypeError", "object is not iterable");
         };
         enum IterPlan {
             SelfObj,
@@ -2021,18 +2093,16 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
             Range(i64, i64, i64),
             Err,
         }
-        let plan = match rt.get(oid) {
+        let plan = match &crate::arena::snap(oid) {
             Some(PyObject::Iterator(_)) => IterPlan::SelfObj,
             Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator => IterPlan::SelfObj,
             Some(PyObject::List(_)) => IterPlan::ListRef(oid),
             Some(PyObject::Tuple(xs)) => IterPlan::Tuple(xs.clone()),
-            Some(PyObject::Dict(d)) => {
-                IterPlan::DictIter(oid, DictViewKind::Keys, d.size_version)
-            }
+            Some(PyObject::Dict(d)) => IterPlan::DictIter(oid, DictViewKind::Keys, d.size_version),
             Some(PyObject::DictView { dict_id, kind }) => {
                 let did = *dict_id;
                 let k = *kind;
-                let sv = match rt.get(did) {
+                let sv = match &crate::arena::snap(did) {
                     Some(PyObject::Dict(d)) => d.size_version,
                     _ => 0,
                 };
@@ -2047,10 +2117,10 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
         match plan {
             IterPlan::SelfObj => obj,
             IterPlan::ListRef(list_id) => {
-                rt.alloc(PyObject::Iterator(PyIter::ListRef { list_id, pos: 0 }))
+                crate::heap::alloc(PyObject::Iterator(PyIter::ListRef { list_id, pos: 0 }))
             }
             IterPlan::DictIter(dict_id, kind, expected_size_version) => {
-                rt.alloc(PyObject::Iterator(PyIter::DictIter {
+                crate::heap::alloc(PyObject::Iterator(PyIter::DictIter {
                     dict_id,
                     next_idx: 0,
                     kind,
@@ -2059,25 +2129,27 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
                 }))
             }
             IterPlan::SetIter(set_id, expected_size_version) => {
-                rt.alloc(PyObject::Iterator(PyIter::SetIter {
+                crate::heap::alloc(PyObject::Iterator(PyIter::SetIter {
                     set_id,
                     next_idx: 0,
                     expected_size_version,
                 }))
             }
-            IterPlan::Tuple(items) => rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 })),
+            IterPlan::Tuple(items) => {
+                crate::heap::alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
+            }
             IterPlan::Str(s) => {
                 let items: Vec<PyVal> = match &s.buf {
                     crate::str_storage::StrBuf::Ascii(a) => {
-                        a.bytes().map(|b| rt.ascii_char_val(b)).collect()
+                        a.bytes().map(crate::heap::ascii_char_val).collect()
                     }
                     crate::str_storage::StrBuf::Utf8 { data, .. } => data
                         .chars()
                         .map(|ch| {
                             if ch.is_ascii() {
-                                rt.ascii_char_val(ch as u8)
+                                crate::heap::ascii_char_val(ch as u8)
                             } else {
-                                rt.make_pystr(crate::str_storage::PyStr::from_char(ch))
+                                crate::heap::make_pystr(crate::str_storage::PyStr::from_char(ch))
                             }
                         })
                         .collect(),
@@ -2085,33 +2157,40 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
                         .iter()
                         .map(|&cp| {
                             if cp < 128 {
-                                rt.ascii_char_val(cp as u8)
+                                crate::heap::ascii_char_val(cp as u8)
                             } else {
-                                rt.make_pystr(crate::str_storage::PyStr::from_codepoint(cp))
+                                crate::heap::make_pystr(crate::str_storage::PyStr::from_codepoint(
+                                    cp,
+                                ))
                             }
                         })
                         .collect(),
                 };
-                rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
+                crate::heap::alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
             }
             IterPlan::Bytes(bs) => {
-                let items: Vec<PyVal> = bs.into_iter().map(|b| rt.make_int(i64::from(b))).collect();
-                rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
+                let items: Vec<PyVal> = bs
+                    .into_iter()
+                    .map(|b| crate::heap::make_int(i64::from(b)))
+                    .collect();
+                crate::heap::alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
             }
-            IterPlan::Range(start, stop, step) => rt.alloc(PyObject::Iterator(PyIter::Range {
-                cur: start,
-                stop,
-                step,
-            })),
-            IterPlan::Err => rt.raise_msg("TypeError", "object is not iterable"),
+            IterPlan::Range(start, stop, step) => {
+                crate::heap::alloc(PyObject::Iterator(PyIter::Range {
+                    cur: start,
+                    stop,
+                    step,
+                }))
+            }
+            IterPlan::Err => crate::heap::raise_msg("TypeError", "object is not iterable"),
         }
-    })
+    })()
 }
 
 /// Advances iterator `it`, returning the next item or `PyVal::STOP_ITER` on exhaustion.
 pub fn py_iter_next(it: PyVal) -> PyVal {
     let Some(iid) = it.as_obj() else {
-        return with_rt_mut(|rt| rt.raise_msg("TypeError", "object is not an iterator"));
+        return crate::heap::raise_msg("TypeError", "object is not an iterator");
     };
 
     enum NextStep {
@@ -2124,202 +2203,224 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
         Custom(PyVal),
     }
 
-    let step = with_rt_mut(|rt| {
-        // Handle live size-checked DictIter and SetIter before taking a long-lived `get_mut(iid)` borrow.
-        let live_iter = match rt.get(iid) {
-            Some(PyObject::Iterator(PyIter::DictIter {
-                dict_id,
-                next_idx,
-                kind,
-                expected_size_version,
-                reverse,
-            })) => Some((true, *dict_id, *next_idx, *kind, *expected_size_version, *reverse)),
-            Some(PyObject::Iterator(PyIter::SetIter {
-                set_id,
-                next_idx,
-                expected_size_version,
-            })) => Some((
-                false,
-                *set_id,
-                *next_idx,
-                DictViewKind::Keys,
-                *expected_size_version,
-                false,
-            )),
-            _ => None,
+    // Phase 24: every branch below touches ONLY the iterator's own critical section and (read-only,
+    // never nested) its source container, so independent `for` loops scale across CPU cores.
+    let live_iter = crate::arena::with_obj(iid, |o| match o {
+        PyObject::Iterator(PyIter::DictIter {
+            dict_id,
+            next_idx,
+            kind,
+            expected_size_version,
+            reverse,
+        }) => Some((
+            true,
+            *dict_id,
+            *next_idx,
+            *kind,
+            *expected_size_version,
+            *reverse,
+        )),
+        PyObject::Iterator(PyIter::SetIter {
+            set_id,
+            next_idx,
+            expected_size_version,
+        }) => Some((
+            false,
+            *set_id,
+            *next_idx,
+            DictViewKind::Keys,
+            *expected_size_version,
+            false,
+        )),
+        _ => None,
+    })
+    .flatten();
+    if let Some((is_dict, target_id, mut idx, kind, expected_sv, reverse)) = live_iter {
+        let set_next_idx = |new_idx: usize| {
+            let _ = crate::arena::with_obj_mut(iid, |o| match o {
+                PyObject::Iterator(PyIter::DictIter { next_idx, .. })
+                | PyObject::Iterator(PyIter::SetIter { next_idx, .. }) => *next_idx = new_idx,
+                _ => {}
+            });
         };
-        if let Some((is_dict, target_id, mut idx, kind, expected_sv, reverse)) = live_iter {
-            if is_dict {
-                enum DictStep {
-                    SizeChanged,
-                    Item(PyVal, PyVal, usize),
-                    Done(usize),
-                }
-                let res = match rt.get(target_id) {
-                    Some(PyObject::Dict(d)) => {
-                        if d.size_version != expected_sv {
-                            DictStep::SizeChanged
-                        } else if !reverse {
-                            let mut found = None;
-                            while idx < d.entries.len() {
-                                let e = &d.entries[idx];
-                                idx += 1;
-                                if let Some(k) = e.key {
-                                    found = Some((k, e.val));
-                                    break;
-                                }
-                            }
-                            match found {
-                                Some((k, v)) => DictStep::Item(k, v, idx),
-                                None => DictStep::Done(idx),
-                            }
-                        } else {
-                            let mut found = None;
-                            while idx > 0 {
-                                idx -= 1;
-                                if let Some(e) = d.entries.get(idx)
-                                    && let Some(k) = e.key
-                                {
-                                    found = Some((k, e.val));
-                                    break;
-                                }
-                            }
-                            match found {
-                                Some((k, v)) => DictStep::Item(k, v, idx),
-                                None => DictStep::Done(idx),
-                            }
-                        }
-                    }
-                    _ => DictStep::Done(idx),
-                };
-                return match res {
-                    DictStep::SizeChanged => NextStep::Ready(
-                        rt.raise_msg("RuntimeError", "dictionary changed size during iteration"),
-                    ),
-                    DictStep::Done(new_idx) => {
-                        if let Some(PyObject::Iterator(PyIter::DictIter { next_idx, .. })) =
-                            rt.get_mut(iid)
-                        {
-                            *next_idx = new_idx;
-                        }
-                        NextStep::Ready(PyVal::STOP_ITER)
-                    }
-                    DictStep::Item(k, v, new_idx) => {
-                        if let Some(PyObject::Iterator(PyIter::DictIter { next_idx, .. })) =
-                            rt.get_mut(iid)
-                        {
-                            *next_idx = new_idx;
-                        }
-                        let out = match kind {
-                            DictViewKind::Keys => k,
-                            DictViewKind::Values => v,
-                            DictViewKind::Items => rt.alloc(PyObject::Tuple(vec![k, v])),
-                        };
-                        NextStep::Ready(out)
-                    }
-                };
-            } else {
-                enum SetStep {
-                    SizeChanged,
-                    Item(PyVal, usize),
-                    Done(usize),
-                }
-                let res = match rt.get(target_id) {
-                    Some(PyObject::Set(s)) => {
-                        if s.size_version != expected_sv {
-                            SetStep::SizeChanged
-                        } else {
-                            let mut found = None;
-                            while idx < s.entries.len() {
-                                let e = &s.entries[idx];
-                                idx += 1;
-                                if let Some(k) = e.key {
-                                    found = Some(k);
-                                    break;
-                                }
-                            }
-                            match found {
-                                Some(k) => SetStep::Item(k, idx),
-                                None => SetStep::Done(idx),
-                            }
-                        }
-                    }
-                    _ => SetStep::Done(idx),
-                };
-                return match res {
-                    SetStep::SizeChanged => NextStep::Ready(
-                        rt.raise_msg("RuntimeError", "Set changed size during iteration"),
-                    ),
-                    SetStep::Done(new_idx) => {
-                        if let Some(PyObject::Iterator(PyIter::SetIter { next_idx, .. })) =
-                            rt.get_mut(iid)
-                        {
-                            *next_idx = new_idx;
-                        }
-                        NextStep::Ready(PyVal::STOP_ITER)
-                    }
-                    SetStep::Item(k, new_idx) => {
-                        if let Some(PyObject::Iterator(PyIter::SetIter { next_idx, .. })) =
-                            rt.get_mut(iid)
-                        {
-                            *next_idx = new_idx;
-                        }
-                        NextStep::Ready(k)
-                    }
-                };
+        if is_dict {
+            enum DictStep {
+                SizeChanged,
+                Item(PyVal, PyVal, usize),
+                Done(usize),
             }
+            let res = crate::arena::with_obj(target_id, |o| match o {
+                PyObject::Dict(d) => {
+                    if d.size_version != expected_sv {
+                        DictStep::SizeChanged
+                    } else if !reverse {
+                        let mut found = None;
+                        while idx < d.entries.len() {
+                            let e = &d.entries[idx];
+                            idx += 1;
+                            if let Some(k) = e.key {
+                                found = Some((k, e.val));
+                                break;
+                            }
+                        }
+                        match found {
+                            Some((k, v)) => DictStep::Item(k, v, idx),
+                            None => DictStep::Done(idx),
+                        }
+                    } else {
+                        let mut found = None;
+                        while idx > 0 {
+                            idx -= 1;
+                            if let Some(e) = d.entries.get(idx)
+                                && let Some(k) = e.key
+                            {
+                                found = Some((k, e.val));
+                                break;
+                            }
+                        }
+                        match found {
+                            Some((k, v)) => DictStep::Item(k, v, idx),
+                            None => DictStep::Done(idx),
+                        }
+                    }
+                }
+                _ => DictStep::Done(idx),
+            })
+            .unwrap_or(DictStep::Done(idx));
+            return match res {
+                DictStep::SizeChanged => crate::heap::raise_msg(
+                    "RuntimeError",
+                    "dictionary changed size during iteration",
+                ),
+                DictStep::Done(new_idx) => {
+                    set_next_idx(new_idx);
+                    PyVal::STOP_ITER
+                }
+                DictStep::Item(k, v, new_idx) => {
+                    set_next_idx(new_idx);
+                    match kind {
+                        DictViewKind::Keys => k,
+                        DictViewKind::Values => v,
+                        DictViewKind::Items => crate::heap::alloc(PyObject::Tuple(vec![k, v])),
+                    }
+                }
+            };
         }
+        enum SetStep {
+            SizeChanged,
+            Item(PyVal, usize),
+            Done(usize),
+        }
+        let res = crate::arena::with_obj(target_id, |o| match o {
+            PyObject::Set(s) => {
+                if s.size_version != expected_sv {
+                    SetStep::SizeChanged
+                } else {
+                    let mut found = None;
+                    while idx < s.entries.len() {
+                        let e = &s.entries[idx];
+                        idx += 1;
+                        if let Some(k) = e.key {
+                            found = Some(k);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(k) => SetStep::Item(k, idx),
+                        None => SetStep::Done(idx),
+                    }
+                }
+            }
+            _ => SetStep::Done(idx),
+        })
+        .unwrap_or(SetStep::Done(idx));
+        return match res {
+            SetStep::SizeChanged => {
+                crate::heap::raise_msg("RuntimeError", "Set changed size during iteration")
+            }
+            SetStep::Done(new_idx) => {
+                set_next_idx(new_idx);
+                PyVal::STOP_ITER
+            }
+            SetStep::Item(k, new_idx) => {
+                set_next_idx(new_idx);
+                k
+            }
+        };
+    }
 
-        match rt.get_mut(iid) {
-            Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator => NextStep::Generator,
-            Some(PyObject::Iterator(PyIter::Seq { items, pos })) => {
-                if *pos < items.len() {
-                    let v = items[*pos];
-                    *pos += 1;
-                    NextStep::Ready(v)
-                } else {
-                    NextStep::Ready(PyVal::STOP_ITER)
-                }
-            }
-            Some(PyObject::Iterator(PyIter::ListRef { list_id, pos })) => {
-                let lid = *list_id;
-                let cur = *pos;
-                *pos += 1;
-                let item = rt.list_get(lid, cur);
-                NextStep::Ready(item.unwrap_or(PyVal::STOP_ITER))
-            }
-            Some(PyObject::Iterator(PyIter::Range { cur, stop, step })) => {
-                let c = *cur;
-                let done = if *step > 0 { c >= *stop } else { c <= *stop };
-                if done {
-                    NextStep::Ready(PyVal::STOP_ITER)
-                } else {
-                    *cur = c.saturating_add(*step);
-                    NextStep::Ready(rt.make_int(c))
-                }
-            }
-            Some(PyObject::Iterator(PyIter::Enumerate { inner, count })) => {
-                let r = NextStep::Enumerate {
-                    inner: *inner,
-                    count: *count,
-                };
-                *count += 1;
-                r
-            }
-            Some(PyObject::Iterator(PyIter::Zip { inners })) => NextStep::Zip(inners.clone()),
-            Some(PyObject::Iterator(PyIter::Map { func, inners })) => NextStep::Map {
-                func: *func,
-                inners: inners.clone(),
-            },
-            Some(PyObject::Iterator(PyIter::Filter { func, inner })) => NextStep::Filter {
-                func: *func,
-                inner: *inner,
-            },
-            Some(PyObject::Iterator(PyIter::Custom(obj))) => NextStep::Custom(*obj),
-            Some(PyObject::NativeObj { .. }) | Some(PyObject::Instance(_)) => NextStep::Custom(it),
-            _ => NextStep::Ready(rt.raise_msg("TypeError", "object is not an iterator")),
+    enum NextStepRaw {
+        Step(NextStep),
+        ListAt(ObjId, usize),
+        Int(i64),
+        NotIter,
+    }
+    let raw = crate::arena::with_obj_mut(iid, |o| match o {
+        PyObject::Generator(g) if g.kind == PyGenKind::Generator => {
+            NextStepRaw::Step(NextStep::Generator)
         }
-    });
+        PyObject::Iterator(PyIter::Seq { items, pos }) => {
+            if *pos < items.len() {
+                let v = items[*pos];
+                *pos += 1;
+                NextStepRaw::Step(NextStep::Ready(v))
+            } else {
+                NextStepRaw::Step(NextStep::Ready(PyVal::STOP_ITER))
+            }
+        }
+        PyObject::Iterator(PyIter::ListRef { list_id, pos }) => {
+            let lid = *list_id;
+            let cur = *pos;
+            *pos += 1;
+            NextStepRaw::ListAt(lid, cur)
+        }
+        PyObject::Iterator(PyIter::Range { cur, stop, step }) => {
+            let c = *cur;
+            let done = if *step > 0 { c >= *stop } else { c <= *stop };
+            if done {
+                NextStepRaw::Step(NextStep::Ready(PyVal::STOP_ITER))
+            } else {
+                *cur = c.saturating_add(*step);
+                NextStepRaw::Int(c)
+            }
+        }
+        PyObject::Iterator(PyIter::Enumerate { inner, count }) => {
+            let r = NextStep::Enumerate {
+                inner: *inner,
+                count: *count,
+            };
+            *count += 1;
+            NextStepRaw::Step(r)
+        }
+        PyObject::Iterator(PyIter::Zip { inners }) => {
+            NextStepRaw::Step(NextStep::Zip(inners.clone()))
+        }
+        PyObject::Iterator(PyIter::Map { func, inners }) => NextStepRaw::Step(NextStep::Map {
+            func: *func,
+            inners: inners.clone(),
+        }),
+        PyObject::Iterator(PyIter::Filter { func, inner }) => NextStepRaw::Step(NextStep::Filter {
+            func: *func,
+            inner: *inner,
+        }),
+        PyObject::Iterator(PyIter::Custom(obj)) => NextStepRaw::Step(NextStep::Custom(*obj)),
+        PyObject::NativeObj { .. } | PyObject::Instance(_) => {
+            NextStepRaw::Step(NextStep::Custom(it))
+        }
+        _ => NextStepRaw::NotIter,
+    })
+    .unwrap_or(NextStepRaw::NotIter);
+    let step = match raw {
+        NextStepRaw::Step(s) => s,
+        NextStepRaw::ListAt(lid, cur) => {
+            NextStep::Ready(crate::heap::list_get(lid, cur).unwrap_or(PyVal::STOP_ITER))
+        }
+        NextStepRaw::Int(c) => NextStep::Ready(crate::heap::make_int(c)),
+        NextStepRaw::NotIter => NextStep::Ready(crate::heap::raise_msg(
+            "TypeError",
+            "object is not an iterator",
+        )),
+    };
 
     match step {
         NextStep::Ready(v) => v,
@@ -2329,10 +2430,10 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
             if has_exc() || v.is_stop_iter() {
                 return v;
             }
-            with_rt_mut(|rt| {
-                let idx = rt.make_int(count);
-                rt.alloc(PyObject::Tuple(vec![idx, v]))
-            })
+            {
+                let idx = crate::heap::make_int(count);
+                crate::heap::alloc(PyObject::Tuple(vec![idx, v]))
+            }
         }
         NextStep::Zip(inners) => {
             if inners.is_empty() {
@@ -2346,7 +2447,7 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
                 }
                 vals.push(v);
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Tuple(vals)))
+            crate::heap::alloc(PyObject::Tuple(vals))
         }
         NextStep::Map { func, inners } => {
             if inners.is_empty() {
@@ -2382,20 +2483,18 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
             }
         },
         NextStep::Custom(obj) => {
-            let next_m = with_rt(|rt| {
-                obj.as_obj().and_then(|oid| match rt.get(oid) {
-                    Some(PyObject::Instance(inst)) => {
-                        rt.class_lookup(inst.class, "__next__").map(|m| (m, false))
-                    }
-                    Some(PyObject::NativeObj { attrs, .. }) => attrs
-                        .iter()
-                        .find(|(k, _)| k == "__next__")
-                        .map(|(_, m)| (*m, true)),
-                    _ => None,
-                })
+            let next_m = obj.as_obj().and_then(|oid| match &crate::arena::snap(oid) {
+                Some(PyObject::Instance(inst)) => {
+                    crate::heap::class_lookup_arena(inst.class, "__next__").map(|m| (m, false))
+                }
+                Some(PyObject::NativeObj { attrs, .. }) => attrs
+                    .iter()
+                    .find(|(k, _)| k == "__next__")
+                    .map(|(_, m)| (*m, true)),
+                _ => None,
             });
             let Some((m, bound)) = next_m else {
-                return with_rt_mut(|rt| rt.raise_msg("TypeError", "object is not an iterator"));
+                return crate::heap::raise_msg("TypeError", "object is not an iterator");
             };
             let v = if bound {
                 call_value(m, &[], &[])
@@ -2408,14 +2507,16 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
                 if let Some(sc) = stop_cls
                     && exc_matches(exc, sc)
                 {
-                    let stop_val = with_rt(|rt| {
-                        exc.as_obj()
-                            .and_then(|eid| match rt.get(eid) {
-                                Some(PyObject::Exception(e)) => e.args.first().copied(),
+                    let stop_val = exc
+                        .as_obj()
+                        .and_then(|eid| {
+                            (crate::arena::with_obj(eid, |__o| match __o {
+                                PyObject::Exception(e) => e.args.first().copied(),
                                 _ => None,
-                            })
-                            .unwrap_or(PyVal::NONE)
-                    });
+                            }))
+                            .flatten()
+                        })
+                        .unwrap_or(PyVal::NONE);
                     coro::set_last_stop_value(stop_val);
                     clear_exc();
                     return PyVal::STOP_ITER;
@@ -2446,30 +2547,43 @@ pub fn collect_iterable(obj: PyVal) -> Vec<PyVal> {
 
 /// Unpacks element at signed `idx` (supports negative indexing from end).
 pub fn py_unpack_get(seq: PyVal, idx: i64) -> PyVal {
-    with_rt_mut(|rt| {
-        let Some(sid) = seq.as_obj() else {
-            return rt.raise_msg("TypeError", "cannot unpack non-iterable");
-        };
-        if let Some(PyObject::List(pl)) = rt.get(sid) {
+    let Some(sid) = seq.as_obj() else {
+        return crate::heap::raise_msg("TypeError", "cannot unpack non-iterable");
+    };
+    enum Got {
+        Val(PyVal),
+        ListAt(usize),
+        Short,
+        NotSeq,
+    }
+    let got = crate::arena::with_obj(sid, |o| match o {
+        PyObject::List(pl) => {
             let len = pl.len() as i64;
             let actual = if idx < 0 { len + idx } else { idx };
             if actual >= 0 && actual < len {
-                return rt.list_get(sid, actual as usize).unwrap_or(PyVal::NONE);
+                Got::ListAt(actual as usize)
+            } else {
+                Got::Short
             }
-            return rt.raise_msg("ValueError", "not enough values to unpack");
         }
-        let slice = match rt.get(sid) {
-            Some(PyObject::Tuple(xs)) => xs,
-            _ => return rt.raise_msg("TypeError", "cannot unpack object"),
-        };
-        let len = slice.len() as i64;
-        let actual = if idx < 0 { len + idx } else { idx };
-        if actual >= 0 && actual < len {
-            slice[actual as usize]
-        } else {
-            rt.raise_msg("ValueError", "not enough values to unpack")
+        PyObject::Tuple(xs) => {
+            let len = xs.len() as i64;
+            let actual = if idx < 0 { len + idx } else { idx };
+            if actual >= 0 && actual < len {
+                Got::Val(xs[actual as usize])
+            } else {
+                Got::Short
+            }
         }
+        _ => Got::NotSeq,
     })
+    .unwrap_or(Got::NotSeq);
+    match got {
+        Got::Val(v) => v,
+        Got::ListAt(i) => crate::heap::list_get(sid, i).unwrap_or(PyVal::NONE),
+        Got::Short => crate::heap::raise_msg("ValueError", "not enough values to unpack"),
+        Got::NotSeq => crate::heap::raise_msg("TypeError", "cannot unpack object"),
+    }
 }
 
 /// Materializes iterable into a list slice `[before .. len - after]`.
@@ -2481,13 +2595,49 @@ pub fn py_unpack_slice(val: PyVal, before: i64, after: i64) -> PyVal {
     let b = before.max(0) as usize;
     let a = after.max(0) as usize;
     if b + a > items.len() {
-        return with_rt_mut(|rt| rt.raise_msg("ValueError", "not enough values to unpack"));
+        return crate::heap::raise_msg("ValueError", "not enough values to unpack");
     }
     let end = items.len() - a;
-    with_rt_mut(|rt| rt.make_list(items[b..end].to_vec()))
+    crate::heap::make_list(items[b..end].to_vec())
 }
 
 /// Attribute read (`getattr(obj, name)`).
+/// Zero-sized stand-in for [`crate::heap::RuntimeState`] whose allocation helpers use only the
+/// lock-free arena entry points; global runtime state is read lazily (and briefly) on cold paths.
+struct LockFreeRt;
+
+impl LockFreeRt {
+    #[inline]
+    fn alloc(&self, obj: PyObject) -> PyVal {
+        crate::heap::alloc(obj)
+    }
+
+    #[inline]
+    fn make_str(&self, s: impl Into<String>) -> PyVal {
+        crate::heap::make_str(s)
+    }
+
+    #[inline]
+    fn make_int(&self, i: i64) -> PyVal {
+        crate::heap::make_int(i)
+    }
+
+    #[inline]
+    fn make_str_dict(&self, entries: &[(String, PyVal)]) -> PyVal {
+        crate::heap::make_str_dict(entries)
+    }
+
+    #[inline]
+    fn raise_msg(&self, name: &str, msg: impl Into<String>) -> PyVal {
+        crate::heap::raise_msg(name, msg)
+    }
+
+    #[inline]
+    fn type_of(&self, v: PyVal) -> PyVal {
+        with_rt(|rt| rt.type_of(v))
+    }
+}
+
 pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
     enum FastDispatch {
         Instance(ObjId),
@@ -2502,27 +2652,28 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
         Other,
     }
 
-    let dispatch = with_rt(|rt| {
+    let dispatch = (|| {
         let Some(oid) = obj.as_obj() else {
             return FastDispatch::Other;
         };
-        match rt.get(oid) {
-            Some(PyObject::Instance(_)) => FastDispatch::Instance(oid),
-            Some(PyObject::Class(_)) => FastDispatch::Class(oid),
-            Some(PyObject::Super {
+        (crate::arena::with_obj(oid, |__o| match __o {
+            PyObject::Instance(_) => FastDispatch::Instance(oid),
+            PyObject::Class(_) => FastDispatch::Class(oid),
+            PyObject::Super {
                 start_type,
                 obj: sobj,
                 obj_type,
-            }) => FastDispatch::Super {
+            } => FastDispatch::Super {
                 start_type: *start_type,
                 sobj: *sobj,
                 obj_type: *obj_type,
             },
-            Some(PyObject::Property { .. }) => FastDispatch::Property(oid),
-            Some(PyObject::NativeObj { .. }) => FastDispatch::NativeObj(oid),
+            PyObject::Property { .. } => FastDispatch::Property(oid),
+            PyObject::NativeObj { .. } => FastDispatch::NativeObj(oid),
             _ => FastDispatch::Other,
-        }
-    });
+        }))
+        .unwrap_or(FastDispatch::Other)
+    })();
 
     match dispatch {
         FastDispatch::Instance(oid) => return object_model::instance_getattr(obj, oid, name),
@@ -2537,10 +2688,10 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             if name == "__class__" {
                 return with_rt(|rt| rt.type_of(obj));
             }
-            let (found, dyn_ga, tname) = with_rt(|rt| match rt.get(nid) {
-                Some(PyObject::NativeObj {
+            let (found, dyn_ga, tname) = (crate::arena::with_obj(nid, |__o| match __o {
+                PyObject::NativeObj {
                     type_name, attrs, ..
-                }) => {
+                } => {
                     let f = attrs.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
                     let ga = attrs
                         .iter()
@@ -2549,30 +2700,55 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     (f, ga, type_name.clone())
                 }
                 _ => (None, None, String::new()),
-            });
+            }))
+            .unwrap_or((None, None, String::new()));
             if let Some(v) = found {
                 return v;
             }
             if let Some(ga) = dyn_ga {
-                let nval = with_rt_mut(|rt| rt.make_str(name));
+                let nval = crate::heap::make_str(name);
                 return call_value(ga, &[nval], &[]);
             }
-            return with_rt_mut(|rt| {
-                rt.raise_msg(
-                    "AttributeError",
-                    format!("'{tname}' object has no attribute '{name}'"),
-                )
-            });
+            return crate::heap::raise_msg(
+                "AttributeError",
+                format!("'{tname}' object has no attribute '{name}'"),
+            );
         }
         FastDispatch::Other => {}
     }
 
-    with_rt_mut(|rt| {
+    if name != "__class__"
+        && name != "__dict__"
+        && let Some(oid) = obj.as_obj()
+    {
+        let module_hit = crate::arena::with_obj(oid, |o| match o {
+            PyObject::Module { name: mname, attrs } => {
+                Some(attrs.get(name).ok_or_else(|| mname.clone()))
+            }
+            _ => None,
+        })
+        .flatten();
+        match module_hit {
+            Some(Ok(v)) => return v,
+            Some(Err(mname)) => {
+                return crate::heap::raise_msg(
+                    "AttributeError",
+                    format!("module '{mname}' has no attribute '{name}'"),
+                );
+            }
+            None => {}
+        }
+    }
+
+    (|rt: &LockFreeRt| {
         if name == "__class__" {
             return rt.type_of(obj);
         }
         let Some(oid) = obj.as_obj() else {
-            return rt.raise_msg("AttributeError", format!("object has no attribute '{name}'"));
+            return rt.raise_msg(
+                "AttributeError",
+                format!("object has no attribute '{name}'"),
+            );
         };
 
         #[allow(clippy::large_enum_variant)]
@@ -2583,7 +2759,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             Err(String),
         }
 
-        let res = match rt.get(oid) {
+        let res = match &crate::arena::shallow_snap(oid) {
             Some(PyObject::Func(pf)) => match name {
                 "__name__" => AttrRes::Str(pf.name.clone()),
                 "__qualname__" => AttrRes::Str(pf.qualname.clone()),
@@ -2657,19 +2833,17 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 "message" if exc.exceptions.is_some() => {
                     AttrRes::Val(exc.args.first().copied().unwrap_or(PyVal::NONE))
                 }
-                "exceptions" if exc.exceptions.is_some() => AttrRes::Alloc(PyObject::Tuple(
-                    exc.exceptions.clone().unwrap_or_default(),
-                )),
+                "exceptions" if exc.exceptions.is_some() => {
+                    AttrRes::Alloc(PyObject::Tuple(exc.exceptions.clone().unwrap_or_default()))
+                }
                 "split" if exc.exceptions.is_some() => AttrRes::Alloc(PyObject::BuiltinMethod {
                     receiver: obj,
                     kind: BuiltinMethodKind::ExcGroupSplit,
                 }),
-                "subgroup" if exc.exceptions.is_some() => {
-                    AttrRes::Alloc(PyObject::BuiltinMethod {
-                        receiver: obj,
-                        kind: BuiltinMethodKind::ExcGroupSubgroup,
-                    })
-                }
+                "subgroup" if exc.exceptions.is_some() => AttrRes::Alloc(PyObject::BuiltinMethod {
+                    receiver: obj,
+                    kind: BuiltinMethodKind::ExcGroupSubgroup,
+                }),
                 _ => AttrRes::Err(format!("exception has no attribute '{name}'")),
             },
             Some(PyObject::Str(_)) => {
@@ -2790,7 +2964,8 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 }
             }
             Some(PyObject::DictView { kind, .. }) => {
-                if name == "isdisjoint" && matches!(kind, DictViewKind::Keys | DictViewKind::Items) {
+                if name == "isdisjoint" && matches!(kind, DictViewKind::Keys | DictViewKind::Items)
+                {
                     AttrRes::Alloc(PyObject::BuiltinMethod {
                         receiver: obj,
                         kind: BuiltinMethodKind::DictViewIsDisjoint,
@@ -2977,9 +3152,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 (_, "__name__") => AttrRes::Str(g.name.clone()),
                 (PyGenKind::Generator, "gi_running")
                 | (PyGenKind::Coroutine, "cr_running")
-                | (PyGenKind::AsyncGen, "ag_running") => {
-                    AttrRes::Val(PyVal::from_bool(g.running))
-                }
+                | (PyGenKind::AsyncGen, "ag_running") => AttrRes::Val(PyVal::from_bool(g.running)),
                 _ => AttrRes::Err(format!("generator/coroutine has no attribute '{name}'")),
             },
             Some(PyObject::AsyncTask(_)) => match name {
@@ -3034,9 +3207,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     "'builtin_function_or_method' object has no attribute '{name}'"
                 )),
             },
-            Some(PyObject::CompiledCode {
-                filename, mode, ..
-            }) => match name {
+            Some(PyObject::CompiledCode { filename, mode, .. }) => match name {
                 "co_filename" => AttrRes::Str(filename.clone()),
                 "co_name" => AttrRes::Str(match mode.as_str() {
                     "eval" => "<eval>".to_owned(),
@@ -3063,18 +3234,18 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             AttrRes::Alloc(o) => rt.alloc(o),
             AttrRes::Err(msg) => rt.raise_msg("AttributeError", msg),
         }
-    })
+    })(&LockFreeRt)
 }
 
 /// Attribute write (`setattr(obj, name, val)`).
 pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
-    let (is_inst, native_setter) = with_rt(|rt| {
+    let (is_inst, native_setter) = (|| {
         let Some(id) = obj.as_obj() else {
             return (None, None);
         };
-        match rt.get(id) {
-            Some(PyObject::Instance(_)) => (Some(id), None),
-            Some(PyObject::NativeObj { attrs, .. }) => (
+        crate::arena::with_obj(id, |o| match o {
+            PyObject::Instance(_) => (Some(id), None),
+            PyObject::NativeObj { attrs, .. } => (
                 None,
                 attrs
                     .iter()
@@ -3082,14 +3253,15 @@ pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
                     .map(|(_, m)| *m),
             ),
             _ => (None, None),
-        }
-    });
+        })
+        .unwrap_or((None, None))
+    })();
     if let Some(oid) = is_inst {
         object_model::instance_setattr(obj, oid, name, val);
         return;
     }
     if let Some(setter) = native_setter {
-        let k = with_rt_mut(|rt| rt.make_str(name));
+        let k = crate::heap::make_str(name);
         let _ = call_value(setter, &[k, val], &[]);
         return;
     }
@@ -3104,29 +3276,30 @@ pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
         None
     };
 
-    let replaced = with_rt_mut(|rt| {
-        let Some(oid) = obj.as_obj() else {
-            rt.raise_msg("AttributeError", "cannot set attribute on primitive object");
-            return None;
-        };
-        let mut old_val = None;
-        let mut stored = false;
-        let mut bumped_class = false;
-        match rt.get_mut(oid) {
-            Some(PyObject::Class(cls)) => {
-                if name == "__doc__" {
-                    cls.doc = str_val_if_meta;
-                } else if name == "__qualname__"
-                    && let Some(s) = str_val_if_meta
-                {
-                    cls.qualname = s;
-                }
-                old_val = cls.attrs.set(name.to_owned(), val);
-                stored = true;
-                bumped_class = true;
-                crate::heap::bump_type_epoch();
+    let Some(oid) = obj.as_obj() else {
+        crate::heap::raise_msg("AttributeError", "cannot set attribute on primitive object");
+        return;
+    };
+    let mut old_val = None;
+    let mut stored = false;
+    let mut bumped_class = false;
+    let supported = crate::arena::with_obj_mut(oid, |o| match o {
+        PyObject::Class(cls) => {
+            if name == "__doc__" {
+                cls.doc = str_val_if_meta;
+            } else if name == "__qualname__"
+                && let Some(s) = str_val_if_meta
+            {
+                cls.qualname = s;
             }
-            Some(PyObject::Func(pf)) => match name {
+            old_val = cls.attrs.set(name.to_owned(), val);
+            stored = true;
+            bumped_class = true;
+            crate::heap::bump_type_epoch();
+            true
+        }
+        PyObject::Func(pf) => {
+            match name {
                 "__qualname__" => {
                     if let Some(s) = str_val_if_meta {
                         pf.qualname = s;
@@ -3148,99 +3321,111 @@ pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
                     }
                     stored = true;
                 }
-            },
-            Some(PyObject::Module { attrs, .. }) => {
-                old_val = attrs.set(name.to_owned(), val);
-                stored = true;
-                bumped_class = true;
-                crate::heap::bump_global_fn_epoch();
             }
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == name) {
-                    old_val = Some(std::mem::replace(slot, val));
-                } else {
-                    attrs.push((name.to_owned(), val));
-                }
-                stored = true;
+            true
+        }
+        PyObject::Module { attrs, .. } => {
+            old_val = attrs.set(name.to_owned(), val);
+            stored = true;
+            bumped_class = true;
+            crate::heap::bump_global_fn_epoch();
+            true
+        }
+        PyObject::NativeObj { attrs, .. } => {
+            if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == name) {
+                old_val = Some(std::mem::replace(slot, val));
+            } else {
+                attrs.push((name.to_owned(), val));
             }
-            _ => {
-                rt.raise_msg("AttributeError", "object does not support attribute assignment");
-            }
+            stored = true;
+            true
         }
-        if stored {
-            rt.inc_ref_val(val);
-        }
-        if bumped_class {
-            rt.epoch = rt.epoch.saturating_add(1);
-        }
-        old_val
-    });
-    if let Some(old) = replaced {
+        _ => false,
+    })
+    .unwrap_or(false);
+    if !supported {
+        crate::heap::raise_msg(
+            "AttributeError",
+            "object does not support attribute assignment",
+        );
+    }
+    if stored {
+        crate::arena::inc_ref_val(val);
+    }
+    if bumped_class {
+        crate::heap::bump_epoch();
+    }
+    if let Some(old) = old_val {
         dec_ref(old);
     }
 }
 
 /// Attribute delete (`delattr(obj, name)`).
 pub fn py_delattr(obj: PyVal, name: &str) {
-    let is_inst = with_rt(|rt| {
-        obj.as_obj()
-            .filter(|&id| matches!(rt.get(id), Some(PyObject::Instance(_))))
+    let is_inst = obj.as_obj().filter(|&id| {
+        crate::arena::with_obj(id, |o| matches!(o, PyObject::Instance(_))).unwrap_or(false)
     });
     if let Some(oid) = is_inst {
         object_model::instance_delattr(obj, oid, name);
         return;
     }
 
-    let removed = with_rt_mut(|rt| {
-        let Some(oid) = obj.as_obj() else {
-            rt.raise_msg("AttributeError", "cannot delete attribute");
-            return None;
-        };
-        match rt.get_mut(oid) {
-            Some(PyObject::Class(cls)) => {
-                if let Some(old) = cls.attrs.remove(name) {
-                    rt.epoch = rt.epoch.saturating_add(1);
-                    crate::heap::bump_type_epoch();
-                    return Some(old);
-                }
+    let Some(oid) = obj.as_obj() else {
+        crate::heap::raise_msg("AttributeError", "cannot delete attribute");
+        return;
+    };
+    let removed = crate::arena::with_obj_mut(oid, |o| match o {
+        PyObject::Class(cls) => {
+            let old = cls.attrs.remove(name);
+            if old.is_some() {
+                crate::heap::bump_epoch();
+                crate::heap::bump_type_epoch();
             }
-            Some(PyObject::Func(pf)) => {
-                if let Some(pos) = pf.attrs.iter().position(|(k, _)| k == name) {
-                    return Some(pf.attrs.remove(pos).1);
-                }
-            }
-            Some(PyObject::Module { attrs, .. }) => {
-                if let Some(old) = attrs.remove(name) {
-                    rt.epoch = rt.epoch.saturating_add(1);
-                    crate::heap::bump_global_fn_epoch();
-                    return Some(old);
-                }
-            }
-            Some(PyObject::NativeObj { attrs, .. }) => {
-                if let Some(pos) = attrs.iter().position(|(k, _)| k == name) {
-                    return Some(attrs.remove(pos).1);
-                }
-            }
-            _ => {}
+            old
         }
-        rt.raise_msg("AttributeError", format!("object has no attribute '{name}'"));
-        None
-    });
-    if let Some(old) = removed {
-        dec_ref(old);
+        PyObject::Func(pf) => pf
+            .attrs
+            .iter()
+            .position(|(k, _)| k == name)
+            .map(|pos| pf.attrs.remove(pos).1),
+        PyObject::Module { attrs, .. } => {
+            let old = attrs.remove(name);
+            if old.is_some() {
+                crate::heap::bump_epoch();
+                crate::heap::bump_global_fn_epoch();
+            }
+            old
+        }
+        PyObject::NativeObj { attrs, .. } => attrs
+            .iter()
+            .position(|(k, _)| k == name)
+            .map(|pos| attrs.remove(pos).1),
+        _ => None,
+    })
+    .flatten();
+    match removed {
+        Some(old) => dec_ref(old),
+        None => {
+            crate::heap::raise_msg(
+                "AttributeError",
+                format!("object has no attribute '{name}'"),
+            );
+        }
     }
 }
 
 /// Standard `type.__call__(cls, *pos_args, **kw_args)` instantiation (`__new__` then `__init__`).
 pub fn type_call_default(cls: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyVal)]) -> PyVal {
-    let (name, builtin_type, is_exception) = with_rt(|rt| {
-        cls.as_obj()
-            .and_then(|id| match rt.get(id) {
-                Some(PyObject::Class(c)) => Some((c.name.clone(), c.builtin_type, c.is_exception)),
+    let (name, builtin_type, is_exception) = cls
+        .as_obj()
+        .and_then(|id| {
+            (crate::arena::with_obj(id, |__o| match __o {
+                PyObject::Class(c) => Some((c.name.clone(), c.builtin_type, c.is_exception)),
                 _ => None,
-            })
-            .unwrap_or_else(|| (String::new(), None, false))
-    });
+            }))
+            .flatten()
+        })
+        .unwrap_or_else(|| (String::new(), None, false));
 
     if is_exception {
         let is_exc_group = with_rt(|rt| {
@@ -3251,45 +3436,43 @@ pub fn type_call_default(cls: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyV
         if is_exc_group {
             return coro::construct_exception_group(cls, &name, pos_args);
         }
-        return with_rt_mut(|rt| {
-            rt.alloc(PyObject::Exception(PyException {
-                class: cls,
-                type_name: name,
-                args: pos_args.to_vec(),
-                exceptions: None,
-            }))
-        });
+        return crate::heap::alloc(PyObject::Exception(PyException {
+            class: cls,
+            type_name: name,
+            args: pos_args.to_vec(),
+            exceptions: None,
+        }));
     }
     if let Some(bt) = builtin_type {
         return builtins::call_builtin_type(bt, pos_args, kw_args);
     }
 
     // 1. Look up custom `__new__` along MRO (stopping before built-in `object.__new__` unless overridden).
-    let custom_new = with_rt(|rt| {
-        let new_fn = rt.class_lookup(cls, "__new__")?;
+    let custom_new = (|| {
+        let new_fn = crate::heap::class_lookup_arena(cls, "__new__")?;
         let is_default_obj_new = new_fn.as_obj().is_some_and(|id| {
-            matches!(
-                rt.get(id),
-                Some(PyObject::BuiltinFn(crate::heap::BuiltinId::ObjectNew))
-            )
+            crate::arena::with_obj(id, |o| {
+                matches!(o, PyObject::BuiltinFn(crate::heap::BuiltinId::ObjectNew))
+            })
+            .unwrap_or(false)
         });
         if is_default_obj_new {
             None
         } else {
             Some(new_fn)
         }
-    });
+    })();
 
     let inst = if let Some(new_fn) = custom_new {
         // `__new__` is implicitly a staticmethod receiving `(cls, *args, **kw)`!
-        let fn_to_call = with_rt(|rt| {
+        let fn_to_call = (|| {
             if let Some(id) = new_fn.as_obj()
-                && let Some(PyObject::StaticMethod(inner)) = rt.get(id)
+                && let Some(PyObject::StaticMethod(inner)) = &crate::arena::snap(id)
             {
                 return *inner;
             }
             new_fn
-        });
+        })();
         let mut full = Vec::with_capacity(pos_args.len() + 1);
         full.push(cls);
         full.extend_from_slice(pos_args);
@@ -3299,7 +3482,7 @@ pub fn type_call_default(cls: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyV
         }
         res
     } else {
-        with_rt_mut(|rt| rt.alloc(PyObject::Instance(PyInstance::new(cls))))
+        crate::heap::alloc(PyObject::Instance(PyInstance::new(cls)))
     };
 
     // 2. Python rule: invoke `__init__` ONLY if `isinstance(inst, cls)`!
@@ -3349,14 +3532,12 @@ pub fn call_value(callee: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyVal)]
         let Some(cid) = callee.as_obj() else {
             return Target::NotCallable;
         };
-        match rt.get(cid) {
+        match &crate::arena::snap(cid) {
             Some(PyObject::BuiltinFn(id)) => Target::Builtin(*id),
             Some(PyObject::BuiltinMethod { receiver, kind }) => {
                 Target::BuiltinMethod(*receiver, *kind)
             }
-            Some(PyObject::BoundMethod { receiver, func }) => {
-                Target::BoundMethod(*receiver, *func)
-            }
+            Some(PyObject::BoundMethod { receiver, func }) => Target::BoundMethod(*receiver, *func),
             Some(PyObject::NativeFn { func, .. }) => Target::NativeFn(func.0.clone()),
             Some(PyObject::NativeObj { attrs, .. }) => attrs
                 .iter()
@@ -3381,10 +3562,10 @@ pub fn call_value(callee: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyVal)]
                 let meta_call = if !c.metaclass.is_none() && c.metaclass != type_cls {
                     rt.class_lookup(c.metaclass, "__call__").filter(|mc| {
                         !mc.as_obj().is_some_and(|mid| {
-                            matches!(
-                                rt.get(mid),
-                                Some(PyObject::BuiltinFn(crate::heap::BuiltinId::TypeCall))
-                            )
+                            crate::arena::with_obj(mid, |o| {
+                                matches!(o, PyObject::BuiltinFn(crate::heap::BuiltinId::TypeCall))
+                            })
+                            .unwrap_or(false)
                         })
                     })
                 } else {
@@ -3432,11 +3613,9 @@ pub fn call_value(callee: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyVal)]
         Target::FastFunc(fast) => fast.invoke(),
         Target::Func(py_fn, Some(thunk)) => invoke_compiled_func(&py_fn, thunk, pos_args, kw_args),
         Target::Func(_, None) => {
-            with_rt_mut(|rt| rt.raise_msg("RuntimeError", "compiled function thunk not registered"))
+            crate::heap::raise_msg("RuntimeError", "compiled function thunk not registered")
         }
-        Target::NotCallable => {
-            with_rt_mut(|rt| rt.raise_msg("TypeError", "object is not callable"))
-        }
+        Target::NotCallable => crate::heap::raise_msg("TypeError", "object is not callable"),
     }
 }
 
@@ -3532,45 +3711,36 @@ fn invoke_compiled_func(
         } else if py_fn.has_vararg {
             extra_pos.push(val);
         } else {
-            return with_rt_mut(|rt| {
-                rt.raise_msg(
-                    "TypeError",
-                    format!(
-                        "{}() takes {} positional argument(s) but {} were given",
-                        py_fn.name,
-                        pos_count,
-                        pos_args.len()
-                    ),
-                )
-            });
+            return crate::heap::raise_msg(
+                "TypeError",
+                format!(
+                    "{}() takes {} positional argument(s) but {} were given",
+                    py_fn.name,
+                    pos_count,
+                    pos_args.len()
+                ),
+            );
         }
     }
 
     // 2. Bind keyword arguments.
     let named_end = pos_count + kwonly_count;
     for (k, v) in kw_args {
-        if let Some(idx) = py_fn.param_names[..named_end]
-            .iter()
-            .position(|p| p == k)
-        {
+        if let Some(idx) = py_fn.param_names[..named_end].iter().position(|p| p == k) {
             if slots[idx].is_some() {
-                return with_rt_mut(|rt| {
-                    rt.raise_msg(
-                        "TypeError",
-                        format!("{}() got multiple values for argument '{k}'", py_fn.name),
-                    )
-                });
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    format!("{}() got multiple values for argument '{k}'", py_fn.name),
+                );
             }
             slots[idx] = Some(*v);
         } else if py_fn.has_kwarg {
             extra_kw.push((k.clone(), *v));
         } else {
-            return with_rt_mut(|rt| {
-                rt.raise_msg(
-                    "TypeError",
-                    format!("{}() got an unexpected keyword argument '{k}'", py_fn.name),
-                )
-            });
+            return crate::heap::raise_msg(
+                "TypeError",
+                format!("{}() got an unexpected keyword argument '{k}'", py_fn.name),
+            );
         }
     }
 
@@ -3599,14 +3769,14 @@ fn invoke_compiled_func(
     // 5. Pack `*args` tuple and `**kwargs` dict into trailing slots.
     let mut cursor = named_end;
     if py_fn.has_vararg {
-        let tup = with_rt_mut(|rt| rt.alloc(PyObject::Tuple(extra_pos)));
+        let tup = crate::heap::alloc(PyObject::Tuple(extra_pos));
         if cursor < total_slots {
             slots[cursor] = Some(tup);
         }
         cursor += 1;
     }
     if py_fn.has_kwarg {
-        let dict = with_rt_mut(|rt| rt.make_str_dict(&extra_kw));
+        let dict = crate::heap::make_str_dict(&extra_kw);
         if cursor < total_slots {
             slots[cursor] = Some(dict);
         }
@@ -3619,17 +3789,11 @@ fn invoke_compiled_func(
         match slot {
             Some(v) => raw_args.push(v.to_bits()),
             None => {
-                let pname = py_fn
-                    .param_names
-                    .get(i)
-                    .map(String::as_str)
-                    .unwrap_or("?");
-                return with_rt_mut(|rt| {
-                    rt.raise_msg(
-                        "TypeError",
-                        format!("{}() missing required argument: '{pname}'", py_fn.name),
-                    )
-                });
+                let pname = py_fn.param_names.get(i).map(String::as_str).unwrap_or("?");
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    format!("{}() missing required argument: '{pname}'", py_fn.name),
+                );
             }
         }
     }
@@ -3641,7 +3805,10 @@ fn invoke_compiled_func(
         ts.env_stack.push(py_fn.captures.clone());
         ts.call_stack.push((py_fn.defining_class, first_bound));
     });
-    let ret_bits = thunk(raw_args.as_ptr(), u32::try_from(raw_args.len()).unwrap_or(0));
+    let ret_bits = thunk(
+        raw_args.as_ptr(),
+        u32::try_from(raw_args.len()).unwrap_or(0),
+    );
     with_thread_mut(|ts| {
         ts.call_stack.pop();
         ts.env_stack.pop();

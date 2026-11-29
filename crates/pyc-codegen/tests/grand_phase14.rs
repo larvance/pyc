@@ -99,11 +99,16 @@ print("primes_500k:", total)
         })
     });
     let has_buf_store = ir.functions.iter().any(|f| {
-        f.blocks
-            .iter()
-            .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::BufStoreBool(_, _, _))))
+        f.blocks.iter().any(|bb| {
+            bb.insts
+                .iter()
+                .any(|i| matches!(i.op, IrOp::BufStoreBool(_, _, _)))
+        })
     });
-    assert!(has_pin && has_buf_store, "expected PinBuffer + BufStoreBool in sieve IR");
+    assert!(
+        has_pin && has_buf_store,
+        "expected PinBuffer + BufStoreBool in sieve IR"
+    );
 
     let (expected, cpy_secs) = run_cpython_timed(src);
     let (actual, pyc_secs) = run_aot_timed("sieve_500k", src);
@@ -165,9 +170,11 @@ print("matmul_sum:", round(res, 3))
     });
     let has_f64_load = ir.functions.iter().any(|f| {
         f.name.starts_with("matmul")
-            && f.blocks
-                .iter()
-                .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::BufLoadF64(_, _))))
+            && f.blocks.iter().any(|bb| {
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i.op, IrOp::BufLoadF64(_, _)))
+            })
     });
     assert!(
         has_f64_pin && has_f64_load,
@@ -238,7 +245,10 @@ except IndexError:
 
     let (expected, _) = run_cpython_timed(src);
     let (actual, _) = run_aot_timed("widening_soundness", src);
-    assert_eq!(actual, expected, "Phase 14 widening/soundness parity mismatch");
+    assert_eq!(
+        actual, expected,
+        "Phase 14 widening/soundness parity mismatch"
+    );
 }
 
 #[test]
@@ -270,15 +280,20 @@ print("buf_res:", round(res, 3), round(mv_a[0], 6), round(mv_a[n - 1], 6))
         .unwrap_or_else(|e| panic!("IR build failed: {e}"));
     let has_buf = ir.functions.iter().any(|f| {
         f.name.starts_with("scale_and_dot")
-            && f.blocks
-                .iter()
-                .any(|bb| bb.insts.iter().any(|i| matches!(i.op, IrOp::BufLoadF64(_, _))))
+            && f.blocks.iter().any(|bb| {
+                bb.insts
+                    .iter()
+                    .any(|i| matches!(i.op, IrOp::BufLoadF64(_, _)))
+            })
     });
     assert!(has_buf, "expected BufLoadF64 in memoryview loop IR");
 
     let (expected, cpy_secs) = run_cpython_timed(src);
     let (actual, pyc_secs) = run_aot_timed("buf_loop", src);
-    assert_eq!(actual, expected, "Phase 14 Py_buffer/memoryview loop parity mismatch");
+    assert_eq!(
+        actual, expected,
+        "Phase 14 Py_buffer/memoryview loop parity mismatch"
+    );
 
     let speedup = cpy_secs / pyc_secs.max(1e-6);
     eprintln!(

@@ -83,7 +83,10 @@ fn run_pyc(dir: &Path, main_src: &str, backend: CodegenBackend, tag: &str) -> (S
 
 fn cpython_include() -> String {
     let out = Command::new("/usr/bin/python3.14")
-        .args(["-c", "import sysconfig; print(sysconfig.get_path('include'))"])
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('include'))",
+        ])
         .output()
         .unwrap_or_else(|e| panic!("python include: {e}"));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -269,7 +272,11 @@ fn phase18_dual_entry_capi_extraction_zero_pyobject_hot_path() {
             .unwrap_or_else(|| panic!("no counter line in {fast_out}"));
         // `safe_half` (not extractable, raises) and the `poly("x", 1)` TypeError probe go through
         // the boxed module `bx`; every hot kernel call must bypass the boxed entry.
-        assert_eq!(format!("{body}boxed "), expected_fast, "{backend:?} fast output mismatch");
+        assert_eq!(
+            format!("{body}boxed "),
+            expected_fast,
+            "{backend:?} fast output mismatch"
+        );
         let boxed: u64 = counter.trim().parse().unwrap_or(u64::MAX);
         assert_eq!(
             boxed, 3,
@@ -296,8 +303,8 @@ print("boxed", fast.boxed_calls())
     assert_eq!(mixed, "equal True\nboxed 1000\n", "dual-entry accounting");
 
     // IR proof: with the stub table the hot function contains native calls and no dynamic call.
-    let stub_src = fs::read_to_string(d.app.join("kern_fast.py"))
-        .unwrap_or_else(|e| panic!("read stub: {e}"));
+    let stub_src =
+        fs::read_to_string(d.app.join("kern_fast.py")).unwrap_or_else(|e| panic!("read stub: {e}"));
     let parsed = pyc_parser::parse_bytes(
         stub_src.as_bytes(),
         pyc_parser::ParseOptions::for_version(pyc_source::PythonVersion::Py314),
@@ -327,7 +334,10 @@ print("boxed", fast.boxed_calls())
         .iter()
         .flat_map(|b| b.insts.iter().map(|i| &i.op))
         .collect();
-    let native = ops.iter().filter(|o| matches!(o, IrOp::CallNative { .. })).count();
+    let native = ops
+        .iter()
+        .filter(|o| matches!(o, IrOp::CallNative { .. }))
+        .count();
     let dynamic = ops
         .iter()
         .filter(|o| matches!(o, IrOp::CallDyn { .. } | IrOp::CallDynEx { .. }))
@@ -486,16 +496,17 @@ run()
     fs::create_dir_all(&ref_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let (expected, _) = run_cpython(&ref_dir, reference);
     // Boxed HPy entry points loaded by the pyc HPy runtime.
-    let (dyn_out, _) = run_pyc(&root, &pyc_body("hpyk"), CodegenBackend::Cranelift, "hpy_dyn");
+    let (dyn_out, _) = run_pyc(
+        &root,
+        &pyc_body("hpyk"),
+        CodegenBackend::Cranelift,
+        "hpy_dyn",
+    );
     assert_eq!(dyn_out, expected, "HPy boxed entry output mismatch");
     // Extracted unboxed entries for the extractable kernels; `checked` stays boxed-only.
-    let fast_body = pyc_body("hpyk_fast").replace(
-        "hpyk.checked(-1)",
-        "__import__('hpyk').checked(-1)",
-    ).replace(
-        "hpyk.checked(41)",
-        "__import__('hpyk').checked(41)",
-    );
+    let fast_body = pyc_body("hpyk_fast")
+        .replace("hpyk.checked(-1)", "__import__('hpyk').checked(-1)")
+        .replace("hpyk.checked(41)", "__import__('hpyk').checked(41)");
     let (fast_out, _) = run_pyc(&root, &fast_body, CodegenBackend::Llvm, "hpy_fast");
     assert_eq!(fast_out, expected, "HPy unboxed entry output mismatch");
     let _ = fs::remove_dir_all(&root);
@@ -559,22 +570,39 @@ print(cymod.scale_cast(10))
 #[test]
 fn phase18_typed_cython_pyx_compiles_through_pyc_ir() {
     let out = translate_pyx(PYX_SRC).unwrap_or_else(|e| panic!("pyx translation failed: {e}"));
-    assert!(out.python.contains("def integrate(lo, hi, steps):"), "{}", out.python);
+    assert!(
+        out.python.contains("def integrate(lo, hi, steps):"),
+        "{}",
+        out.python
+    );
     assert!(out.python.contains("lo = float(lo)"), "{}", out.python);
     assert!(out.python.contains("steps = int(steps)"), "{}", out.python);
-    assert!(out.python.contains("from math import sqrt"), "{}", out.python);
+    assert!(
+        out.python.contains("from math import sqrt"),
+        "{}",
+        out.python
+    );
     assert!(out.python.contains("return float(n) / 3"), "{}", out.python);
     assert!(!out.python.contains("cdef"), "{}", out.python);
     assert_eq!(
         out.typed_functions,
-        vec!["dot_kernel", "norm", "integrate", "count_primes", "scale_cast"]
+        vec![
+            "dot_kernel",
+            "norm",
+            "integrate",
+            "count_primes",
+            "scale_cast"
+        ]
     );
 
     let dir = fresh_dir("pyx");
     fs::write(dir.join("cymod.py"), &out.python).unwrap_or_else(|e| panic!("write cymod: {e}"));
     // Baseline: CPython executing the same translated module in pure-Python mode.
     let (expected, cpy_secs) = run_cpython(&dir, PYX_MAIN);
-    assert!(expected.starts_with("8.99999"), "unexpected integrate: {expected}");
+    assert!(
+        expected.starts_with("8.99999"),
+        "unexpected integrate: {expected}"
+    );
     let (clif, clif_secs) = run_pyc(&dir, PYX_MAIN, CodegenBackend::Cranelift, "pyx_clif");
     assert_eq!(clif, expected, "Cranelift Cython parity mismatch");
     let (llvm, llvm_secs) = run_pyc(&dir, PYX_MAIN, CodegenBackend::Llvm, "pyx_llvm");
@@ -598,12 +626,20 @@ fn phase18_unsupported_cython_constructs_are_rejected_with_line_numbers() {
         ("cdef class Foo:\n    pass\n", "line 1"),
         ("def f(int n):\n    cdef int* p\n    return n\n", "line 2"),
         ("cdef extern from \"x.h\":\n    pass\n", "line 1"),
-        ("def f(int n):\n    for i from 0 <= i < n:\n        pass\n", "line 2"),
+        (
+            "def f(int n):\n    for i from 0 <= i < n:\n        pass\n",
+            "line 2",
+        ),
         ("cimport numpy as np\n", "line 1"),
     ];
     for (src, expect) in cases {
-        let err = translate_pyx(src).err().unwrap_or_else(|| panic!("expected error for {src:?}"));
-        assert!(err.contains(expect), "error {err:?} should mention {expect}");
+        let err = translate_pyx(src)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {src:?}"));
+        assert!(
+            err.contains(expect),
+            "error {err:?} should mention {expect}"
+        );
     }
 }
 
@@ -668,7 +704,10 @@ fn phase18_builtin_coercion_folding_and_declared_param_guards() {
     let (shadow_expected, _) = run_cpython(&dir, SHADOW_SRC);
     assert_eq!(shadow_expected, "43 43\n");
     let (shadow_got, _) = run_pyc(&dir, SHADOW_SRC, CodegenBackend::Cranelift, "shadow");
-    assert_eq!(shadow_got, shadow_expected, "shadowed float must not be folded");
+    assert_eq!(
+        shadow_got, shadow_expected,
+        "shadowed float must not be folded"
+    );
 
     // IR: the declared-type clone exists and its hot loop contains no dynamic call.
     let ir = frontend_to_ir("main", COERCE_SRC.as_bytes(), AotOptions::default())
@@ -687,11 +726,23 @@ fn phase18_builtin_coercion_folding_and_declared_param_guards() {
         .iter()
         .filter(|o| matches!(o, IrOp::DynCmp(..) | IrOp::DynTruthy(..)))
         .count();
-    let dyn_arith = ops.iter().filter(|o| matches!(o, IrOp::DynBinOp(..))).count();
-    let float_folds = ops.iter().filter(|o| matches!(o, IrOp::IntToFloat(..))).count();
-    assert_eq!(dyn_cmp, 0, "declared-type clone must have no dynamic compares");
+    let dyn_arith = ops
+        .iter()
+        .filter(|o| matches!(o, IrOp::DynBinOp(..)))
+        .count();
+    let float_folds = ops
+        .iter()
+        .filter(|o| matches!(o, IrOp::IntToFloat(..)))
+        .count();
+    assert_eq!(
+        dyn_cmp, 0,
+        "declared-type clone must have no dynamic compares"
+    );
     // Only the loop-invariant `(hi - lo) / steps` (steps stays a boxed int local) may remain dynamic.
-    assert!(dyn_arith <= 1, "loop body must be unboxed, found {dyn_arith} dynamic binops");
+    assert!(
+        dyn_arith <= 1,
+        "loop body must be unboxed, found {dyn_arith} dynamic binops"
+    );
     assert!(float_folds >= 1, "float(i64) must fold to IntToFloat");
     let _ = fs::remove_dir_all(&dir);
 }

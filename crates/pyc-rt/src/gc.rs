@@ -1,15 +1,21 @@
-//! Phase 6 Trial-Deletion Cycle Collector (`gc` module) and `weakref` support.
+//! Phase 6 & Phase 24 Free-Threaded Stop-The-World Trial-Deletion Cycle Collector (`gc` module)
+//! and `weakref` support across sharded slab arenas.
 
-use rustc_hash::FxHashSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::arena::{self, ArenaSlot};
 use crate::heap::{
-    PyObject, drain_current_temp_frame, run_finalizers, visit_object_children, with_rt,
-    with_rt_mut, with_thread,
+    PyObject, class_lookup_arena, current_tid, drain_current_temp_frame, raise_msg,
+    record_gc_cycle, run_finalizers, snapshot_current_thread_roots, visit_object_children, with_rt,
 };
 use crate::val::{ObjId, PyVal};
 
-/// Runs CPython's 3-step trial-deletion cycle collector with PEP 442 safe finalization,
-/// reclaiming unreachable reference cycles, clearing weakrefs, and invoking `__del__` finalizers.
+/// Runs CPython's 3-step trial-deletion cycle collector with PEP 442 safe finalization and
+/// Phase 24 Stop-The-World safepoint coordination, reclaiming unreachable reference cycles,
+/// clearing weakrefs, and invoking `__del__` finalizers.
 /// Returns the number of unreachable objects collected.
 pub fn gc_collect() -> i64 {
     // First drain the calling thread's temporary root pool so acyclic temps drop to rc=0.
@@ -25,7 +31,7 @@ pub fn gc_collect() -> i64 {
         if finalizers.is_empty() {
             break;
         }
-        // Run all `__del__` finalizers in creation order outside the runtime lock BEFORE
+        // Run all `__del__` finalizers in creation order outside STW/locks BEFORE
         // releasing their temporary pin references (PEP 442!).
         let saved_exc = crate::heap::with_thread_mut(|ts| ts.pending_exc.take());
         for &(inst, del_fn) in &finalizers {
@@ -43,7 +49,7 @@ pub fn gc_collect() -> i64 {
             .iter()
             .filter_map(|&(inst, _)| inst.as_obj())
             .collect();
-        let more_finalizers = with_rt_mut(|rt| rt.dec_ref_ids_collect_finalizers(pin_ids));
+        let more_finalizers = arena::dec_ref_ids_collect_finalizers(pin_ids);
         if !more_finalizers.is_empty() {
             run_finalizers(more_finalizers);
         }
@@ -53,227 +59,216 @@ pub fn gc_collect() -> i64 {
 }
 
 fn gc_collect_pass() -> (i64, Vec<(PyVal, PyVal)>) {
-    // Snapshot calling thread's active stack roots (`env_stack`, `pending_exc`, `temp_frames`).
-    let thread_roots: Vec<ObjId> = with_thread(|ts| {
-        let mut roots = Vec::new();
-        if let Some(exc) = ts.pending_exc
-            && let Some(id) = exc.as_obj()
-        {
-            roots.push(id);
-        }
-        for frame in &ts.env_stack {
-            for &v in frame {
-                if let Some(id) = v.as_obj() {
-                    roots.push(id);
-                }
-            }
-        }
-        for frame in &ts.temp_frames {
-            roots.extend_from_slice(frame);
-        }
-        roots
-    });
+    // Acquire Stop-The-World safepoint barrier (pauses all other active Python threads).
+    let Some(stw) = arena::begin_stw_gc() else {
+        return (0i64, Vec::new());
+    };
 
-    with_rt_mut(|rt| {
-        if rt.gc_running {
-            return (0i64, Vec::new());
-        }
-        rt.gc_running = true;
+    // Snapshot calling thread's active stack roots plus all parked/blocked threads' roots.
+    let mut thread_roots = snapshot_current_thread_roots();
+    thread_roots.extend_from_slice(&stw.extra_thread_roots);
 
-        // 1. Identify all alive tracked non-immortal objects.
-        let mut tracked_set: FxHashSet<ObjId> = FxHashSet::default();
-        let mut tracked_list: Vec<ObjId> = Vec::new();
-        for (idx, slot) in rt.slots.iter_mut().enumerate() {
-            if slot.alive && slot.header.gc_tracked && !slot.header.immortal {
-                let id = ObjId(u32::try_from(idx).unwrap_or(u32::MAX));
-                slot.header.gc_refs = slot.header.total_rc();
-                tracked_set.insert(id);
-                tracked_list.push(id);
-            }
+    // 1. Identify all alive tracked non-immortal objects across all 256 shards.
+    let live_slots = arena::snapshot_all_live_slots();
+    let mut tracked_map: FxHashMap<ObjId, Arc<ArenaSlot>> = FxHashMap::default();
+    let mut tracked_list: Vec<ObjId> = Vec::new();
+    for slot in live_slots {
+        if slot.header.gc_tracked && !slot.header.immortal.load(Ordering::Acquire) {
+            slot.header
+                .gc_refs
+                .store(slot.header.total_rc(), Ordering::Relaxed);
+            let id = slot.id;
+            tracked_list.push(id);
+            tracked_map.insert(id, slot);
         }
+    }
 
-        if tracked_list.is_empty() {
-            rt.gc_collections = rt.gc_collections.saturating_add(1);
-            rt.allocs_since_gc = 0;
-            rt.gc_running = false;
-            return (0i64, Vec::new());
-        }
+    if tracked_list.is_empty() {
+        record_gc_cycle(0);
+        arena::reset_allocs_since_gc();
+        return (0i64, Vec::new());
+    }
 
-        // 2. Trial deletion: subtract internal references between tracked objects.
-        let mut internal_edges: Vec<ObjId> = Vec::new();
-        for &id in &tracked_list {
-            if let Some(obj) = rt.slots[id.index()].obj.as_ref() {
+    // 2. Trial deletion: subtract internal references between tracked objects.
+    let mut internal_edges: Vec<ObjId> = Vec::new();
+    for &id in &tracked_list {
+        if let Some(slot) = tracked_map.get(&id) {
+            slot.read_with(|obj| {
                 visit_object_children(obj, |child| {
                     if let Some(cid) = child.as_obj()
-                        && tracked_set.contains(&cid)
+                        && tracked_map.contains_key(&cid)
                     {
                         internal_edges.push(cid);
                     }
                 });
-            }
+            });
         }
-        for cid in internal_edges {
-            rt.slots[cid.index()].header.gc_refs -= 1;
+    }
+    for cid in internal_edges {
+        if let Some(slot) = tracked_map.get(&cid) {
+            slot.header.gc_refs.fetch_sub(1, Ordering::Relaxed);
         }
+    }
 
-        // 3. Seed BFS reachability from every tracked object with `gc_refs > 0`
-        //    plus explicit global/builtin/module/thread roots!
-        let mut reachable: FxHashSet<ObjId> = FxHashSet::default();
-        let mut worklist: Vec<ObjId> = Vec::new();
-        let mut mark = |id: ObjId| {
-            if tracked_set.contains(&id) && reachable.insert(id) {
-                worklist.push(id);
-            }
-        };
-
-        for &id in &tracked_list {
-            if rt.slots[id.index()].header.gc_refs > 0 {
-                mark(id);
-            }
+    // 3. Seed BFS reachability from every tracked object with `gc_refs > 0`
+    //    plus explicit global/builtin/module/thread roots!
+    let mut reachable: FxHashSet<ObjId> = FxHashSet::default();
+    let mut worklist: Vec<ObjId> = Vec::new();
+    let mut mark = |id: ObjId| {
+        if tracked_map.contains_key(&id) && reachable.insert(id) {
+            worklist.push(id);
         }
-        for &v in rt
-            .globals
+    };
+
+    for &id in &tracked_list {
+        if let Some(slot) = tracked_map.get(&id)
+            && slot.header.gc_refs.load(Ordering::Relaxed) > 0
+        {
+            mark(id);
+        }
+    }
+
+    let global_roots: Vec<ObjId> = with_rt(|rt| {
+        rt.globals
             .values()
             .chain(rt.builtins.values())
             .chain(rt.modules.values())
             .chain(rt.exc_classes.values())
             .chain(rt.type_classes.values())
-        {
-            if let Some(id) = v.as_obj() {
-                mark(id);
-            }
-        }
-        for id in thread_roots {
-            mark(id);
-        }
+            .filter_map(|v| v.as_obj())
+            .collect()
+    });
+    for id in global_roots {
+        mark(id);
+    }
+    for id in thread_roots {
+        mark(id);
+    }
 
-        while let Some(id) = worklist.pop() {
-            let mut next_children = Vec::new();
-            if let Some(obj) = rt.slots[id.index()].obj.as_ref() {
+    while let Some(id) = worklist.pop() {
+        let mut next_children = Vec::new();
+        if let Some(slot) = tracked_map.get(&id) {
+            slot.read_with(|obj| {
                 visit_object_children(obj, |child| {
                     if let Some(cid) = child.as_obj() {
                         next_children.push(cid);
                     }
                 });
-            }
-            for cid in next_children {
-                if tracked_set.contains(&cid) && reachable.insert(cid) {
-                    worklist.push(cid);
-                }
+            });
+        }
+        for cid in next_children {
+            if tracked_map.contains_key(&cid) && reachable.insert(cid) {
+                worklist.push(cid);
             }
         }
+    }
 
-        // 4. Identify unreachable cycles!
-        let unreachable: Vec<ObjId> = tracked_list
-            .into_iter()
-            .filter(|id| !reachable.contains(id))
-            .collect();
-        let unreachable_set: FxHashSet<ObjId> = unreachable.iter().copied().collect();
+    // 4. Identify unreachable cycles!
+    let unreachable: Vec<ObjId> = tracked_list
+        .into_iter()
+        .filter(|id| !reachable.contains(id))
+        .collect();
+    let unreachable_set: FxHashSet<ObjId> = unreachable.iter().copied().collect();
 
-        if unreachable.is_empty() {
-            rt.gc_collections = rt.gc_collections.saturating_add(1);
-            rt.allocs_since_gc = 0;
-            rt.gc_running = false;
-            return (0i64, Vec::new());
-        }
+    if unreachable.is_empty() {
+        record_gc_cycle(0);
+        arena::reset_allocs_since_gc();
+        return (0i64, Vec::new());
+    }
 
-        // PEP 442: Collect all unrun `__del__` finalizers in unreachable cycles FIRST.
-        let mut finalizing_entries: Vec<(u64, ObjId, PyVal)> = Vec::new();
-        for &id in &unreachable {
-            let slot = &rt.slots[id.index()];
-            if !slot.header.finalizing
-                && let Some(PyObject::Instance(inst)) = slot.obj.as_ref()
-                && let Some(del_fn) = rt.class_lookup(inst.class, "__del__")
+    // PEP 442: Collect all unrun `__del__` finalizers in unreachable cycles FIRST.
+    let mut finalizing_entries: Vec<(u64, ObjId, PyVal)> = Vec::new();
+    for &id in &unreachable {
+        if let Some(slot) = tracked_map.get(&id)
+            && !slot.header.finalizing.load(Ordering::Acquire)
+        {
+            let maybe_cls = slot.read_with(|obj| match obj {
+                PyObject::Instance(inst) => Some(inst.class),
+                _ => None,
+            });
+            if let Some(cls) = maybe_cls
+                && let Some(del_fn) = class_lookup_arena(cls, "__del__")
             {
                 finalizing_entries.push((slot.header.alloc_seq, id, del_fn));
             }
         }
+    }
 
-        if !finalizing_entries.is_empty() {
-            // Sort in creation order (matching CPython) and pin all unreachable objects
-            // during finalization so `__del__` sees valid sibling state.
-            finalizing_entries.sort_by_key(|&(seq, _, _)| seq);
-            let mut finalizers = Vec::with_capacity(finalizing_entries.len());
-            for (_, id, del_fn) in finalizing_entries {
-                let slot = &mut rt.slots[id.index()];
-                slot.header.finalizing = true;
-                slot.header.ref_local = slot.header.ref_local.saturating_add(1);
+    if !finalizing_entries.is_empty() {
+        // Sort in creation order (matching CPython) and pin all unreachable objects
+        // during finalization so `__del__` sees valid sibling state.
+        finalizing_entries.sort_by_key(|&(seq, _, _)| seq);
+        let tid = current_tid();
+        let mut finalizers = Vec::with_capacity(finalizing_entries.len());
+        for (_, id, del_fn) in finalizing_entries {
+            if let Some(slot) = tracked_map.get(&id) {
+                slot.header.finalizing.store(true, Ordering::Release);
+                slot.header.inc_ref(tid);
                 finalizers.push((PyVal::from_obj(id), del_fn));
             }
-            rt.gc_running = false;
-            return (0i64, finalizers);
         }
+        drop(stw);
+        return (0i64, finalizers);
+    }
 
-        // Break cycles & reclaim all unreachable slots (all finalizers already executed).
-        let mut external_decrefs: Vec<ObjId> = Vec::new();
-        let mut collected = 0i64;
-        for id in unreachable {
-            let weakrefs = std::mem::take(&mut rt.slots[id.index()].header.weakrefs);
-            for wid in weakrefs {
-                if let Some(PyObject::WeakRef { target }) = rt.get_mut(wid) {
-                    *target = None;
+    // Drop `tracked_map` strong `Arc` handles before reclaiming slots.
+    drop(tracked_map);
+
+    // Break cycles & reclaim all unreachable slots (all finalizers already executed).
+    let mut external_decrefs: Vec<ObjId> = Vec::new();
+    let mut collected = 0i64;
+    for id in unreachable {
+        if let Some(children) = arena::reclaim_slot_during_gc(id) {
+            for cid in children {
+                if !unreachable_set.contains(&cid) {
+                    external_decrefs.push(cid);
                 }
             }
-            rt.slots[id.index()].alive = false;
-            if let Some(obj) = rt.slots[id.index()].obj.take() {
-                visit_object_children(&obj, |child| {
-                    if let Some(cid) = child.as_obj()
-                        && !unreachable_set.contains(&cid)
-                    {
-                        external_decrefs.push(cid);
-                    }
-                });
-                rt.free_list.push(id.0);
-                rt.live_objects = rt.live_objects.saturating_sub(1);
-                rt.total_freed = rt.total_freed.saturating_add(1);
-                collected += 1;
-            }
+            collected += 1;
         }
+    }
 
-        let mut extra_finalizers = Vec::new();
-        if !external_decrefs.is_empty() {
-            extra_finalizers = rt.dec_ref_ids_collect_finalizers(external_decrefs);
-        }
+    let mut extra_finalizers = Vec::new();
+    if !external_decrefs.is_empty() {
+        extra_finalizers = arena::dec_ref_ids_collect_finalizers(external_decrefs);
+    }
 
-        rt.gc_collections = rt.gc_collections.saturating_add(1);
-        rt.gc_collected = rt.gc_collected.saturating_add(collected as u64);
-        rt.allocs_since_gc = 0;
-        rt.gc_running = false;
-        (collected, extra_finalizers)
-    })
+    record_gc_cycle(collected as u64);
+    arena::reset_allocs_since_gc();
+    drop(stw);
+    (collected, extra_finalizers)
 }
 
-/// Creates a `weakref.ref(obj)` referencing heap object `obj`.
+/// Creates a `weakref.ref(obj)` referencing heap object `obj` (zero global lock).
 pub fn make_weakref(target: PyVal) -> PyVal {
-    with_rt_mut(|rt| {
-        let Some(tid) = target.as_obj() else {
-            return rt.raise_msg(
-                "TypeError",
-                "cannot create weak reference to primitive object",
-            );
-        };
-        let wr = rt.alloc(PyObject::WeakRef { target: Some(tid) });
-        if let Some(wid) = wr.as_obj()
-            && let Some(slot) = rt.slots.get_mut(tid.index())
-            && slot.alive
-        {
-            slot.header.weakrefs.push(wid);
-        }
-        wr
-    })
+    let Some(tid) = target.as_obj() else {
+        return raise_msg(
+            "TypeError",
+            "cannot create weak reference to primitive object",
+        );
+    };
+    let wr = crate::heap::alloc(PyObject::WeakRef { target: Some(tid) });
+    if let Some(wid) = wr.as_obj() {
+        arena::register_weakref(tid, wid);
+    }
+    wr
 }
 
-/// Dereferences a `weakref.ref` callable, returning the target object or `None` if reclaimed.
+/// Dereferences a `weakref.ref` callable, returning the target object or `None` if reclaimed
+/// (zero global lock).
 pub fn deref_weakref(wr: PyVal) -> PyVal {
-    with_rt(|rt| {
-        let Some(wid) = wr.as_obj() else {
-            return PyVal::NONE;
-        };
-        if let Some(PyObject::WeakRef { target: Some(tid) }) = rt.get(wid)
-            && rt.slots.get(tid.index()).is_some_and(|s| s.alive)
-        {
-            return PyVal::from_obj(*tid);
-        }
-        PyVal::NONE
+    let Some(wid) = wr.as_obj() else {
+        return PyVal::NONE;
+    };
+    let target = arena::with_obj(wid, |obj| match obj {
+        PyObject::WeakRef { target } => *target,
+        _ => None,
     })
+    .flatten();
+    if let Some(tid) = target
+        && arena::is_alive(tid)
+    {
+        return PyVal::from_obj(tid);
+    }
+    PyVal::NONE
 }

@@ -78,10 +78,19 @@ fn differential_edge_cases_all_modes_against_python314() {
     for code in exec_cases {
         let cpy = py_dump_snippet("/usr/bin/python3.14", code, "exec", false, true).unwrap();
         let parsed = parse_str(code, ParseOptions::for_version(PythonVersion::Py314));
-        assert!(!parsed.has_errors(), "pyc errored on {code:?}: {:?}", parsed.diagnostics);
+        assert!(
+            !parsed.has_errors(),
+            "pyc errored on {code:?}: {:?}",
+            parsed.diagnostics
+        );
         let mut dump_opts = AstDumpOptions::for_version(PythonVersion::Py314);
         dump_opts.include_attributes = true;
-        let pyc = dump_mod(&parsed.module, &parsed.interner, Some(&LineIndex::new(code)), dump_opts);
+        let pyc = dump_mod(
+            &parsed.module,
+            &parsed.interner,
+            Some(&LineIndex::new(code)),
+            dump_opts,
+        );
         assert_eq!(pyc, cpy, "AST/span mismatch on exec snippet: {code:?}");
     }
 
@@ -98,10 +107,19 @@ fn differential_edge_cases_all_modes_against_python314() {
             code,
             ParseOptions::for_version(PythonVersion::Py314).with_type_comments(true),
         );
-        assert!(!parsed.has_errors(), "pyc errored on tc {code:?}: {:?}", parsed.diagnostics);
+        assert!(
+            !parsed.has_errors(),
+            "pyc errored on tc {code:?}: {:?}",
+            parsed.diagnostics
+        );
         let mut dump_opts = AstDumpOptions::for_version(PythonVersion::Py314);
         dump_opts.include_attributes = true;
-        let pyc = dump_mod(&parsed.module, &parsed.interner, Some(&LineIndex::new(code)), dump_opts);
+        let pyc = dump_mod(
+            &parsed.module,
+            &parsed.interner,
+            Some(&LineIndex::new(code)),
+            dump_opts,
+        );
         assert_eq!(pyc, cpy, "type_comments mismatch on {code:?}");
     }
 
@@ -109,7 +127,11 @@ fn differential_edge_cases_all_modes_against_python314() {
     let mode_cases = [
         ("eval", ParseMode::Eval, "1 + 2 * (3 - 4)"),
         ("single", ParseMode::Single, "if x:\n    y = 1\n"),
-        ("func_type", ParseMode::FuncType, "(int, *str, **bytes) -> list[int]"),
+        (
+            "func_type",
+            ParseMode::FuncType,
+            "(int, *str, **bytes) -> list[int]",
+        ),
     ];
     for (py_mode, rust_mode, code) in mode_cases {
         let cpy = py_dump_snippet("/usr/bin/python3.14", code, py_mode, false, true).unwrap();
@@ -117,10 +139,19 @@ fn differential_edge_cases_all_modes_against_python314() {
             code,
             ParseOptions::for_version(PythonVersion::Py314).with_mode(rust_mode),
         );
-        assert!(!parsed.has_errors(), "pyc errored in mode {py_mode}: {:?}", parsed.diagnostics);
+        assert!(
+            !parsed.has_errors(),
+            "pyc errored in mode {py_mode}: {:?}",
+            parsed.diagnostics
+        );
         let mut dump_opts = AstDumpOptions::for_version(PythonVersion::Py314);
         dump_opts.include_attributes = true;
-        let pyc = dump_mod(&parsed.module, &parsed.interner, Some(&LineIndex::new(code)), dump_opts);
+        let pyc = dump_mod(
+            &parsed.module,
+            &parsed.interner,
+            Some(&LineIndex::new(code)),
+            dump_opts,
+        );
         assert_eq!(pyc, cpy, "mode={py_mode} mismatch on {code:?}");
     }
 }
@@ -209,19 +240,21 @@ for line in sys.stdin:\n\
         let bytes = fs::read(path).unwrap();
         checked += 1;
 
-        let pyc_res = SourceText::from_bytes(&bytes).map_err(|e| e.message).and_then(|src| {
-            let parsed = parse_source(&src, opts);
-            if parsed.has_errors() {
-                Err(parsed.errors().next().unwrap().message.clone())
-            } else {
-                Ok(dump_mod(
-                    &parsed.module,
-                    &parsed.interner,
-                    Some(src.line_index()),
-                    dump_opts,
-                ))
-            }
-        });
+        let pyc_res = SourceText::from_bytes(&bytes)
+            .map_err(|e| e.message)
+            .and_then(|src| {
+                let parsed = parse_source(&src, opts);
+                if parsed.has_errors() {
+                    Err(parsed.errors().next().unwrap().message.clone())
+                } else {
+                    Ok(dump_mod(
+                        &parsed.module,
+                        &parsed.interner,
+                        Some(src.line_index()),
+                        dump_opts,
+                    ))
+                }
+            });
 
         match (status, pyc_res) {
             ("ERR", Err(_)) => {}
@@ -231,7 +264,9 @@ for line in sys.stdin:\n\
                     mismatches.push(format!("{pstr}: AST mismatch"));
                 }
             }
-            ("OK", Err(e)) => mismatches.push(format!("{pstr}: pyc failed ({e}), CPython succeeded")),
+            ("OK", Err(e)) => {
+                mismatches.push(format!("{pstr}: pyc failed ({e}), CPython succeeded"))
+            }
             ("ERR", Ok(_)) => mismatches.push(format!("{pstr}: CPython failed, pyc succeeded")),
             _ => unreachable!(),
         }
@@ -245,23 +280,46 @@ for line in sys.stdin:\n\
         "{python} ({version}, attrs={include_attributes}, tc={type_comments}): {} mismatches in {} files:\n{}",
         mismatches.len(),
         checked,
-        mismatches.iter().take(15).cloned().collect::<Vec<_>>().join("\n")
+        mismatches
+            .iter()
+            .take(15)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
 #[test]
 fn differential_full_stdlib_314_with_attributes_and_type_comments() {
-    run_batch_diff("/usr/bin/python3.14", PythonVersion::Py314, "/usr/lib/python3.14", true, true);
+    run_batch_diff(
+        "/usr/bin/python3.14",
+        PythonVersion::Py314,
+        "/usr/lib/python3.14",
+        true,
+        true,
+    );
 }
 
 #[test]
 fn differential_full_stdlib_313_with_attributes_and_type_comments() {
-    run_batch_diff("/usr/bin/python3.13", PythonVersion::Py313, "/usr/lib/python3.13", true, true);
+    run_batch_diff(
+        "/usr/bin/python3.13",
+        PythonVersion::Py313,
+        "/usr/lib/python3.13",
+        true,
+        true,
+    );
 }
 
 #[test]
 fn differential_full_stdlib_310_structure() {
-    run_batch_diff("/usr/bin/python3.10", PythonVersion::Py310, "/usr/lib/python3.10", false, false);
+    run_batch_diff(
+        "/usr/bin/python3.10",
+        PythonVersion::Py310,
+        "/usr/lib/python3.10",
+        false,
+        false,
+    );
 }
 
 #[test]

@@ -137,11 +137,7 @@ fn find_natural_loops(func: &IrFunction) -> Vec<NaturalLoop> {
             if !reachable[b] {
                 continue;
             }
-            let rpreds: Vec<usize> = preds[b]
-                .iter()
-                .copied()
-                .filter(|&p| reachable[p])
-                .collect();
+            let rpreds: Vec<usize> = preds[b].iter().copied().filter(|&p| reachable[p]).collect();
             if rpreds.is_empty() {
                 continue;
             }
@@ -199,9 +195,7 @@ fn find_natural_loops(func: &IrFunction) -> Vec<NaturalLoop> {
         let outside_preds: Vec<BlockId> = preds[h]
             .iter()
             .copied()
-            .filter(|&p| {
-                reachable[p] && !body.contains(&BlockId(u32::try_from(p).unwrap_or(0)))
-            })
+            .filter(|&p| reachable[p] && !body.contains(&BlockId(u32::try_from(p).unwrap_or(0))))
             .map(|p| BlockId(u32::try_from(p).unwrap_or(0)))
             .collect();
 
@@ -328,9 +322,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         for inst in &func.blocks[bid.index()].insts {
             match inst.op {
                 IrOp::StoreLocal(dst, val)
-                    if func.locals[dst.index()]
-                        .name
-                        .starts_with("__range_stop_") =>
+                    if func.locals[dst.index()].name.starts_with("__range_stop_") =>
                 {
                     if let Some(src_loc) = load_local_of(val, &def_map)
                         && !modified_locals.contains(&src_loc)
@@ -666,9 +658,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         let is_out = read_outside_loop.contains(&loc);
         if !is_in && !is_out {
             private_dyn_locals.push((loc, bounded_i64_locals.contains(&loc)));
-        } else if is_in
-            && let Some(&k) = local_kind_hints.get(&loc)
-        {
+        } else if is_in && let Some(&k) = local_kind_hints.get(&loc) {
             match k {
                 BUF_KIND_F64 => guarded_live_in.push((loc, IrType::Float64)),
                 BUF_KIND_I64 => guarded_live_in.push((loc, IrType::Int64)),
@@ -733,7 +723,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     && dst == rinfo.stop_loc
                     && let Some(src_l) = load_local_of(val, &def_map)
                     && !modified_locals.contains(&src_l)
-                    && (inv_int_set.contains(&src_l) || func.locals[src_l.index()].ty == IrType::Int64)
+                    && (inv_int_set.contains(&src_l)
+                        || func.locals[src_l.index()].ty == IrType::Int64)
                 {
                     dim_loc = src_l;
                 }
@@ -866,8 +857,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                                         .is_some_and(|l| row_locals.contains(&l))
                             };
                             let is_col = |x: ValueId| {
-                                load_local_of(x, &def_map)
-                                    .is_some_and(|l| zero_to_dim.contains(&l))
+                                load_local_of(x, &def_map).is_some_and(|l| zero_to_dim.contains(&l))
                             };
                             return (is_row(a) && is_col(b)) || (is_row(b) && is_col(a));
                         }
@@ -923,8 +913,20 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
     let mut pin_locals: FxHashMap<ContainerKey, (LocalId, LocalId, u8)> = FxHashMap::default();
     for &(ckey, _writable, kind) in &final_containers {
         let tag = func.locals.len();
-        let ptr_loc = func.new_local(format!("__pin_ptr_{tag}"), IrType::Int64, None, false, false);
-        let len_loc = func.new_local(format!("__pin_len_{tag}"), IrType::Int64, None, false, false);
+        let ptr_loc = func.new_local(
+            format!("__pin_ptr_{tag}"),
+            IrType::Int64,
+            None,
+            false,
+            false,
+        );
+        let len_loc = func.new_local(
+            format!("__pin_len_{tag}"),
+            IrType::Int64,
+            None,
+            false,
+            false,
+        );
         pin_locals.insert(ckey, (ptr_loc, len_loc, kind));
     }
 
@@ -932,7 +934,13 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
     let mut pin_int_map: FxHashMap<LocalId, LocalId> = FxHashMap::default();
     for &orig_loc in &inv_int_list {
         let tag = func.locals.len();
-        let pin_loc = func.new_local(format!("__pin_int_{tag}"), IrType::Int64, None, false, false);
+        let pin_loc = func.new_local(
+            format!("__pin_int_{tag}"),
+            IrType::Int64,
+            None,
+            false,
+            false,
+        );
         pin_int_map.insert(orig_loc, pin_loc);
     }
 
@@ -985,7 +993,11 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         );
         func.emit(cur_guard, IrType::Dyn, IrOp::StoreLocal(ptr_loc, ptr_v));
         let zero = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(0));
-        let ok = func.emit(cur_guard, IrType::Bool, IrOp::IntCmp(CmpKind::NotEq, ptr_v, zero));
+        let ok = func.emit(
+            cur_guard,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::NotEq, ptr_v, zero),
+        );
         let next_bb = func.new_block();
         func.terminate(
             cur_guard,
@@ -1016,7 +1028,11 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
 
         let raw = func.emit(cur_guard, IrType::Int64, IrOp::UnboxInt(dv));
         let zero = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(0));
-        let ge0 = func.emit(cur_guard, IrType::Bool, IrOp::IntCmp(CmpKind::GtE, raw, zero));
+        let ge0 = func.emit(
+            cur_guard,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::GtE, raw, zero),
+        );
         let chk_hi = func.new_block();
         func.terminate(
             cur_guard,
@@ -1029,7 +1045,11 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         cur_guard = chk_hi;
 
         let max_v = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(SAFE_IDX_BOUND));
-        let le_max = func.emit(cur_guard, IrType::Bool, IrOp::IntCmp(CmpKind::LtE, raw, max_v));
+        let le_max = func.emit(
+            cur_guard,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::LtE, raw, max_v),
+        );
         func.emit(cur_guard, IrType::Dyn, IrOp::StoreLocal(pin_loc, raw));
         let next_bb = func.new_block();
         func.terminate(
@@ -1095,7 +1115,11 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
 
         let cur_v = func.emit(cur_guard, IrType::Int64, IrOp::LoadLocal(rinfo.cur_loc));
         let zero = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(0));
-        let ge0 = func.emit(cur_guard, IrType::Bool, IrOp::IntCmp(CmpKind::GtE, cur_v, zero));
+        let ge0 = func.emit(
+            cur_guard,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::GtE, cur_v, zero),
+        );
         let next_bb = func.new_block();
         func.terminate(
             cur_guard,
@@ -1143,7 +1167,11 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         let dim_i64_loc = pin_int_map.get(&dim_loc).copied().unwrap_or(dim_loc);
         let dim_v = func.emit(cur_guard, IrType::Int64, IrOp::LoadLocal(dim_i64_loc));
         let zero = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(0));
-        let ge0 = func.emit(cur_guard, IrType::Bool, IrOp::IntCmp(CmpKind::GtE, dim_v, zero));
+        let ge0 = func.emit(
+            cur_guard,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::GtE, dim_v, zero),
+        );
         let chk_hi = func.new_block();
         func.terminate(
             cur_guard,
@@ -1156,7 +1184,11 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         cur_guard = chk_hi;
 
         let max_v = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(SAFE_IDX_BOUND));
-        let le_max = func.emit(cur_guard, IrType::Bool, IrOp::IntCmp(CmpKind::LtE, dim_v, max_v));
+        let le_max = func.emit(
+            cur_guard,
+            IrType::Bool,
+            IrOp::IntCmp(CmpKind::LtE, dim_v, max_v),
+        );
         let chk_sq = func.new_block();
         func.terminate(
             cur_guard,
@@ -1409,7 +1441,12 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 // Redirect loop-invariant guarded int local -> `BoxInt(LoadLocal(__pin_int))`!
                 IrOp::LoadLocal(loc) if pin_int_map.contains_key(loc) => {
                     let pin_loc = pin_int_map[loc];
-                    let raw = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::LoadLocal(pin_loc));
+                    let raw = push_inst(
+                        func,
+                        &mut cur_insts,
+                        IrType::Int64,
+                        IrOp::LoadLocal(pin_loc),
+                    );
                     cur_insts.push(IrInst {
                         result: new_res,
                         ty: IrType::Dyn,
@@ -1439,9 +1476,19 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     let (fast_loc, ty) = live_in_map[loc];
                     let mapped_val = map_v(*val, &val_map);
                     let raw = if ty == IrType::Float64 {
-                        push_inst(func, &mut cur_insts, IrType::Float64, IrOp::UnboxFloat(mapped_val))
+                        push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Float64,
+                            IrOp::UnboxFloat(mapped_val),
+                        )
                     } else {
-                        push_inst(func, &mut cur_insts, IrType::Int64, IrOp::UnboxInt(mapped_val))
+                        push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Int64,
+                            IrOp::UnboxInt(mapped_val),
+                        )
                     };
                     cur_insts.push(IrInst {
                         result: new_res,
@@ -1459,7 +1506,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                         op: IrOp::LoadLocal(fl),
                     });
                     if let Some(&rk) = fast_local_rank.get(loc) {
-                        let raw = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::UnboxInt(new_res));
+                        let raw =
+                            push_inst(func, &mut cur_insts, IrType::Int64, IrOp::UnboxInt(new_res));
                         fast_raw_i64.insert(new_res, (raw, rk));
                     }
                     continue;
@@ -1475,7 +1523,9 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     continue;
                 }
                 // Track rank-0 `i64` loads (`i`, `j`, `k`, `__range_i_*`) and small `ConstInt`s!
-                IrOp::LoadLocal(loc) if inst.ty == IrType::Int64 && safe_rank0_locals.contains(loc) => {
+                IrOp::LoadLocal(loc)
+                    if inst.ty == IrType::Int64 && safe_rank0_locals.contains(loc) =>
+                {
                     cur_insts.push(IrInst {
                         result: new_res,
                         ty: IrType::Int64,
@@ -1565,16 +1615,34 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                                 &val_map,
                             )
                         };
-                        let ptr_v = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::LoadLocal(ptr_loc));
+                        let ptr_v = push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Int64,
+                            IrOp::LoadLocal(ptr_loc),
+                        );
 
                         if bce_proved.contains(&ckey) {
-                            emit_buf_load_boxed(func, &mut cur_insts, new_res, kind, ptr_v, raw_idx);
+                            emit_buf_load_boxed(
+                                func,
+                                &mut cur_insts,
+                                new_res,
+                                kind,
+                                ptr_v,
+                                raw_idx,
+                            );
                             continue;
                         }
 
                         // Inline bounds check with TYPED `res_slot` + sunk `SetLine` in `slow_op_bb`!
-                        let len_v = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::LoadLocal(len_loc));
-                        let zero_v = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
+                        let len_v = push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Int64,
+                            IrOp::LoadLocal(len_loc),
+                        );
+                        let zero_v =
+                            push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
                         let ge0 = push_inst(
                             func,
                             &mut cur_insts,
@@ -1619,7 +1687,12 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                         // fast_op_bb: direct raw BufLoad* -> store unboxed scalar to typed `res_slot`!
                         let mut f_insts = Vec::with_capacity(2);
                         let raw_fv = emit_buf_load_raw(func, &mut f_insts, kind, ptr_v, raw_idx);
-                        push_inst(func, &mut f_insts, IrType::Dyn, IrOp::StoreLocal(res_slot, raw_fv));
+                        push_inst(
+                            func,
+                            &mut f_insts,
+                            IrType::Dyn,
+                            IrOp::StoreLocal(res_slot, raw_fv),
+                        );
                         func.blocks[fast_op_bb.index()].insts = f_insts;
                         func.terminate(fast_op_bb, Terminator::Jump(cont_bb));
 
@@ -1628,11 +1701,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             func.emit(slow_op_bb, IrType::Dyn, IrOp::SetLine(ln));
                         }
                         let slow_idx = func.emit(slow_op_bb, IrType::Dyn, IrOp::BoxInt(raw_idx));
-                        let sv = func.emit(
-                            slow_op_bb,
-                            IrType::Dyn,
-                            IrOp::GetItem(mapped_arr, slow_idx),
-                        );
+                        let sv =
+                            func.emit(slow_op_bb, IrType::Dyn, IrOp::GetItem(mapped_arr, slow_idx));
                         let slow_store_bb = if let Some(ub) = next_exc_unwind {
                             let chk = func.emit(slow_op_bb, IrType::Bool, IrOp::CheckExc);
                             let unbox_bb = func.new_block();
@@ -1651,17 +1721,17 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             slow_op_bb
                         };
                         let raw_sv = emit_unbox_kind(func, slow_store_bb, kind, sv);
-                        func.emit(slow_store_bb, IrType::Dyn, IrOp::StoreLocal(res_slot, raw_sv));
+                        func.emit(
+                            slow_store_bb,
+                            IrType::Dyn,
+                            IrOp::StoreLocal(res_slot, raw_sv),
+                        );
                         func.terminate(slow_store_bb, Terminator::Jump(cont_bb));
 
                         // cont_bb: load typed scalar -> box -> `new_res` (enables full post-`unbox`!).
                         cur_fast_bb = cont_bb;
-                        let loaded_raw = push_inst(
-                            func,
-                            &mut cur_insts,
-                            slot_ty,
-                            IrOp::LoadLocal(res_slot),
-                        );
+                        let loaded_raw =
+                            push_inst(func, &mut cur_insts, slot_ty, IrOp::LoadLocal(res_slot));
                         let box_op = match slot_ty {
                             IrType::Bool => IrOp::BoxBool(loaded_raw),
                             IrType::Float64 => IrOp::BoxFloat(loaded_raw),
@@ -1705,16 +1775,35 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             &orig_def_ty,
                             &val_map,
                         );
-                        let ptr_v = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::LoadLocal(ptr_loc));
+                        let ptr_v = push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Int64,
+                            IrOp::LoadLocal(ptr_loc),
+                        );
 
                         if bce_proved.contains(&ckey) {
-                            emit_buf_store(func, &mut cur_insts, new_res, kind, ptr_v, raw_idx, raw_val);
+                            emit_buf_store(
+                                func,
+                                &mut cur_insts,
+                                new_res,
+                                kind,
+                                ptr_v,
+                                raw_idx,
+                                raw_val,
+                            );
                             continue;
                         }
 
                         // Inline bounds check -> direct BufStore* on fast path, sunk SetLine + SetItem on slow!
-                        let len_v = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::LoadLocal(len_loc));
-                        let zero_v = push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
+                        let len_v = push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Int64,
+                            IrOp::LoadLocal(len_loc),
+                        );
+                        let zero_v =
+                            push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
                         let ge0 = push_inst(
                             func,
                             &mut cur_insts,
@@ -2318,7 +2407,9 @@ fn detect_range_loop_bounds(
             if inst.result == cond
                 && let IrOp::LoadLocal(pos_loc) = inst.op
                 && func.locals[pos_loc.index()].ty == IrType::Bool
-                && func.locals[pos_loc.index()].name.starts_with("__range_pos_")
+                && func.locals[pos_loc.index()]
+                    .name
+                    .starts_with("__range_pos_")
             {
                 cmp_blocks.push((&func.blocks[then_bb.index()], Some(pos_loc)));
             }

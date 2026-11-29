@@ -2,9 +2,7 @@
 
 use rustc_hash::FxHashSet;
 
-use pyc_ast::visit::{
-    Visit, walk_expr, walk_mod, walk_pattern, walk_stmt, walk_type_param,
-};
+use pyc_ast::visit::{Visit, walk_expr, walk_mod, walk_pattern, walk_stmt, walk_type_param};
 use pyc_ast::{
     Arguments, Expr, ExprContext, FutureFeatureLookup, HasRange, Mod, Pattern, Stmt, TypeParam,
     lookup_future_feature,
@@ -163,7 +161,9 @@ impl<'a> Validator<'a> {
         let mut seen_docstring = false;
         for stmt in body {
             match stmt {
-                Stmt::Expr(e) if allowed && !seen_docstring && matches!(*e.value, Expr::StringLiteral(_)) => {
+                Stmt::Expr(e)
+                    if allowed && !seen_docstring && matches!(*e.value, Expr::StringLiteral(_)) =>
+                {
                     seen_docstring = true;
                 }
                 Stmt::ImportFrom(imp)
@@ -918,7 +918,8 @@ impl<'a> Visit<'a> for Validator<'a> {
                     }
                     if let Expr::Name(n) = &*ne.target {
                         for sc in self.scopes.iter().rev() {
-                            if sc.kind == ScopeKind::Comprehension && sc.comp_targets.contains(&n.id)
+                            if sc.kind == ScopeKind::Comprehension
+                                && sc.comp_targets.contains(&n.id)
                             {
                                 let name = self.interner.resolve(n.id);
                                 self.error(

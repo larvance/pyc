@@ -540,7 +540,10 @@ impl Parser<'_> {
     }
 
     /// Parses call or class-header arguments inside `(...)`.
-    pub(crate) fn parse_call_arguments(&mut self, lparen_range: TextRange) -> (Vec<Expr>, Vec<Keyword>) {
+    pub(crate) fn parse_call_arguments(
+        &mut self,
+        lparen_range: TextRange,
+    ) -> (Vec<Expr>, Vec<Keyword>) {
         let mut args = Vec::new();
         let mut keywords = Vec::new();
         let mut seen_keyword = false;
@@ -619,7 +622,8 @@ impl Parser<'_> {
                 // Check for unparenthesized generator expression: `f(x for x in y)`
                 if self.at_comprehension_start() {
                     let generators = self.parse_comprehension_clauses();
-                    let is_sole = args.is_empty() && keywords.is_empty() && self.at(TokenKind::RParen);
+                    let is_sole =
+                        args.is_empty() && keywords.is_empty() && self.at(TokenKind::RParen);
                     if !is_sole {
                         self.error(
                             DiagnosticCode::SyntaxError,
@@ -745,7 +749,10 @@ impl Parser<'_> {
         // Python 3.10+ (bpo-40693) permits walrus `:=` in subscript slices!
         let expr = self.parse_named_expression();
         if matches!(expr, Expr::NamedExpr(_))
-            && !self.options.version.supports_walrus_in_subscripts_and_sets()
+            && !self
+                .options
+                .version
+                .supports_walrus_in_subscripts_and_sets()
             && self.options.version.supports_walrus()
         {
             self.version_error(
@@ -762,7 +769,11 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_slice_after_lower(&mut self, start: pyc_source::TextSize, lower: Option<Box<Expr>>) -> Expr {
+    fn parse_slice_after_lower(
+        &mut self,
+        start: pyc_source::TextSize,
+        lower: Option<Box<Expr>>,
+    ) -> Expr {
         self.bump(); // first ':'
         let upper = if !matches!(
             self.current_kind(),
@@ -1084,7 +1095,10 @@ impl Parser<'_> {
 
         // Set or SetComp!
         if matches!(first, Expr::NamedExpr(_))
-            && !self.options.version.supports_walrus_in_subscripts_and_sets()
+            && !self
+                .options
+                .version
+                .supports_walrus_in_subscripts_and_sets()
             && self.options.version.supports_walrus()
         {
             self.version_error(
@@ -1110,7 +1124,12 @@ impl Parser<'_> {
         self.finish_set(lbrace.range, first)
     }
 
-    fn finish_dict(&mut self, lbrace_range: TextRange, first_key: Option<Expr>, first_val: Expr) -> Expr {
+    fn finish_dict(
+        &mut self,
+        lbrace_range: TextRange,
+        first_key: Option<Expr>,
+        first_val: Expr,
+    ) -> Expr {
         let mut keys = vec![first_key];
         let mut values = vec![first_val];
 
@@ -1156,7 +1175,10 @@ impl Parser<'_> {
             }
             let item = self.parse_star_named_expression();
             if matches!(item, Expr::NamedExpr(_))
-                && !self.options.version.supports_walrus_in_subscripts_and_sets()
+                && !self
+                    .options
+                    .version
+                    .supports_walrus_in_subscripts_and_sets()
                 && self.options.version.supports_walrus()
             {
                 self.version_error(
@@ -1207,7 +1229,9 @@ impl Parser<'_> {
         }
 
         let value = self.parse_star_expressions();
-        if !self.options.version.supports_unpacking_in_return_yield() && contains_top_level_starred(&value) {
+        if !self.options.version.supports_unpacking_in_return_yield()
+            && contains_top_level_starred(&value)
+        {
             self.version_error(
                 "Iterable unpacking in 'yield'",
                 PythonVersion::Py38,
@@ -1313,11 +1337,7 @@ impl Parser<'_> {
                 );
             }
             NumberParseError::InvalidLiteral => {
-                self.error(
-                    DiagnosticCode::LexError,
-                    "invalid numeric literal",
-                    range,
-                );
+                self.error(DiagnosticCode::LexError, "invalid numeric literal", range);
             }
         }
     }

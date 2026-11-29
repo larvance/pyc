@@ -1,13 +1,15 @@
-//! Phase 6 Multi-Threading primitives (`threading`, `_thread`, and `queue`) backed by real OS threads.
+//! Phase 6 & Phase 24 Free-Threaded Multi-Threading primitives (`threading`, `_thread`, `queue`)
+//! backed by real OS threads with zero global-lock contention and STW safepoint registration.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::arena::{self, BlockingScope, PythonThreadGuard};
 use crate::heap::{
-    PyEventState, PyLockState, PyObject, PyQueueState, PyThreadState, current_tid, dec_ref,
-    frame_enter, frame_exit, inc_ref, with_rt, with_rt_mut,
+    PyEventState, PyLockState, PyObject, PyQueueState, PyThreadState, alloc, current_tid, dec_ref,
+    frame_enter, frame_exit, inc_ref, make_int, raise_msg,
 };
 use crate::ops;
 use crate::val::{ObjId, PyVal};
@@ -42,14 +44,16 @@ pub fn make_thread(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
     };
     let call_kwargs: Vec<(String, PyVal)> = match kwargs_val {
         Some(v) if !v.is_none() => {
-            let raw_pairs = with_rt(|rt| {
-                v.as_obj()
-                    .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
+            let raw_pairs = v
+                .as_obj()
+                .and_then(|id| {
+                    arena::with_obj(id, |obj| match obj {
+                        PyObject::Dict(d) => Some(d.pairs_vec()),
                         _ => None,
                     })
-                    .unwrap_or_default()
-            });
+                    .flatten()
+                })
+                .unwrap_or_default();
             raw_pairs
                 .into_iter()
                 .map(|(k, val)| (crate::fmt::py_str(k), val))
@@ -68,20 +72,21 @@ pub fn make_thread(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
         handle: Mutex::new(None),
     });
 
-    with_rt_mut(|rt| rt.alloc(PyObject::Thread(state)))
+    alloc(PyObject::Thread(state))
 }
 
 /// Starts a `threading.Thread` on a real OS thread (`std::thread::spawn`).
 pub fn thread_start(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Thread(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Thread(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     let Some(st) = state else {
         return PyVal::NONE;
     };
     if st.started.swap(true, Ordering::SeqCst) {
-        return with_rt_mut(|rt| rt.raise_msg("RuntimeError", "threads can only be started once"));
+        return raise_msg("RuntimeError", "threads can only be started once");
     }
 
     // Retain references to target & arguments for the lifetime of the spawned OS thread.
@@ -96,6 +101,7 @@ pub fn thread_start(recv_id: ObjId) -> PyVal {
 
     let st_clone = Arc::clone(&st);
     let handle = std::thread::spawn(move || {
+        let _thread_guard = PythonThreadGuard::enter();
         frame_enter();
         if !st_clone.target.is_none() {
             let _ = ops::call_value(st_clone.target, &st_clone.args, &st_clone.kwargs);
@@ -117,15 +123,17 @@ pub fn thread_start(recv_id: ObjId) -> PyVal {
     PyVal::NONE
 }
 
-/// Joins a started `threading.Thread`, blocking until it finishes.
+/// Joins a started `threading.Thread`, blocking until it finishes (detaching from STW GC while waiting).
 pub fn thread_join(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Thread(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Thread(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     if let Some(st) = state {
         let handle = st.handle.lock().ok().and_then(|mut g| g.take());
         if let Some(h) = handle {
+            let _blocking = BlockingScope::enter();
             let _ = h.join();
         }
     }
@@ -133,10 +141,11 @@ pub fn thread_join(recv_id: ObjId) -> PyVal {
 }
 
 pub fn thread_is_alive(recv_id: ObjId) -> PyVal {
-    let alive = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Thread(st)) => st.alive.load(Ordering::SeqCst),
+    let alive = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Thread(st) => st.alive.load(Ordering::SeqCst),
         _ => false,
-    });
+    })
+    .unwrap_or(false);
     PyVal::from_bool(alive)
 }
 
@@ -147,22 +156,20 @@ pub fn make_lock(reentrant: bool) -> PyVal {
         inner: Mutex::new((None, 0)),
         cv: Condvar::new(),
     });
-    with_rt_mut(|rt| rt.alloc(PyObject::Lock(st)))
+    alloc(PyObject::Lock(st))
 }
 
 pub fn lock_acquire(recv_id: ObjId, blocking: bool) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Lock(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Lock(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     let Some(st) = state else {
         return PyVal::FALSE;
     };
     let tid = current_tid();
-    let mut guard = match st.inner.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut guard = arena::lock_mutex(&st.inner);
     loop {
         match *guard {
             (None, _) => {
@@ -177,6 +184,7 @@ pub fn lock_acquire(recv_id: ObjId, blocking: bool) -> PyVal {
                 if !blocking {
                     return PyVal::FALSE;
                 }
+                let _blocking = BlockingScope::enter();
                 guard = match st.cv.wait(guard) {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
@@ -187,20 +195,18 @@ pub fn lock_acquire(recv_id: ObjId, blocking: bool) -> PyVal {
 }
 
 pub fn lock_release(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Lock(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Lock(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     let Some(st) = state else {
         return PyVal::NONE;
     };
-    let mut guard = match st.inner.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut guard = arena::lock_mutex(&st.inner);
     if guard.1 == 0 {
         drop(guard);
-        return with_rt_mut(|rt| rt.raise_msg("RuntimeError", "release unlocked lock"));
+        return raise_msg("RuntimeError", "release unlocked lock");
     }
     guard.1 -= 1;
     if guard.1 == 0 {
@@ -216,60 +222,58 @@ pub fn make_event() -> PyVal {
         flag: Mutex::new(false),
         cv: Condvar::new(),
     });
-    with_rt_mut(|rt| rt.alloc(PyObject::Event(st)))
+    alloc(PyObject::Event(st))
 }
 
 pub fn event_set(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Event(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Event(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     if let Some(st) = state {
-        if let Ok(mut g) = st.flag.lock() {
-            *g = true;
-        }
+        *arena::lock_mutex(&st.flag) = true;
         st.cv.notify_all();
     }
     PyVal::NONE
 }
 
 pub fn event_clear(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Event(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Event(st) => Some(Arc::clone(st)),
         _ => None,
-    });
-    if let Some(st) = state
-        && let Ok(mut g) = st.flag.lock()
-    {
-        *g = false;
+    })
+    .flatten();
+    if let Some(st) = state {
+        *arena::lock_mutex(&st.flag) = false;
     }
     PyVal::NONE
 }
 
 pub fn event_is_set(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Event(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Event(st) => Some(Arc::clone(st)),
         _ => None,
-    });
-    let set = state.is_some_and(|st| st.flag.lock().is_ok_and(|g| *g));
+    })
+    .flatten();
+    let set = state.is_some_and(|st| *arena::lock_mutex(&st.flag));
     PyVal::from_bool(set)
 }
 
 pub fn event_wait(recv_id: ObjId, timeout_secs: Option<f64>) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Event(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Event(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     let Some(st) = state else {
         return PyVal::FALSE;
     };
-    let mut guard = match st.flag.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut guard = arena::lock_mutex(&st.flag);
     if *guard {
         return PyVal::TRUE;
     }
+    let _blocking = BlockingScope::enter();
     match timeout_secs {
         Some(secs) => {
             let dur = Duration::from_secs_f64(secs.max(0.0));
@@ -298,36 +302,33 @@ pub fn make_queue() -> PyVal {
         items: Mutex::new(VecDeque::new()),
         cv: Condvar::new(),
     });
-    with_rt_mut(|rt| rt.alloc(PyObject::Queue(st)))
+    alloc(PyObject::Queue(st))
 }
 
 pub fn queue_put(recv_id: ObjId, val: PyVal) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Queue(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Queue(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     if let Some(st) = state {
         inc_ref(val);
-        if let Ok(mut q) = st.items.lock() {
-            q.push_back(val);
-        }
+        arena::lock_mutex(&st.items).push_back(val);
         st.cv.notify_one();
     }
     PyVal::NONE
 }
 
 pub fn queue_get(recv_id: ObjId, block: bool) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Queue(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Queue(st) => Some(Arc::clone(st)),
         _ => None,
-    });
+    })
+    .flatten();
     let Some(st) = state else {
         return PyVal::NONE;
     };
-    let mut q = match st.items.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut q = arena::lock_mutex(&st.items);
     loop {
         if let Some(v) = q.pop_front() {
             drop(q);
@@ -341,8 +342,9 @@ pub fn queue_get(recv_id: ObjId, block: bool) -> PyVal {
         }
         if !block {
             drop(q);
-            return with_rt_mut(|rt| rt.raise_msg("RuntimeError", "queue is empty"));
+            return raise_msg("RuntimeError", "queue is empty");
         }
+        let _blocking = BlockingScope::enter();
         q = match st.cv.wait(q) {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -351,19 +353,21 @@ pub fn queue_get(recv_id: ObjId, block: bool) -> PyVal {
 }
 
 pub fn queue_empty(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Queue(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Queue(st) => Some(Arc::clone(st)),
         _ => None,
-    });
-    let empty = state.is_none_or(|st| st.items.lock().is_ok_and(|q| q.is_empty()));
+    })
+    .flatten();
+    let empty = state.is_none_or(|st| arena::lock_mutex(&st.items).is_empty());
     PyVal::from_bool(empty)
 }
 
 pub fn queue_qsize(recv_id: ObjId) -> PyVal {
-    let state = with_rt(|rt| match rt.get(recv_id) {
-        Some(PyObject::Queue(st)) => Some(Arc::clone(st)),
+    let state = arena::with_obj(recv_id, |obj| match obj {
+        PyObject::Queue(st) => Some(Arc::clone(st)),
         _ => None,
-    });
-    let len = state.map_or(0, |st| st.items.lock().map_or(0, |q| q.len() as i64));
-    with_rt_mut(|rt| rt.make_int(len))
+    })
+    .flatten();
+    let len = state.map_or(0, |st| arena::lock_mutex(&st.items).len() as i64);
+    make_int(len)
 }

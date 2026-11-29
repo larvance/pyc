@@ -466,7 +466,10 @@ fn eval_node(
 
     match node {
         Node::Lit(expected) => {
-            if chars.get(pos).is_some_and(|&c| char_eq(c, *expected, icase)) {
+            if chars
+                .get(pos)
+                .is_some_and(|&c| char_eq(c, *expected, icase))
+            {
                 cont(pos + 1, groups)
             } else {
                 None
@@ -592,7 +595,9 @@ fn eval_node(
             min,
             max,
             greedy,
-        } => eval_repeat(inner, *min, *max, *greedy, 0, chars, pos, flags, groups, cont),
+        } => eval_repeat(
+            inner, *min, *max, *greedy, 0, chars, pos, flags, groups, cont,
+        ),
         Node::BackRef(idx) => {
             let Some(Some((s, e))) = groups.get(*idx).copied() else {
                 return None;
@@ -657,7 +662,18 @@ fn eval_repeat(
 ) -> Option<MatchRes> {
     if count < min {
         return eval_node(inner, chars, pos, flags, groups, &|np, gs| {
-            eval_repeat(inner, min, max, greedy, count + 1, chars, np, flags, gs, cont)
+            eval_repeat(
+                inner,
+                min,
+                max,
+                greedy,
+                count + 1,
+                chars,
+                np,
+                flags,
+                gs,
+                cont,
+            )
         });
     }
     let can_more = max.is_none_or(|m| count < m);
@@ -670,7 +686,18 @@ fn eval_repeat(
                 // Prevent zero-width infinite loop!
                 cont(np, gs)
             } else {
-                eval_repeat(inner, min, max, greedy, count + 1, chars, np, flags, gs, cont)
+                eval_repeat(
+                    inner,
+                    min,
+                    max,
+                    greedy,
+                    count + 1,
+                    chars,
+                    np,
+                    flags,
+                    gs,
+                    cont,
+                )
             }
         }) {
             return Some(m);
@@ -684,7 +711,18 @@ fn eval_repeat(
             if np == pos {
                 None
             } else {
-                eval_repeat(inner, min, max, greedy, count + 1, chars, np, flags, gs, cont)
+                eval_repeat(
+                    inner,
+                    min,
+                    max,
+                    greedy,
+                    count + 1,
+                    chars,
+                    np,
+                    flags,
+                    gs,
+                    cont,
+                )
             }
         })
     }
@@ -815,7 +853,12 @@ fn make_match_obj(rx: Arc<CompiledRegex>, text: String, m: MatchRes) -> PyVal {
         let Some(idx) = resolve_idx(&rx4, arg) else {
             return raise_exc("IndexError", "no such group");
         };
-        py_int_val(gr4.get(idx).copied().flatten().map_or(-1, |(s, _)| s as i64))
+        py_int_val(
+            gr4.get(idx)
+                .copied()
+                .flatten()
+                .map_or(-1, |(s, _)| s as i64),
+        )
     });
 
     let gr5 = Arc::clone(&groups_arc);
@@ -825,7 +868,12 @@ fn make_match_obj(rx: Arc<CompiledRegex>, text: String, m: MatchRes) -> PyVal {
         let Some(idx) = resolve_idx(&rx5, arg) else {
             return raise_exc("IndexError", "no such group");
         };
-        py_int_val(gr5.get(idx).copied().flatten().map_or(-1, |(_, e)| e as i64))
+        py_int_val(
+            gr5.get(idx)
+                .copied()
+                .flatten()
+                .map_or(-1, |(_, e)| e as i64),
+        )
     });
 
     let gr6 = Arc::clone(&groups_arc);
@@ -846,7 +894,9 @@ fn make_match_obj(rx: Arc<CompiledRegex>, text: String, m: MatchRes) -> PyVal {
     let (s0, e0) = groups_arc.first().copied().flatten().unwrap_or((0, 0));
     let matched_s: String = chars[s0..e0].iter().collect();
     let repr_fn = make_fn("__repr__", move |_, _| {
-        py_str_val(format!("<re.Match object; span=({s0}, {e0}), match='{matched_s}'>"))
+        py_str_val(format!(
+            "<re.Match object; span=({s0}, {e0}), match='{matched_s}'>"
+        ))
     });
 
     make_native_obj(
@@ -907,16 +957,17 @@ fn do_sub(rx: &Arc<CompiledRegex>, repl: PyVal, text: &str, count: usize) -> (St
     let mut out = String::new();
     let mut pos = 0usize;
     let mut num_subs = 0usize;
-    let is_callable = pyc_rt::heap::with_rt(|rt| {
+    let is_callable = pyc_rt::heap::with_rt(|_rt| {
         repl.as_obj().is_some_and(|id| {
-            matches!(
-                rt.get(id),
-                Some(
+            pyc_rt::arena::with_obj(id, |o| {
+                matches!(
+                    o,
                     pyc_rt::heap::PyObject::Func(_)
                         | pyc_rt::heap::PyObject::NativeFn { .. }
                         | pyc_rt::heap::PyObject::BuiltinFn(_)
                 )
-            )
+            })
+            .unwrap_or(false)
         })
     });
     let repl_str = if is_callable {

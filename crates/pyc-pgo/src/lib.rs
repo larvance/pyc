@@ -135,7 +135,10 @@ impl PgoProfile {
                         .map_err(|_| format!("line {}: invalid site_id", line_no + 1))?;
                     let taken: u64 = parts[3].parse().unwrap_or(0);
                     let not_taken: u64 = parts[4].parse().unwrap_or(0);
-                    let entry = prof.branch_weights.entry((fn_name, site_id)).or_insert((0, 0));
+                    let entry = prof
+                        .branch_weights
+                        .entry((fn_name, site_id))
+                        .or_insert((0, 0));
                     entry.0 = entry.0.saturating_add(taken);
                     entry.1 = entry.1.saturating_add(not_taken);
                 }

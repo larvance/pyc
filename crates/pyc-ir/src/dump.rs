@@ -16,7 +16,11 @@ pub fn dump_module(module: &IrModule) -> String {
 }
 
 fn dump_function(func: &IrFunction, out: &mut String) {
-    let tag = if func.is_specialized { " [specialized]" } else { "" };
+    let tag = if func.is_specialized {
+        " [specialized]"
+    } else {
+        ""
+    };
     let _ = write!(out, "fn @{} (f{}){tag}(", func.name, func.id.0);
     for (i, ty) in func.param_types.iter().enumerate() {
         if i > 0 {

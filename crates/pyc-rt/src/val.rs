@@ -32,14 +32,38 @@ pub const INLINE_INT_MIN: i64 = -(1i64 << 47);
 /// Maximum inline 48-bit signed integer (`2^47 - 1`).
 pub const INLINE_INT_MAX: i64 = (1i64 << 47) - 1;
 
-/// Safe index handle into the runtime `ObjectHeap`.
+/// Maximum number of concurrent slab shards in the Phase 24 pure-safe sharded arena.
+pub const MAX_SHARDS: usize = 256;
+/// Bitmask for the 24-bit per-shard slot index (16,777,215 slots per shard = 4.29B total).
+pub const SLOT_MASK: u32 = 0x00FF_FFFF;
+
+/// Safe handle into the Phase 24 sharded `Arena`: packs `(shard: u8, slot: u24)` into 32 bits.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct ObjId(pub u32);
 
 impl ObjId {
+    /// Constructs a sharded [`ObjId`] from `(shard_idx, slot_idx)`.
+    #[inline]
+    pub const fn from_parts(shard: u8, slot: u32) -> Self {
+        Self(((shard as u32) << 24) | (slot & SLOT_MASK))
+    }
+
+    /// Returns the 8-bit shard index (`0..256`).
+    #[inline]
+    pub const fn shard(self) -> usize {
+        (self.0 >> 24) as usize
+    }
+
+    /// Returns the 24-bit slot index within the owning shard.
+    #[inline]
+    pub const fn slot(self) -> usize {
+        (self.0 & SLOT_MASK) as usize
+    }
+
+    /// Legacy flat slot accessor (returns the 24-bit slot index within the owning shard).
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        self.slot()
     }
 }
 

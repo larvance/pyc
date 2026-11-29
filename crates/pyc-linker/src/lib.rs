@@ -398,7 +398,10 @@ pub fn lower_project_ir(
 
     let mut stub_table = NativeStubTable::default();
     for dm in &discovered {
-        let parsed = parse_bytes(&dm.source_bytes, ParseOptions::for_version(options.aot.version));
+        let parsed = parse_bytes(
+            &dm.source_bytes,
+            ParseOptions::for_version(options.aot.version),
+        );
         if parsed.has_errors() {
             continue;
         }
@@ -588,7 +591,10 @@ pub fn build_project_executable(
     // are resolved at every importing call site into direct unboxed native calls.
     let mut stub_table = NativeStubTable::default();
     for dm in &discovered {
-        let parsed = parse_bytes(&dm.source_bytes, ParseOptions::for_version(options.aot.version));
+        let parsed = parse_bytes(
+            &dm.source_bytes,
+            ParseOptions::for_version(options.aot.version),
+        );
         if parsed.has_errors() {
             continue;
         }
@@ -1011,12 +1017,7 @@ fn extract_imports(ast: &Mod, interner: &Interner, current_pkg: &str) -> Vec<Str
     out
 }
 
-fn walk_stmts(
-    stmts: &[Stmt],
-    interner: &Interner,
-    current_pkg: &str,
-    out: &mut Vec<String>,
-) {
+fn walk_stmts(stmts: &[Stmt], interner: &Interner, current_pkg: &str, out: &mut Vec<String>) {
     for stmt in stmts {
         match stmt {
             Stmt::Import(imp) => {

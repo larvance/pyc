@@ -3,9 +3,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use pyc_ast::{
-    Arguments, Comprehension, Expr, Mod, Pattern, Stmt, TypeParam,
-};
+use pyc_ast::{Arguments, Comprehension, Expr, Mod, Pattern, Stmt, TypeParam};
 use pyc_diagnostics::{Diagnostic, DiagnosticCode};
 use pyc_source::{Interner, SymbolId, TextRange};
 
@@ -40,7 +38,11 @@ impl ScopeKind {
     pub const fn is_function_like(self) -> bool {
         matches!(
             self,
-            Self::Function | Self::AsyncFunction | Self::Lambda | Self::Comprehension | Self::TypeParams
+            Self::Function
+                | Self::AsyncFunction
+                | Self::Lambda
+                | Self::Comprehension
+                | Self::TypeParams
         )
     }
 }
@@ -105,7 +107,11 @@ impl SymbolInfo {
 
     #[inline]
     pub const fn is_local_binding(&self) -> bool {
-        (self.is_assigned || self.is_param || self.is_imported || self.is_annotated || self.is_type_param)
+        (self.is_assigned
+            || self.is_param
+            || self.is_imported
+            || self.is_annotated
+            || self.is_type_param)
             && !self.is_global
             && !self.is_nonlocal
     }
@@ -349,12 +355,8 @@ impl<'a> Analyzer<'a> {
                 let saved = self.current;
                 // PEP 695: if `type_params` is non-empty, annotations & defaults evaluate inside a TypeParams scope.
                 let fn_parent = if !f.type_params.is_empty() {
-                    let tp_scope = self.push_scope(
-                        Some(saved),
-                        ScopeKind::TypeParams,
-                        Some(f.name),
-                        f.range,
-                    );
+                    let tp_scope =
+                        self.push_scope(Some(saved), ScopeKind::TypeParams, Some(f.name), f.range);
                     self.current = tp_scope;
                     self.visit_type_params(&f.type_params);
                     tp_scope
@@ -390,12 +392,8 @@ impl<'a> Analyzer<'a> {
 
                 let saved = self.current;
                 let cls_parent = if !c.type_params.is_empty() {
-                    let tp_scope = self.push_scope(
-                        Some(saved),
-                        ScopeKind::TypeParams,
-                        Some(c.name),
-                        c.range,
-                    );
+                    let tp_scope =
+                        self.push_scope(Some(saved), ScopeKind::TypeParams, Some(c.name), c.range);
                     self.current = tp_scope;
                     self.visit_type_params(&c.type_params);
                     tp_scope
@@ -410,7 +408,8 @@ impl<'a> Analyzer<'a> {
                     self.visit_expr(&kw.value);
                 }
 
-                let cls_scope = self.push_scope(Some(cls_parent), ScopeKind::Class, Some(c.name), c.range);
+                let cls_scope =
+                    self.push_scope(Some(cls_parent), ScopeKind::Class, Some(c.name), c.range);
                 self.node_scopes.insert(c.range, cls_scope);
                 self.current = cls_scope;
                 for st in &c.body {
