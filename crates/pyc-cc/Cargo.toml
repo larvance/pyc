@@ -1,0 +1,19 @@
+[package]
+name = "pyc-cc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-bindgen.workspace = true
+
+[dev-dependencies]
+pyc-codegen.workspace = true
+pyc-ir.workspace = true
+pyc-linker.workspace = true
+pyc-parser.workspace = true
+pyc-sema.workspace = true
+pyc-source.workspace = true

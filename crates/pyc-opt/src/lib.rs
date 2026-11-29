@@ -1,0 +1,73 @@
+//! Phase 4: Static type inference, bounded monomorphic specialization, scalar unboxing,
+//! redundant exception-check elimination, and classical SSA/CFG optimizations (`pyc-opt`).
+
+pub mod array_fusion;
+pub mod inline;
+pub mod loop_opt;
+pub mod math_opt;
+pub mod native_opt;
+pub mod passes;
+pub mod pgo_opt;
+pub mod specialize;
+pub mod sroa;
+pub mod static_guard;
+pub mod type_infer;
+pub mod unbox;
+
+use pyc_ir::IrModule;
+use pyc_pgo::PgoProfile;
+
+pub use specialize::MAX_SPECIALIZATIONS_PER_FN;
+pub use type_infer::{FnTypeInfo, LatticeType, infer_function, infer_module};
+
+/// Runs the full Phase 4 + Phase 13 + Phase 14 optimization pipeline on `module`.
+pub fn optimize_module(module: &mut IrModule) {
+    optimize_module_with_pgo(module, None, None);
+}
+
+/// Runs the full optimization pipeline with optional Phase 15 PGO instrumentation (`instrument_path`)
+/// or PGO-guided speculative specialization (`profile`), plus Phase 16 zero-copy buffer fusion.
+pub fn optimize_module_with_pgo(
+    module: &mut IrModule,
+    instrument_path: Option<&str>,
+    profile: Option<&PgoProfile>,
+) {
+    if let Some(path) = instrument_path {
+        pgo_opt::instrument_module(module, path);
+    } else if let Some(prof) = profile {
+        pgo_opt::attach_branch_weights(module, prof);
+        pgo_opt::apply_pgo_call_devirt(module, prof);
+    }
+    inline::inline_module(module);
+    sroa::sroa_module(module);
+    if instrument_path.is_none() {
+        static_guard::apply_static_param_guards(module);
+    }
+    specialize::specialize_module(module);
+    if instrument_path.is_none()
+        && let Some(prof) = profile
+    {
+        pgo_opt::apply_pgo_param_guards(module, prof);
+    }
+    if instrument_path.is_none() {
+        math_opt::lower_math_intrinsics(module);
+    }
+    unbox::unbox_module(module);
+    passes::optimize_all_functions(module);
+    unbox::eliminate_redundant_check_exc(module);
+    passes::optimize_all_functions(module);
+    if native_opt::strip_native_boxes_module(module) {
+        passes::optimize_all_functions(module);
+    }
+    let fused = if instrument_path.is_none() {
+        array_fusion::fuse_arrays_module(module)
+    } else {
+        false
+    };
+    if loop_opt::optimize_loops_module(module) || fused {
+        unbox::unbox_module(module);
+        passes::optimize_all_functions(module);
+        unbox::eliminate_redundant_check_exc(module);
+        passes::optimize_all_functions(module);
+    }
+}

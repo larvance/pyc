@@ -1,0 +1,18 @@
+[package]
+name = "pyc-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-rt.workspace = true
+pyc-stdlib.workspace = true
+pyc-jit.workspace = true
+pyc-capi.workspace = true
+pyc-capi-bridge.workspace = true

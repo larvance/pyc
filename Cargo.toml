@@ -1,0 +1,109 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pyc-source",
+    "crates/pyc-diagnostics",
+    "crates/pyc-ast",
+    "crates/pyc-lexer",
+    "crates/pyc-parser",
+    "crates/pyc-sema",
+    "crates/pyc-ir",
+    "crates/pyc-pgo",
+    "crates/pyc-opt",
+    "crates/pyc-rt",
+    "crates/pyc-codegen-llvm",
+    "crates/pyc-codegen",
+    "crates/pyc-stdlib",
+    "crates/pyc-jit",
+    "crates/pyc-capi",
+    "crates/pyc-capi-bridge",
+    "crates/pyc-linker",
+    "crates/pyc-bindgen",
+    "crates/pyc-cc",
+    "crates/pyc-runtime",
+    "crates/pyc-cli",
+    "crates/pyc-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/larvance/pyc"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+pyc-source = { path = "crates/pyc-source" }
+pyc-diagnostics = { path = "crates/pyc-diagnostics" }
+pyc-ast = { path = "crates/pyc-ast" }
+pyc-lexer = { path = "crates/pyc-lexer" }
+pyc-parser = { path = "crates/pyc-parser" }
+pyc-sema = { path = "crates/pyc-sema" }
+pyc-ir = { path = "crates/pyc-ir" }
+pyc-pgo = { path = "crates/pyc-pgo" }
+pyc-opt = { path = "crates/pyc-opt" }
+pyc-rt = { path = "crates/pyc-rt" }
+pyc-codegen-llvm = { path = "crates/pyc-codegen-llvm" }
+pyc-codegen = { path = "crates/pyc-codegen" }
+pyc-stdlib = { path = "crates/pyc-stdlib" }
+pyc-jit = { path = "crates/pyc-jit" }
+pyc-capi = { path = "crates/pyc-capi" }
+pyc-capi-bridge = { path = "crates/pyc-capi-bridge" }
+pyc-linker = { path = "crates/pyc-linker" }
+pyc-bindgen = { path = "crates/pyc-bindgen" }
+pyc-cc = { path = "crates/pyc-cc" }
+
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+cranelift-object = "0.138"
+encoding_rs = "0.8"
+gimli = { version = "0.33", default-features = false, features = ["write", "std"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+object = { version = "0.40", default-features = false, features = ["read_core", "elf", "write", "std"] }
+rustc-hash = "2"
+unicode-ident = "1"
+unicode-normalization = "0.1"
+unicode_names2 = "2"
+
+criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1"
+
+# Runtime hot kernels (fused buffer loops, list storage, inline caches) must be optimized even in
+# `dev`/`test` builds, otherwise grand tests measure an opt-level 0 runtime.
+[profile.dev.package.pyc-rt]
+opt-level = 3
+
+[profile.dev.package.pyc-capi]
+opt-level = 3
+
+[profile.dev.package.pyc-capi-bridge]
+opt-level = 3
+
+[profile.dev.package.pyc-stdlib]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

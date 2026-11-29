@@ -1,0 +1,17 @@
+[package]
+name = "pyc-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Phase 11 clean-room native HPy, Stable ABI (abi3), and pinned-header Core C-API runtime (zero libpython)"
+
+[dependencies]
+pyc-rt = { path = "../pyc-rt" }
+rustc-hash = "2.1"
+
+[dev-dependencies]
+pyc-codegen = { path = "../pyc-codegen" }
+
+[lints]
+workspace = true

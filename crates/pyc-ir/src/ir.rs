@@ -1,0 +1,696 @@
+//! Core SSA IR data structures: machine types, instructions, basic blocks, functions, and modules.
+
+use std::fmt;
+
+/// Compact SSA value handle within an [`IrFunction`].
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct ValueId(pub u32);
+
+/// Compact basic block handle within an [`IrFunction`].
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct BlockId(pub u32);
+
+/// Compact local variable slot handle within an [`IrFunction`].
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct LocalId(pub u32);
+
+/// Compact function handle within an [`IrModule`].
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct FuncId(pub u32);
+
+impl ValueId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl BlockId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl LocalId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl FuncId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Low-level machine representation type of an SSA value or local slot.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum IrType {
+    /// Unboxed native 64-bit signed integer (`i64`).
+    Int64,
+    /// Unboxed native IEEE-754 double (`f64`).
+    Float64,
+    /// Unboxed native boolean (`i8`: 0 or 1).
+    Bool,
+    /// 64-bit NaN-boxed `PyVal(u64)` dynamic Python value.
+    Dyn,
+}
+
+impl IrType {
+    /// Lattice join of two types for static type inference.
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        if self as u8 == other as u8 {
+            self
+        } else {
+            Self::Dyn
+        }
+    }
+}
+
+impl fmt::Display for IrType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Int64 => "i64",
+            Self::Float64 => "f64",
+            Self::Bool => "bool",
+            Self::Dyn => "dyn",
+        })
+    }
+}
+
+/// Binary operator kind for dynamic and unboxed arithmetic/bitwise ops.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum BinOpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Mod,
+    Pow,
+    MatMult,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LShift,
+    RShift,
+}
+
+/// Unary operator kind.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum UnaryOpKind {
+    Pos,
+    Neg,
+    Invert,
+    Not,
+}
+
+/// Comparison operator kind.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum CmpKind {
+    Eq,
+    NotEq,
+    Lt,
+    LtE,
+    Gt,
+    GtE,
+    Is,
+    IsNot,
+    In,
+    NotIn,
+}
+
+/// Local variable slot declaration inside an [`IrFunction`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct LocalDecl {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: IrType,
+    /// Optional PEP 484 type annotation hint (`int`, `float`, `bool`, etc.).
+    pub annotated_ty: Option<IrType>,
+    /// True if this slot is a parameter of the function.
+    pub is_param: bool,
+    /// True if this variable is captured by an inner closure (stored via heap cell).
+    pub is_cell: bool,
+}
+
+/// Single SSA instruction producing an [`IrInst::result`] of type [`IrInst::ty`].
+#[derive(Clone, PartialEq, Debug)]
+pub struct IrInst {
+    pub result: ValueId,
+    pub ty: IrType,
+    pub op: IrOp,
+}
+
+/// Native C ABI value kinds understood by [`IrOp::CallNative`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NativeTy {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    /// Opaque machine pointer carried as an `i64` (handles, `void*`).
+    Ptr,
+    /// `const char*` argument (`str` -> NUL-terminated UTF-8) or result (`char*` -> `str`).
+    CStr,
+    /// Contiguous byte buffer (`bytes`/`bytearray`/`memoryview`/`array('B')`).
+    BufU8,
+    /// Contiguous `int32` buffer (`array('i')`).
+    BufI32,
+    /// Contiguous `int64` buffer (`array('q')` / `list[int]`).
+    BufI64,
+    /// Contiguous `float` buffer (`array('f')`).
+    BufF32,
+    /// Contiguous `double` buffer (`array('d')` / `list[float]` / `memoryview`).
+    BufF64,
+}
+
+impl NativeTy {
+    /// Parses a signature token (`"i32"`, `"f64"`, `"cstr"`, `"buf_f64"`, ...).
+    #[must_use]
+    pub fn parse(tok: &str) -> Option<Self> {
+        Some(match tok.trim() {
+            "void" => Self::Void,
+            "bool" => Self::Bool,
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            "ptr" => Self::Ptr,
+            "cstr" => Self::CStr,
+            "buf_u8" => Self::BufU8,
+            "buf_i32" => Self::BufI32,
+            "buf_i64" => Self::BufI64,
+            "buf_f32" => Self::BufF32,
+            "buf_f64" => Self::BufF64,
+            _ => return None,
+        })
+    }
+
+    /// IR type of a native call result (or of an argument register once converted).
+    #[must_use]
+    pub fn result_ir_type(self) -> IrType {
+        match self {
+            Self::Void | Self::CStr => IrType::Dyn,
+            Self::Bool => IrType::Bool,
+            Self::F32 | Self::F64 => IrType::Float64,
+            _ => IrType::Int64,
+        }
+    }
+
+    /// Stable numeric code shared with the runtime conversion helpers.
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Void => 0,
+            Self::Bool => 1,
+            Self::I8 => 2,
+            Self::I16 => 3,
+            Self::I32 => 4,
+            Self::I64 => 5,
+            Self::U8 => 6,
+            Self::U16 => 7,
+            Self::U32 => 8,
+            Self::U64 => 9,
+            Self::F32 => 10,
+            Self::F64 => 11,
+            Self::Ptr => 12,
+            Self::CStr => 13,
+            Self::BufU8 => 14,
+            Self::BufI32 => 15,
+            Self::BufI64 => 16,
+            Self::BufF32 => 17,
+            Self::BufF64 => 18,
+        }
+    }
+
+    /// Whether the value is an integer-class scalar passed as an integer register.
+    #[must_use]
+    pub fn is_int_class(self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::Ptr
+        )
+    }
+
+    /// Whether the value is passed as a pointer-class argument converted from a Python object.
+    #[must_use]
+    pub fn is_pointer_class(self) -> bool {
+        matches!(
+            self,
+            Self::CStr | Self::BufU8 | Self::BufI32 | Self::BufI64 | Self::BufF32 | Self::BufF64
+        )
+    }
+
+    /// Whether the integer width is signed.
+    #[must_use]
+    pub fn is_signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    /// Bit width of integer-class values.
+    #[must_use]
+    pub fn int_bits(self) -> u32 {
+        match self {
+            Self::Bool | Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I32 | Self::U32 => 32,
+            _ => 64,
+        }
+    }
+}
+
+
+/// All SSA operations supported across Phase 3 lowering, Phase 4 specialization, and Phase 5 codegen.
+#[derive(Clone, PartialEq, Debug)]
+pub enum IrOp {
+    // --- Constants ---
+    ConstInt(i64),
+    ConstFloat(f64),
+    ConstBool(bool),
+    ConstNone,
+    ConstBigInt(String),
+    ConstStr(String),
+    ConstBytes(Vec<u8>),
+    ConstComplex(f64),
+
+    // --- Parameters & Copy ---
+    Param(u32),
+    Copy(ValueId),
+
+    // --- Boxing / Unboxing between unboxed native types and NaN-boxed `Dyn` ---
+    BoxInt(ValueId),
+    BoxFloat(ValueId),
+    BoxBool(ValueId),
+    UnboxInt(ValueId),
+    UnboxFloat(ValueId),
+    UnboxBool(ValueId),
+    IntToFloat(ValueId),
+
+    // --- Unboxed Native Fast-Path Ops (generated by Phase 4 type specialization!) ---
+    IntAdd(ValueId, ValueId),
+    IntSub(ValueId, ValueId),
+    IntMul(ValueId, ValueId),
+    IntFloorDiv(ValueId, ValueId),
+    IntMod(ValueId, ValueId),
+    IntBitAnd(ValueId, ValueId),
+    IntBitOr(ValueId, ValueId),
+    IntBitXor(ValueId, ValueId),
+    IntShl(ValueId, ValueId),
+    IntShr(ValueId, ValueId),
+    IntNeg(ValueId),
+    IntInvert(ValueId),
+    IntCmp(CmpKind, ValueId, ValueId),
+
+    FloatAdd(ValueId, ValueId),
+    FloatSub(ValueId, ValueId),
+    FloatMul(ValueId, ValueId),
+    FloatDiv(ValueId, ValueId),
+    FloatNeg(ValueId),
+    FloatSqrt(ValueId),
+    FloatCmp(CmpKind, ValueId, ValueId),
+
+    BoolNot(ValueId),
+
+    // --- Dynamic NaN-Boxed Python Operations ---
+    DynBinOp(BinOpKind, ValueId, ValueId),
+    DynInplaceBinOp(BinOpKind, ValueId, ValueId),
+    DynUnaryOp(UnaryOpKind, ValueId),
+    DynCmp(CmpKind, ValueId, ValueId),
+    DynTruthy(ValueId),
+
+    // --- Variables, Globals, Imports & Closure Cells ---
+    LoadLocal(LocalId),
+    StoreLocal(LocalId, ValueId),
+    LoadGlobal(String),
+    StoreGlobal(String, ValueId),
+    DelGlobal(String),
+    ImportModule(String),
+    ImportFromAttr(ValueId, String),
+    ImportStar(ValueId),
+    MakeCell(ValueId),
+    LoadCell(ValueId),
+    StoreCell(ValueId, ValueId),
+    LoadClosureEnv(u32),
+    MakeFunc {
+        func: FuncId,
+        name: String,
+        captures: Vec<ValueId>,
+        defaults: Vec<ValueId>,
+        kw_defaults: Vec<(String, ValueId)>,
+        param_names: Vec<String>,
+        kwonly_count: u32,
+        has_vararg: bool,
+        has_kwarg: bool,
+    },
+
+    // --- Calls ---
+    /// Direct static call to a known (potentially monomorphically specialized!) function.
+    CallDirect {
+        func: FuncId,
+        args: Vec<ValueId>,
+    },
+    /// Dynamic call on any callable `PyVal` with static positional & keyword arg lists.
+    CallDyn {
+        callee: ValueId,
+        args: Vec<ValueId>,
+        kw_names: Vec<String>,
+        kw_vals: Vec<ValueId>,
+    },
+    /// Dynamic call with dynamically unpacked `*args` list and `**kwargs` dict.
+    CallDynEx {
+        callee: ValueId,
+        args_list: ValueId,
+        kwargs_dict: ValueId,
+    },
+
+    // --- Containers, Indexing, Slicing & Unpacking ---
+    MakeList(Vec<ValueId>),
+    MakeTuple(Vec<ValueId>),
+    MakeSet(Vec<ValueId>),
+    MakeDict(Vec<(ValueId, ValueId)>),
+    ListAppend(ValueId, ValueId),
+    ListExtend(ValueId, ValueId),
+    SetAdd(ValueId, ValueId),
+    SetUpdate(ValueId, ValueId),
+    DictSet(ValueId, ValueId, ValueId),
+    DictUpdate(ValueId, ValueId),
+    GetItem(ValueId, ValueId),
+    SetItem(ValueId, ValueId, ValueId),
+    DelItem(ValueId, ValueId),
+    MakeSlice(ValueId, ValueId, ValueId),
+    SeqLen(ValueId),
+    UnpackGet(ValueId, i64),
+    UnpackSlice(ValueId, i64, i64),
+    IsSequence(ValueId),
+    IsMapping(ValueId),
+
+    // --- Iteration ---
+    GetIter(ValueId),
+    IterNext(ValueId),
+    IsStopIter(ValueId),
+
+    // --- Classes & Attributes ---
+    PrepareClass {
+        name: String,
+        bases: Vec<ValueId>,
+        keywords: Vec<(String, ValueId)>,
+    },
+    MakeClass {
+        name: String,
+        bases: Vec<ValueId>,
+        dict: ValueId,
+        keywords: Vec<(String, ValueId)>,
+    },
+    GetAttr(ValueId, String),
+    SetAttr(ValueId, String, ValueId),
+    DelAttr(ValueId, String),
+
+    // --- String Formatting ---
+    FormatValue {
+        value: ValueId,
+        conversion: i8,
+        spec: ValueId,
+    },
+    StrConcat(Vec<ValueId>),
+
+    // --- Exceptions (Pure-Safe Pending Exception State) ---
+    CheckExc,
+    GetExc,
+    ClearExc,
+    Raise(Option<ValueId>),
+    ExcMatches(ValueId, ValueId),
+    ExcGroupSplit(ValueId, ValueId),
+    AssertFail(Option<ValueId>),
+
+    // --- Generators & Coroutines (Phase 8 Resumable State Machines) ---
+    /// Pre-split suspend point (eliminated completely by `coro_split` before verification/opt).
+    GenSuspend {
+        value: ValueId,
+        exc_target: BlockId,
+        is_await: bool,
+    },
+    /// Allocates a heap-pinned resumable generator/coroutine (`kind`: 0=Gen, 1=Coro, 2=AsyncGen).
+    MakeGenerator {
+        resume_func: FuncId,
+        kind: u8,
+        name: String,
+        num_slots: u32,
+        init_args: Vec<ValueId>,
+    },
+    GenGetState(ValueId),
+    GenSetState(ValueId, i64),
+    GenLoadSlot(ValueId, u32),
+    GenStoreSlot(ValueId, u32, ValueId),
+    GenFinish(ValueId, ValueId),
+    SubIterSend(ValueId, ValueId),
+    LastStopValue,
+    GetAwaitable(ValueId),
+
+    // --- Phase 12 & 13: Tracebacks, Overflow-Checked Dyn Arithmetic, Streaming Sum & Speculation Guards ---
+    SetLine(u32),
+    CheckedIntAdd(ValueId, ValueId),
+    CheckedIntSub(ValueId, ValueId),
+    CheckedIntMul(ValueId, ValueId),
+    SumInit,
+    SumAddI64(ValueId, ValueId),
+    SumAddDyn(ValueId, ValueId),
+    SumFinish(ValueId),
+    CheckGlobalEpoch,
+    CheckTypeEpoch,
+
+    // --- Phase 14: Adaptive Homogeneous Containers & Zero-Copy Pinned-Buffer Loops ---
+    /// Pins a homogeneous `PyList`, `bytes`, or contiguous 1D `Py_buffer`/`memoryview`.
+    /// Result is raw pointer as `Int64` (`0` if incompatible); writes element count into `len_local`.
+    /// `kind`: 0=Bool (`u8`), 1=Int64 (`i64`), 2=Float64 (`f64`), 3=U8Int (`u8`).
+    PinBuffer {
+        container: ValueId,
+        kind: u8,
+        writable: bool,
+        len_local: LocalId,
+    },
+    /// Unchecked direct element loads from pinned buffer `(ptr_i64, idx_i64)`.
+    BufLoadBool(ValueId, ValueId),
+    BufLoadI64(ValueId, ValueId),
+    BufLoadF64(ValueId, ValueId),
+    BufLoadU8(ValueId, ValueId),
+    /// Unchecked direct element stores into pinned buffer `(ptr_i64, idx_i64, val)`.
+    BufStoreBool(ValueId, ValueId, ValueId),
+    BufStoreI64(ValueId, ValueId, ValueId),
+    BufStoreF64(ValueId, ValueId, ValueId),
+    BufStoreU8(ValueId, ValueId, ValueId),
+    /// Inline NaN-box type & identity guards returning `Bool` (zero FFI, 1–2 CPU instructions).
+    IsInt(ValueId),
+    IsFloat(ValueId),
+    IsBool(ValueId),
+    ValEqBits(ValueId, ValueId),
+    // --- Phase 15: Profile-Guided Optimization (PGO) Instrumentation ---
+    PgoInit(String),
+    PgoRecordParam {
+        fn_name: String,
+        param_idx: u32,
+        val: ValueId,
+    },
+    PgoRecordBranch {
+        fn_name: String,
+        site_id: u32,
+        taken: ValueId,
+    },
+    PgoRecordCall {
+        fn_name: String,
+        site_id: u32,
+        callee: ValueId,
+    },
+    // --- Phase 17: Zero-`PyObject` Native FFI (`pyc-bindgen`) ---
+    /// Direct native call `lib::sym(args...)` resolved lazily once per call site through a cached
+    /// data slot (`dlopen`/`dlsym`). Scalar-typed (`Int64`/`Float64`/`Bool`) arguments are passed in
+    /// registers with ZERO boxing; `Dyn` arguments are converted by checked runtime helpers
+    /// (buffers are pinned to raw pointers, `str` becomes a NUL-terminated UTF-8 pointer).
+    CallNative {
+        lib: String,
+        sym: String,
+        params: Vec<NativeTy>,
+        ret: NativeTy,
+        args: Vec<ValueId>,
+    },
+    // --- Phase 16: Zero-Copy Buffer Expression Fusion ---
+    /// Allocates a homogeneous `PyList(Float64)` of length `len_i64` in one shot.
+    BufAllocF64(ValueId),
+    /// Single-pass SIMD dot product over two equal-length `f64` buffers (`STOP_ITER` on fallback).
+    FusedDotF64(ValueId, ValueId),
+    /// Single-pass zero-temporary fused operator DAG over `Py_buffer` objects (`STOP_ITER` on fallback).
+    FusedBufEval {
+        op_tag: u8,
+        a: ValueId,
+        b: ValueId,
+        c: ValueId,
+        s0: f64,
+        s1: f64,
+        s2: f64,
+        bias: f64,
+    },
+}
+
+/// Basic block control-flow terminator.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum Terminator {
+    Jump(BlockId),
+    Branch {
+        cond: ValueId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    Return(ValueId),
+    Unreachable,
+}
+
+/// Single basic block inside an [`IrFunction`].
+#[derive(Clone, PartialEq, Debug)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub insts: Vec<IrInst>,
+    pub terminator: Terminator,
+}
+
+/// Compiled function (or module top-level / class body / comprehension body) in CFG+SSA form.
+#[derive(Clone, PartialEq, Debug)]
+pub struct IrFunction {
+    pub id: FuncId,
+    pub name: String,
+    /// Parameter machine types (initially `Dyn`, specialized to `Int64`/`Float64`/`Bool` in Phase 4!).
+    pub param_types: Vec<IrType>,
+    /// Parameter names (for keyword-argument binding at dynamic call sites).
+    pub param_names: Vec<String>,
+    /// Optional PEP 484 return type annotation hint.
+    pub annotated_return: Option<IrType>,
+    /// True when `float` / `int` / `bool` are never rebound at module level, so a one-argument
+    /// `LoadGlobal` call of those names is the builtin coercion and may be folded on scalar values.
+    pub builtin_coercions: bool,
+    /// Actual return machine type (initially `Dyn`, refined by Phase 4!).
+    pub return_type: IrType,
+    /// Number of captured free-variable cells expected in closure env.
+    pub free_var_count: u32,
+    /// Number of keyword-only parameters (placed right before `*args`/`**kwargs`).
+    pub kwonly_count: u32,
+    /// True if this function takes `*args`.
+    pub has_vararg: bool,
+    /// True if this function takes `**kwargs`.
+    pub has_kwarg: bool,
+    /// True if this is a monomorphically specialized clone created by Phase 4.
+    pub is_specialized: bool,
+    /// Original unspecialized `Dyn` twin for hardware-overflow deoptimization (Phase 12).
+    pub deopt_fallback: Option<FuncId>,
+    /// Top-level module global name if bound at module scope (for PEP 509 epoch watchpoints).
+    pub global_name: Option<String>,
+    /// True if this function is provably side-effect-free (safe for overflow-triggered re-execution).
+    pub is_pure: bool,
+    /// 1-based source line number of function definition (`1` for `<module>`).
+    pub source_line: u32,
+    /// Optional PGO branch weight profile entries `(block_id, taken_count, not_taken_count)`.
+    pub branch_weights: Vec<(BlockId, u64, u64)>,
+    /// Local variable slot declarations.
+    pub locals: Vec<LocalDecl>,
+    /// Basic blocks (`blocks[0]` is always the entry block).
+    pub blocks: Vec<BasicBlock>,
+    /// Next available `ValueId` counter.
+    pub next_value: u32,
+}
+
+impl IrFunction {
+    /// Allocates a new basic block and returns its [`BlockId`].
+    pub fn new_block(&mut self) -> BlockId {
+        let id = BlockId(u32::try_from(self.blocks.len()).unwrap_or(u32::MAX));
+        self.blocks.push(BasicBlock {
+            id,
+            insts: Vec::new(),
+            terminator: Terminator::Unreachable,
+        });
+        id
+    }
+
+    /// Declares a new local variable slot.
+    pub fn new_local(
+        &mut self,
+        name: impl Into<String>,
+        ty: IrType,
+        annotated_ty: Option<IrType>,
+        is_param: bool,
+        is_cell: bool,
+    ) -> LocalId {
+        let id = LocalId(u32::try_from(self.locals.len()).unwrap_or(u32::MAX));
+        self.locals.push(LocalDecl {
+            id,
+            name: name.into(),
+            ty,
+            annotated_ty,
+            is_param,
+            is_cell,
+        });
+        id
+    }
+
+    /// Appends an SSA instruction to `block` and returns its result [`ValueId`].
+    pub fn emit(&mut self, block: BlockId, ty: IrType, op: IrOp) -> ValueId {
+        let result = ValueId(self.next_value);
+        self.next_value = self.next_value.saturating_add(1);
+        if let Some(bb) = self.blocks.get_mut(block.index()) {
+            bb.insts.push(IrInst { result, ty, op });
+        }
+        result
+    }
+
+    /// Sets the terminator of `block`.
+    pub fn terminate(&mut self, block: BlockId, term: Terminator) {
+        if let Some(bb) = self.blocks.get_mut(block.index()) {
+            bb.terminator = term;
+        }
+    }
+
+    /// Returns `true` if `block` already has a non-`Unreachable` terminator.
+    #[inline]
+    pub fn is_terminated(&self, block: BlockId) -> bool {
+        self.blocks
+            .get(block.index())
+            .is_some_and(|bb| !matches!(bb.terminator, Terminator::Unreachable))
+    }
+}
+
+/// Complete lowered IR module ready for Phase 4 optimization and Phase 5 Cranelift AOT codegen.
+#[derive(Clone, PartialEq, Debug)]
+pub struct IrModule {
+    pub name: String,
+    /// Source file path / display name for CPython-format tracebacks and DWARF debug info.
+    pub file_name: String,
+    /// Opt-in unchecked wrapping `i64` mode (`--fast-i64`); false by default (100% sound BigInt overflow deopt).
+    pub fast_i64: bool,
+    pub functions: Vec<IrFunction>,
+    /// Entry function (`__main__` module initializer, always `FuncId(0)`).
+    pub entry: FuncId,
+}

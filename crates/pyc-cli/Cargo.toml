@@ -1,0 +1,20 @@
+[package]
+name = "pyc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-ast.workspace = true
+pyc-bindgen.workspace = true
+pyc-cc.workspace = true
+pyc-codegen.workspace = true
+pyc-diagnostics.workspace = true
+pyc-ir.workspace = true
+pyc-lexer.workspace = true
+pyc-linker.workspace = true
+pyc-parser.workspace = true
+pyc-source.workspace = true

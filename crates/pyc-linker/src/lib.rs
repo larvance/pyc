@@ -1,0 +1,656 @@
+//! Phase 9 + Phase 19 Multi-Module AOT Compiler, Venv/PYTHONPATH Resolver & Standalone Bundler (`pyc-linker`).
+//!
+//! Resolves local Python package/module import graphs (including relative imports, `__init__.py`
+//! packages, circular imports, `PYTHONPATH`, and PEP 405 `pyvenv.cfg` `site-packages`), caches
+//! compiled `.o` objects in `.pyc_cache/` keyed by content hash, optionally emits DWARF `-g`
+//! debug sections, and links either against `libpyc_runtime.so` (fast dev builds) or strictly
+//! against `libpyc_runtime.a` (`pyc bundle` self-contained single-file executables).
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pyc_ast::{Mod, Stmt};
+use pyc_codegen::{
+    AotModuleSpec, AotOptions, BundledAsset, RuntimeStartupFlags,
+    compile_main_object_with_config, compile_sub_module_object_ex, find_runtime_static_archive,
+    find_runtime_staticlib, frontend_to_ir, link_objects, link_objects_with_options,
+};
+use pyc_ir::{NativeStubTable, detect_native_stubs};
+use pyc_parser::{ParseOptions, parse_bytes};
+use pyc_sema::analyze;
+use pyc_source::Interner;
+use rustc_hash::FxHashSet;
+
+const CACHE_VERSION_TAG: &str = "pyc-aot-cache-v2";
+
+/// Configuration for multi-module AOT builds and standalone `pyc bundle` executables.
+#[derive(Clone, Debug, Default)]
+pub struct LinkOptions {
+    pub aot: AotOptions,
+    /// Additional search directories for AOT module resolution (beyond the entry script's dir).
+    pub search_paths: Vec<PathBuf>,
+    /// Optional incremental `.o` cache directory (defaults to `<entry_dir>/.pyc_cache`).
+    pub cache_dir: Option<PathBuf>,
+    /// Explicit `__package__` for `__main__` (`None` for scripts -> `None`; `Some("")` for top-level `-m` -> `""`; `Some("pkg")` for packages).
+    pub main_package: Option<String>,
+    /// When `true`, strictly links `libpyc_runtime.a` (ZERO `libpyc_runtime.so` dependency),
+    /// sets `sys.frozen = True`, and bundles reachable pure-Python modules into the binary.
+    pub bundle_static: bool,
+    /// Extra module names explicitly bundled into the binary (e.g. dynamically imported modules).
+    pub extra_modules: Vec<String>,
+    /// Static data assets embedded into the binary (accessible via `import pyc_bundle`).
+    pub assets: Vec<BundledAsset>,
+    /// Runtime flags embedded into compiled `main()` (`-O`/`-OO`, `-I`, `-u`, `frozen`).
+    pub startup_flags: RuntimeStartupFlags,
+    /// Optional explicit PEP 405 virtual environment directory (`--venv <dir>`).
+    pub venv_dir: Option<PathBuf>,
+    /// Optional override for `__main__.__file__` (set to `Some("")` for `pyc -c` inline code so
+    /// temporary file paths do not leak into `__file__` or `sys.path`).
+    pub main_file_override: Option<String>,
+}
+
+/// Summary returned by [`build_project_executable`].
+#[derive(Clone, Debug)]
+pub struct LinkReport {
+    pub exe_path: PathBuf,
+    pub main_file: PathBuf,
+    pub sub_modules: Vec<String>,
+    pub cache_hits: usize,
+    pub compiled_count: usize,
+    pub bundled_assets: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveredModule {
+    module_name: String,
+    file_path: PathBuf,
+    package: String,
+    source_bytes: Vec<u8>,
+}
+
+/// Collects module search directories in CPython resolution order:
+/// entry dir (unless isolated), explicit search paths, `PYTHONPATH` (unless isolated),
+/// and PEP 405 `pyvenv.cfg` `site-packages` + `.pth` directories (unless isolated without `--venv`).
+pub fn collect_search_paths(
+    entry_dir: Option<&Path>,
+    explicit_paths: &[PathBuf],
+    venv_dir: Option<&Path>,
+    isolated: bool,
+    include_stdlib: bool,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if !isolated && let Some(ed) = entry_dir {
+        push(ed.to_path_buf());
+    }
+    for p in explicit_paths {
+        push(p.clone());
+    }
+    if !isolated && let Ok(pp) = std::env::var("PYTHONPATH") {
+        for part in pp.split(':').filter(|s| !s.is_empty()) {
+            push(PathBuf::from(part));
+        }
+    }
+    let venv = if isolated {
+        venv_dir.and_then(pyc_rt::venv::inspect_venv_root)
+    } else {
+        pyc_rt::venv::discover_venv(venv_dir)
+    };
+    if let Some(info) = venv {
+        for sp in info.site_packages {
+            push(sp);
+        }
+        if info.include_system_site_packages {
+            let sys_dist = PathBuf::from("/usr/lib/python3/dist-packages");
+            if sys_dist.is_dir() {
+                push(sys_dist);
+            }
+        }
+    }
+    if include_stdlib {
+        let stdlib = PathBuf::from("/usr/lib/python3.14");
+        if stdlib.is_dir() {
+            push(stdlib);
+        }
+    }
+    dirs
+}
+
+/// Resolves a module name for `pyc -m <mod>` execution into `(entry_file_path, __package__)`.
+///
+/// Packages resolve to `<pkg>/__main__.py` with `__package__ = "<pkg>"`, matching CPython.
+pub fn resolve_module_entry(
+    mod_name: &str,
+    search_dirs: &[PathBuf],
+) -> Result<(PathBuf, String), String> {
+    if mod_name.is_empty() {
+        return Err("empty module name for -m".to_owned());
+    }
+    let rel: PathBuf = mod_name.split('.').collect();
+    for dir in search_dirs {
+        let pkg_dir = dir.join(&rel);
+        if pkg_dir.join("__init__.py").is_file() {
+            let pkg_main = pkg_dir.join("__main__.py");
+            if pkg_main.is_file() {
+                return Ok((pkg_main, mod_name.to_owned()));
+            }
+            return Err(format!(
+                "No module named {mod_name}.__main__; '{mod_name}' is a package and cannot be directly executed"
+            ));
+        }
+        let mod_py = dir.join(&rel).with_extension("py");
+        if mod_py.is_file() {
+            let pkg = mod_name
+                .rsplit_once('.')
+                .map(|(p, _)| p.to_owned())
+                .unwrap_or_default();
+            return Ok((mod_py, pkg));
+        }
+    }
+    Err(format!("No module named {mod_name}"))
+}
+
+/// Returns `true` for modules already provided natively by `pyc-rt` / `pyc-stdlib` (so bundling
+/// does not pull in `/usr/lib/python3.14/<mod>.py` copies that would shadow native modules).
+fn is_native_runtime_module(name: &str) -> bool {
+    let top = name.split('.').next().unwrap_or(name);
+    matches!(
+        top,
+        "builtins"
+            | "sys"
+            | "math"
+            | "time"
+            | "gc"
+            | "weakref"
+            | "threading"
+            | "_thread"
+            | "queue"
+            | "asyncio"
+            | "contextvars"
+            | "pyc_bundle"
+            | "io"
+            | "_io"
+            | "os"
+            | "posix"
+            | "posixpath"
+            | "pathlib"
+            | "shutil"
+            | "tempfile"
+            | "collections"
+            | "_collections"
+            | "itertools"
+            | "_itertools"
+            | "functools"
+            | "_functools"
+            | "operator"
+            | "_operator"
+            | "bisect"
+            | "_bisect"
+            | "heapq"
+            | "_heapq"
+            | "json"
+            | "_json"
+            | "struct"
+            | "_struct"
+            | "base64"
+            | "hashlib"
+            | "_hashlib"
+            | "random"
+            | "_random"
+            | "csv"
+            | "string"
+            | "copy"
+            | "fractions"
+            | "enum"
+            | "dataclasses"
+            | "re"
+            | "_sre"
+            | "socket"
+            | "_socket"
+            | "subprocess"
+            | "errno"
+            | "platform"
+            | "argparse"
+            | "unittest"
+            | "zlib"
+            | "ctypes"
+            | "_ctypes"
+            | "array"
+            | "_decimal"
+            | "decimal"
+            | "_bz2"
+            | "bz2"
+            | "_sqlite3"
+            | "sqlite3"
+    )
+}
+
+/// Discovers all local `.py` / package `__init__.py` dependencies reachable from `entry_file`,
+/// compiles each sub-module with content-hashed `.pyc_cache/` object caching, compiles `__main__`,
+/// and links everything into a standalone native executable at `output_exe`.
+pub fn build_project_executable(
+    entry_file: &Path,
+    output_exe: &Path,
+    options: &LinkOptions,
+) -> Result<LinkReport, String> {
+    let entry_abs = std::fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+    let entry_dir = entry_abs
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let isolated = options.startup_flags.isolated;
+    let effective_entry_dir = if options.main_file_override.as_deref() == Some("") {
+        None
+    } else {
+        Some(entry_dir.as_path())
+    };
+    let search_dirs = collect_search_paths(
+        effective_entry_dir,
+        &options.search_paths,
+        options.venv_dir.as_deref(),
+        isolated,
+        false,
+    );
+    let stdlib_dirs: Vec<PathBuf> = if options.bundle_static {
+        let p = PathBuf::from("/usr/lib/python3.14");
+        if p.is_dir() { vec![p] } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+
+    let main_bytes = std::fs::read(&entry_abs)
+        .map_err(|e| format!("failed to read entry '{}': {e}", entry_abs.display()))?;
+
+    let main_parsed = parse_bytes(&main_bytes, ParseOptions::for_version(options.aot.version));
+    if main_parsed.has_errors() {
+        let msgs: Vec<String> = main_parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| d.message.clone())
+            .collect();
+        return Err(format!(
+            "syntax error(s) in '{}':\n{}",
+            entry_abs.display(),
+            msgs.join("\n")
+        ));
+    }
+
+    // BFS over static import statements to discover all local/venv (and bundled pure-Python) modules.
+    let mut visited: FxHashSet<String> = FxHashSet::default();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut discovered: Vec<DiscoveredModule> = Vec::new();
+
+    let main_pkg_str = options.main_package.as_deref().unwrap_or("");
+    if !main_pkg_str.is_empty() {
+        enqueue_with_parents(main_pkg_str, &mut visited, &mut queue);
+    }
+    for extra in &options.extra_modules {
+        enqueue_with_parents(extra, &mut visited, &mut queue);
+    }
+    for dep in extract_imports(&main_parsed.module, &main_parsed.interner, main_pkg_str) {
+        enqueue_with_parents(&dep, &mut visited, &mut queue);
+    }
+
+    while let Some(mod_name) = queue.pop_front() {
+        let found = find_local_module(&mod_name, &search_dirs).or_else(|| {
+            if options.bundle_static && !is_native_runtime_module(&mod_name) {
+                find_local_module(&mod_name, &stdlib_dirs)
+            } else {
+                None
+            }
+        });
+        if let Some((path, is_pkg)) = found {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("failed to read module '{}': {e}", path.display()))?;
+            let package = if is_pkg {
+                mod_name.clone()
+            } else {
+                mod_name
+                    .rsplit_once('.')
+                    .map(|(p, _)| p.to_owned())
+                    .unwrap_or_default()
+            };
+            let parsed = parse_bytes(&bytes, ParseOptions::for_version(options.aot.version));
+            if !parsed.has_errors() {
+                for dep in extract_imports(&parsed.module, &parsed.interner, &package) {
+                    enqueue_with_parents(&dep, &mut visited, &mut queue);
+                }
+            }
+            discovered.push(DiscoveredModule {
+                module_name: mod_name,
+                file_path: path,
+                package,
+                source_bytes: bytes,
+            });
+        }
+    }
+
+    // Sort deterministically so `sym_prefix` & `func_id_offset` are stable across incremental builds!
+    discovered.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+
+    let cache_dir = options
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| entry_dir.join(".pyc_cache"));
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("failed to create cache dir '{}': {e}", cache_dir.display()))?;
+
+    // Project-wide native stub table: forwarding `__pyc_native__` wrappers (from `pyc bindgen`)
+    // are resolved at every importing call site into direct unboxed native calls.
+    let mut stub_table = NativeStubTable::default();
+    for dm in &discovered {
+        let parsed = parse_bytes(&dm.source_bytes, ParseOptions::for_version(options.aot.version));
+        if parsed.has_errors() {
+            continue;
+        }
+        let sema = analyze(&parsed.module, &parsed.interner);
+        stub_table.insert_module(
+            &dm.module_name,
+            detect_native_stubs(&parsed.module, &parsed.interner, &sema),
+        );
+    }
+    let stub_fingerprint = stub_table.fingerprint();
+    let eff_opt_level = options
+        .aot
+        .optimize_level
+        .max(options.startup_flags.optimize);
+    let mut aot_options = options.aot.clone();
+    aot_options.optimize_level = eff_opt_level;
+    aot_options.native_stubs = Arc::new(stub_table);
+
+    let mut main_aot = aot_options.clone();
+    main_aot.source_path = Some(match options.main_file_override.as_deref() {
+        Some("") => PathBuf::from("<string>"),
+        Some(custom) => PathBuf::from(custom),
+        None => entry_abs.clone(),
+    });
+    let main_ir = frontend_to_ir("__main__", &main_bytes, main_aot)?;
+    // Reserve generous non-overlapping FuncId blocks per sub-module (start at 4,096; step by 4,096
+    // or actual function count rounded up to 1,024).
+    let mut next_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
+
+    let mut sub_specs: Vec<AotModuleSpec> = Vec::with_capacity(discovered.len());
+    let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(discovered.len() + 1);
+    let mut cache_hits = 0usize;
+    let mut compiled_count = 0usize;
+
+    for (idx, dm) in discovered.iter().enumerate() {
+        let sym_prefix = format!("pyc_m{idx}_");
+        let func_id_offset = next_func_offset;
+        // Fixed stride of 4,096 FuncIds per module guarantees stable cache keys even when another module changes!
+        next_func_offset = next_func_offset.saturating_add(4096);
+
+        let key = hash_module_cache_key(
+            &dm.module_name,
+            &sym_prefix,
+            func_id_offset,
+            aot_options.optimize,
+            eff_opt_level,
+            aot_options.debug_info,
+            &dm.source_bytes,
+            &stub_fingerprint,
+        );
+        let obj_path = cache_dir.join(format!("{key}.o"));
+
+        if obj_path.is_file() {
+            cache_hits += 1;
+        } else {
+            let mut sub_aot = aot_options.clone();
+            sub_aot.source_path = Some(dm.file_path.clone());
+            let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
+            if sub_ir.functions.len() >= 4096 {
+                return Err(format!(
+                    "module '{}' exceeds 4096 functions per AOT unit",
+                    dm.module_name
+                ));
+            }
+            let compiled = compile_sub_module_object_ex(
+                &sub_ir,
+                &sym_prefix,
+                func_id_offset,
+                false,
+                aot_options.debug_info,
+            )?;
+            std::fs::write(&obj_path, &compiled.object_bytes).map_err(|e| {
+                format!(
+                    "failed to write cached object '{}': {e}",
+                    obj_path.display()
+                )
+            })?;
+            compiled_count += 1;
+        }
+
+        sub_specs.push(AotModuleSpec {
+            module_name: dm.module_name.clone(),
+            file_path: dm.file_path.to_string_lossy().into_owned(),
+            package: dm.package.clone(),
+            sym_prefix,
+            func_id_offset,
+        });
+        obj_paths.push(obj_path);
+    }
+
+    // Compile `__main__` object (linking startup registration of all sub-modules, flags, and assets).
+    let main_file_str = options
+        .main_file_override
+        .clone()
+        .unwrap_or_else(|| entry_abs.to_string_lossy().into_owned());
+    let eff_flags = RuntimeStartupFlags {
+        optimize: eff_opt_level,
+        isolated,
+        unbuffered: options.startup_flags.unbuffered,
+        frozen: options.startup_flags.frozen || options.bundle_static,
+    };
+    let encoded_pkg = match options.main_package.as_deref() {
+        None => "",
+        Some("") => "\0",
+        Some(p) => p,
+    };
+    let main_obj = compile_main_object_with_config(
+        &main_ir,
+        &main_file_str,
+        encoded_pkg,
+        &sub_specs,
+        &aot_options,
+        &eff_flags,
+        &options.assets,
+    )?;
+    let main_obj_path = output_exe.with_extension("main.pyc.o");
+    std::fs::write(&main_obj_path, &main_obj.object_bytes)
+        .map_err(|e| format!("failed to write main object: {e}"))?;
+    compiled_count += 1;
+
+    let mut all_objs: Vec<&Path> = Vec::with_capacity(obj_paths.len() + 1);
+    all_objs.push(main_obj_path.as_path());
+    for p in &obj_paths {
+        all_objs.push(p.as_path());
+    }
+
+    let link_res = if options.bundle_static {
+        let rt_archive = find_runtime_static_archive()?;
+        link_objects_with_options(&all_objs, &rt_archive, output_exe, true)
+    } else {
+        let rt_lib = find_runtime_staticlib()?;
+        link_objects(&all_objs, &rt_lib, output_exe)
+    };
+    let _ = std::fs::remove_file(&main_obj_path);
+    link_res?;
+
+    Ok(LinkReport {
+        exe_path: output_exe.to_path_buf(),
+        main_file: entry_abs,
+        sub_modules: sub_specs.into_iter().map(|s| s.module_name).collect(),
+        cache_hits,
+        compiled_count,
+        bundled_assets: options.assets.len(),
+    })
+}
+
+fn enqueue_with_parents(
+    mod_name: &str,
+    visited: &mut FxHashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    if mod_name.is_empty() {
+        return;
+    }
+    // Enqueue all ancestor packages (`a`, `a.b`, `a.b.c`) so package `__init__.py` is always compiled.
+    let parts: Vec<&str> = mod_name.split('.').collect();
+    for end in 1..=parts.len() {
+        let prefix = parts[..end].join(".");
+        if visited.insert(prefix.clone()) {
+            queue.push_back(prefix);
+        }
+    }
+}
+
+fn find_local_module(mod_name: &str, search_dirs: &[PathBuf]) -> Option<(PathBuf, bool)> {
+    let rel: PathBuf = mod_name.split('.').collect();
+    for dir in search_dirs {
+        let pkg_init = dir.join(&rel).join("__init__.py");
+        if pkg_init.is_file() {
+            return Some((pkg_init, true));
+        }
+        let mod_py = dir.join(&rel).with_extension("py");
+        if mod_py.is_file() {
+            return Some((mod_py, false));
+        }
+    }
+    None
+}
+
+fn resolve_relative_import(package: &str, level: u32, module: Option<&str>) -> Option<String> {
+    if level == 0 {
+        return module.map(str::to_owned);
+    }
+    if package.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = package.split('.').collect();
+    let up = (level as usize).saturating_sub(1);
+    if up > parts.len() {
+        return None;
+    }
+    let base_parts = &parts[..parts.len() - up];
+    match (base_parts.is_empty(), module) {
+        (true, Some(m)) if !m.is_empty() => Some(m.to_owned()),
+        (true, _) => None,
+        (false, Some(m)) if !m.is_empty() => Some(format!("{}.{m}", base_parts.join("."))),
+        (false, _) => Some(base_parts.join(".")),
+    }
+}
+
+fn extract_imports(ast: &Mod, interner: &Interner, current_pkg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match ast {
+        Mod::Module(m) => walk_stmts(&m.body, interner, current_pkg, &mut out),
+        Mod::Interactive(i) => walk_stmts(&i.body, interner, current_pkg, &mut out),
+        Mod::Expression(_) | Mod::FunctionType(_) => {}
+    }
+    out
+}
+
+fn walk_stmts(
+    stmts: &[Stmt],
+    interner: &Interner,
+    current_pkg: &str,
+    out: &mut Vec<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let name = interner.resolve(alias.name);
+                    if !name.is_empty() {
+                        out.push(name.to_owned());
+                    }
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                let mod_str = imp.module.map(|m| interner.resolve(m));
+                if let Some(base) = resolve_relative_import(current_pkg, imp.level, mod_str) {
+                    out.push(base.clone());
+                    for alias in &imp.names {
+                        let attr = interner.resolve(alias.name);
+                        if attr != "*" {
+                            // Also probe `<base>.<attr>` in case `from pkg import submod` imports a submodule!
+                            out.push(format!("{base}.{attr}"));
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionDef(f) => walk_stmts(&f.body, interner, current_pkg, out),
+            Stmt::ClassDef(c) => walk_stmts(&c.body, interner, current_pkg, out),
+            Stmt::If(i) => {
+                walk_stmts(&i.body, interner, current_pkg, out);
+                walk_stmts(&i.orelse, interner, current_pkg, out);
+            }
+            Stmt::For(f) => {
+                walk_stmts(&f.body, interner, current_pkg, out);
+                walk_stmts(&f.orelse, interner, current_pkg, out);
+            }
+            Stmt::While(w) => {
+                walk_stmts(&w.body, interner, current_pkg, out);
+                walk_stmts(&w.orelse, interner, current_pkg, out);
+            }
+            Stmt::With(w) => walk_stmts(&w.body, interner, current_pkg, out),
+            Stmt::Try(t) => {
+                walk_stmts(&t.body, interner, current_pkg, out);
+                for h in &t.handlers {
+                    walk_stmts(&h.body, interner, current_pkg, out);
+                }
+                walk_stmts(&t.orelse, interner, current_pkg, out);
+                walk_stmts(&t.finalbody, interner, current_pkg, out);
+            }
+            Stmt::Match(m) => {
+                for case in &m.cases {
+                    walk_stmts(&case.body, interner, current_pkg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 128-bit double FNV-1a content hash for fast deterministic incremental `.o` cache keys.
+#[allow(clippy::too_many_arguments)]
+fn hash_module_cache_key(
+    module_name: &str,
+    sym_prefix: &str,
+    func_id_offset: u32,
+    optimize: bool,
+    optimize_level: u8,
+    debug_info: bool,
+    source_bytes: &[u8],
+    stub_fingerprint: &str,
+) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b.wrapping_add(31))).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(CACHE_VERSION_TAG.as_bytes());
+    feed(b"|");
+    feed(module_name.as_bytes());
+    feed(b"|");
+    feed(sym_prefix.as_bytes());
+    feed(b"|");
+    feed(&func_id_offset.to_le_bytes());
+    feed(&[u8::from(optimize), optimize_level, u8::from(debug_info)]);
+    feed(b"|");
+    feed(source_bytes);
+    feed(b"|");
+    feed(stub_fingerprint.as_bytes());
+    format!("{h1:016x}{h2:016x}")
+}

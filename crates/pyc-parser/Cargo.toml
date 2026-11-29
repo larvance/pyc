@@ -1,0 +1,24 @@
+[package]
+name = "pyc-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+pyc-ast.workspace = true
+pyc-diagnostics.workspace = true
+pyc-lexer.workspace = true
+pyc-source.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "throughput"
+harness = false

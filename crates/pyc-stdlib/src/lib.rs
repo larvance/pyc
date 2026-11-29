@@ -1,0 +1,238 @@
+//! Phase 9 Core Standard Library (`pyc-stdlib`): pure-safe Rust implementations of essential
+//! Python standard library modules plus isolated FFI shims for `zlib` (`libz`) and `ctypes` (`libffi`).
+
+mod collections_mod;
+mod ctypes_ffi;
+mod data_mod;
+mod io_mod;
+mod iter_func_mod;
+mod os_mod;
+mod re_mod;
+mod sys_net_mod;
+mod zlib_ffi;
+
+use std::sync::Arc;
+
+use pyc_rt::heap::{NativeFnWrapper, NativePayload, PyObject, with_rt, with_rt_mut};
+use pyc_rt::hooks::{register_open_hook, register_stdlib_import_hook};
+use pyc_rt::ops;
+use pyc_rt::val::PyVal;
+
+/// Registers all `pyc-stdlib` hooks (`import` loader + builtin `open()`) into `pyc-rt`.
+pub fn init_stdlib() {
+    register_stdlib_import_hook(stdlib_import_hook);
+    register_open_hook(io_mod::builtin_open);
+}
+
+fn stdlib_import_hook(name: &str) -> Option<PyVal> {
+    match name {
+        "io" | "_io" => Some(io_mod::build_io_module(name)),
+        "os" | "posix" => Some(os_mod::build_os_module(name)),
+        "os.path" | "posixpath" => Some(os_mod::build_os_path_module(name)),
+        "pathlib" => Some(os_mod::build_pathlib_module()),
+        "shutil" => Some(os_mod::build_shutil_module()),
+        "tempfile" => Some(os_mod::build_tempfile_module()),
+        "collections" | "_collections" => Some(collections_mod::build_collections_module(name)),
+        "itertools" | "_itertools" => Some(iter_func_mod::build_itertools_module(name)),
+        "functools" | "_functools" => Some(iter_func_mod::build_functools_module(name)),
+        "operator" | "_operator" => Some(iter_func_mod::build_operator_module(name)),
+        "bisect" | "_bisect" => Some(iter_func_mod::build_bisect_module(name)),
+        "heapq" | "_heapq" => Some(iter_func_mod::build_heapq_module(name)),
+        "json" | "_json" => Some(data_mod::build_json_module(name)),
+        "struct" | "_struct" => Some(data_mod::build_struct_module(name)),
+        "base64" => Some(data_mod::build_base64_module()),
+        "hashlib" | "_hashlib" => Some(data_mod::build_hashlib_module(name)),
+        "random" | "_random" => Some(data_mod::build_random_module(name)),
+        "csv" => Some(data_mod::build_csv_module()),
+        "string" => Some(data_mod::build_string_module()),
+        "copy" => Some(data_mod::build_copy_module()),
+        "fractions" => Some(data_mod::build_fractions_module()),
+        "enum" => Some(data_mod::build_enum_module()),
+        "dataclasses" => Some(data_mod::build_dataclasses_module()),
+        "re" | "_sre" => Some(re_mod::build_re_module(name)),
+        "socket" | "_socket" => Some(sys_net_mod::build_socket_module(name)),
+        "subprocess" => Some(sys_net_mod::build_subprocess_module()),
+        "errno" => Some(sys_net_mod::build_errno_module()),
+        "platform" => Some(sys_net_mod::build_platform_module()),
+        "argparse" => Some(sys_net_mod::build_argparse_module()),
+        "unittest" => Some(sys_net_mod::build_unittest_module()),
+        "zlib" => Some(zlib_ffi::build_zlib_module()),
+        "ctypes" | "_ctypes" => Some(ctypes_ffi::build_ctypes_module(name)),
+        _ => None,
+    }
+}
+
+// =========================================================================
+// Shared Ergonomic Builders for Stdlib Modules
+// =========================================================================
+
+pub(crate) fn make_fn<F>(name: &str, f: F) -> PyVal
+where
+    F: Fn(&[PyVal], &[(String, PyVal)]) -> PyVal + Send + Sync + 'static,
+{
+    with_rt_mut(|rt| {
+        rt.alloc(PyObject::NativeFn {
+            name: name.to_owned(),
+            func: NativeFnWrapper(Arc::new(f)),
+        })
+    })
+}
+
+pub(crate) fn make_module(name: &str, mut attrs: Vec<(String, PyVal)>) -> PyVal {
+    with_rt_mut(|rt| {
+        let name_val = rt.make_str(name);
+        if !attrs.iter().any(|(k, _)| k == "__name__") {
+            attrs.insert(0, ("__name__".to_owned(), name_val));
+        }
+        rt.alloc(PyObject::Module {
+            name: name.to_owned(),
+            attrs,
+        })
+    })
+}
+
+pub(crate) fn make_native_obj(type_name: &str, attrs: Vec<(String, PyVal)>) -> PyVal {
+    with_rt_mut(|rt| {
+        rt.alloc(PyObject::NativeObj {
+            type_name: type_name.to_owned(),
+            attrs,
+            payload: NativePayload(Arc::new(())),
+        })
+    })
+}
+
+pub(crate) fn make_native_obj_with<T: Send + Sync + 'static>(
+    type_name: &str,
+    attrs: Vec<(String, PyVal)>,
+    payload: T,
+) -> PyVal {
+    with_rt_mut(|rt| {
+        rt.alloc(PyObject::NativeObj {
+            type_name: type_name.to_owned(),
+            attrs,
+            payload: NativePayload(Arc::new(payload)),
+        })
+    })
+}
+
+pub(crate) fn extract_payload<T: Send + Sync + 'static>(v: PyVal) -> Option<Arc<T>> {
+    with_rt(|rt| {
+        let id = v.as_obj()?;
+        match rt.get(id) {
+            Some(PyObject::NativeObj { payload, .. }) => {
+                Arc::clone(&payload.0).downcast::<T>().ok()
+            }
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn py_str_val(s: impl Into<String>) -> PyVal {
+    with_rt_mut(|rt| rt.make_str(s))
+}
+
+pub(crate) fn py_bytes_val(b: Vec<u8>) -> PyVal {
+    with_rt_mut(|rt| rt.alloc(PyObject::Bytes(b)))
+}
+
+pub(crate) fn py_int_val(n: i64) -> PyVal {
+    with_rt_mut(|rt| rt.make_int(n))
+}
+
+pub(crate) fn py_list_val(xs: Vec<PyVal>) -> PyVal {
+    with_rt_mut(|rt| rt.make_list(xs))
+}
+
+pub(crate) fn py_tuple_val(xs: Vec<PyVal>) -> PyVal {
+    with_rt_mut(|rt| rt.alloc(PyObject::Tuple(xs)))
+}
+
+pub(crate) fn py_dict_val(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
+    with_rt_mut(|rt| rt.alloc(PyObject::Dict(pairs)))
+}
+
+pub(crate) fn raise_exc(kind: &str, msg: impl Into<String>) -> PyVal {
+    with_rt_mut(|rt| rt.raise_msg(kind, msg))
+}
+
+pub(crate) fn as_str_exact(v: PyVal) -> Option<String> {
+    with_rt(|rt| {
+        v.as_obj().and_then(|id| match rt.get(id) {
+            Some(PyObject::Str(s)) => Some(s.clone()),
+            _ => None,
+        })
+    })
+}
+
+pub(crate) fn as_bytes_exact(v: PyVal) -> Option<Vec<u8>> {
+    with_rt(|rt| {
+        v.as_obj().and_then(|id| match rt.get(id) {
+            Some(PyObject::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        })
+    })
+}
+
+pub(crate) fn as_i64(v: PyVal) -> Option<i64> {
+    with_rt(|rt| rt.as_i64(v))
+}
+
+pub(crate) fn as_f64(v: PyVal) -> Option<f64> {
+    with_rt(|rt| rt.as_f64(v))
+}
+
+pub(crate) fn kw_get(kw: &[(String, PyVal)], name: &str) -> Option<PyVal> {
+    kw.iter().find(|(k, _)| k == name).map(|(_, v)| *v)
+}
+
+#[inline]
+pub(crate) fn pin(v: PyVal) -> PyVal {
+    pyc_rt::heap::inc_ref(v);
+    v
+}
+
+pub(crate) fn py_io_err(err: &std::io::Error) -> PyVal {
+    let kind = match err.kind() {
+        std::io::ErrorKind::NotFound => "FileNotFoundError",
+        std::io::ErrorKind::PermissionDenied => "PermissionError",
+        std::io::ErrorKind::IsADirectory => "IsADirectoryError",
+        std::io::ErrorKind::TimedOut => "TimeoutError",
+        std::io::ErrorKind::BrokenPipe => "BrokenPipeError",
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted => "ConnectionError",
+        _ => "OSError",
+    };
+    raise_exc(kind, err.to_string())
+}
+
+pub(crate) fn make_iter_obj<F>(name: &str, next_fn: F) -> PyVal
+where
+    F: Fn() -> PyVal + Send + Sync + 'static,
+{
+    let next_val = make_fn("__next__", move |_, _| next_fn());
+    let obj_holder: Arc<std::sync::Mutex<Option<PyVal>>> = Arc::new(std::sync::Mutex::new(None));
+    let holder_c = Arc::clone(&obj_holder);
+    let iter_val = make_fn("__iter__", move |_, _| {
+        holder_c
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(PyVal::NONE)
+    });
+    let obj = make_native_obj(
+        name,
+        vec![
+            ("__iter__".to_owned(), iter_val),
+            ("__next__".to_owned(), next_val),
+        ],
+    );
+    if let Ok(mut g) = obj_holder.lock() {
+        *g = Some(obj);
+    }
+    obj
+}
+
+pub(crate) fn collect_seq(v: PyVal) -> Vec<PyVal> {
+    ops::collect_iterable(v)
+}

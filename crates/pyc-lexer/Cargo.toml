@@ -1,0 +1,20 @@
+[package]
+name = "pyc-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+pyc-ast.workspace = true
+pyc-diagnostics.workspace = true
+pyc-source.workspace = true
+unicode-ident.workspace = true
+unicode-normalization.workspace = true
+unicode_names2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

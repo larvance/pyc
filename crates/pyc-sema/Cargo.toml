@@ -1,0 +1,17 @@
+[package]
+name = "pyc-sema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-ast.workspace = true
+pyc-diagnostics.workspace = true
+pyc-source.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+pyc-parser.workspace = true

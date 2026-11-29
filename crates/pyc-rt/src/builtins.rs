@@ -1,0 +1,2924 @@
+//! Python built-in functions, built-in types, exception hierarchy, container methods,
+//! and built-in standard library modules (`math`, `sys`, `time`, `functools`).
+
+use std::cmp::Ordering;
+use std::io::Write;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use num_bigint::BigInt;
+use num_traits::{Num, Signed, Zero};
+
+use crate::coro;
+use crate::fmt;
+use crate::gc;
+use crate::heap::{
+    BuiltinId, BuiltinMethodKind, BuiltinType, NativeFnWrapper, NativePayload, PyClass, PyIter,
+    PyObject, current_tid, dec_ref, dec_ref_many, has_active_temp_frame, push_temp_root, with_rt,
+    with_rt_mut,
+};
+use crate::object_model;
+use crate::ops;
+use crate::threading;
+use crate::val::PyVal;
+
+/// Initializes all built-in functions, type classes, and exception hierarchy in [`RuntimeState`].
+pub fn init_builtins() {
+    with_rt_mut(|rt| {
+        if rt.initialized {
+            return;
+        }
+
+        // 1. Built-in type classes (allocated while `initialized == false`, making them immortal).
+        let obj_new = rt.alloc(PyObject::BuiltinFn(BuiltinId::ObjectNew));
+        let obj_cls = rt.alloc(PyObject::Class(PyClass {
+            name: "object".to_owned(),
+            qualname: "object".to_owned(),
+            doc: None,
+            bases: Vec::new(),
+            mro: Vec::new(),
+            metaclass: PyVal::NONE,
+            slots: None,
+            has_dict: false,
+            attrs: vec![("__new__".to_owned(), obj_new)],
+            builtin_type: Some(BuiltinType::Object),
+            is_exception: false,
+        }));
+        if let Some(oid) = obj_cls.as_obj()
+            && let Some(PyObject::Class(c)) = rt.get_mut(oid)
+        {
+            c.mro = vec![obj_cls];
+        }
+        rt.type_classes.insert(BuiltinType::Object, obj_cls);
+        rt.builtins.insert("object".to_owned(), obj_cls);
+
+        let type_new = rt.alloc(PyObject::BuiltinFn(BuiltinId::TypeNew));
+        let type_call = rt.alloc(PyObject::BuiltinFn(BuiltinId::TypeCall));
+        let type_cls = rt.alloc(PyObject::Class(PyClass {
+            name: "type".to_owned(),
+            qualname: "type".to_owned(),
+            doc: None,
+            bases: vec![obj_cls],
+            mro: Vec::new(),
+            metaclass: PyVal::NONE,
+            slots: None,
+            has_dict: false,
+            attrs: vec![
+                ("__new__".to_owned(), type_new),
+                ("__call__".to_owned(), type_call),
+            ],
+            builtin_type: Some(BuiltinType::Type),
+            is_exception: false,
+        }));
+        if let Some(tid) = type_cls.as_obj()
+            && let Some(PyObject::Class(c)) = rt.get_mut(tid)
+        {
+            c.mro = vec![type_cls, obj_cls];
+            c.metaclass = type_cls;
+        }
+        if let Some(oid) = obj_cls.as_obj()
+            && let Some(PyObject::Class(c)) = rt.get_mut(oid)
+        {
+            c.metaclass = type_cls;
+        }
+        rt.type_classes.insert(BuiltinType::Type, type_cls);
+        rt.builtins.insert("type".to_owned(), type_cls);
+
+        let mut reg_type = |name: &str, bt: BuiltinType, base: PyVal| -> PyVal {
+            let mut mro = Vec::new();
+            let base_mro = rt.class_mro(base);
+            let cls = rt.alloc(PyObject::Class(PyClass {
+                name: name.to_owned(),
+                qualname: name.to_owned(),
+                doc: None,
+                bases: vec![base],
+                mro: Vec::new(),
+                metaclass: type_cls,
+                slots: None,
+                has_dict: false,
+                attrs: Vec::new(),
+                builtin_type: Some(bt),
+                is_exception: false,
+            }));
+            mro.push(cls);
+            mro.extend(base_mro);
+            if let Some(cid) = cls.as_obj()
+                && let Some(PyObject::Class(c)) = rt.get_mut(cid)
+            {
+                c.mro = mro;
+            }
+            rt.type_classes.insert(bt, cls);
+            rt.builtins.insert(name.to_owned(), cls);
+            cls
+        };
+
+        let int_cls = reg_type("int", BuiltinType::Int, obj_cls);
+        let _ = reg_type("bool", BuiltinType::Bool, int_cls);
+        let _ = reg_type("float", BuiltinType::Float, obj_cls);
+        let _ = reg_type("complex", BuiltinType::Complex, obj_cls);
+        let _ = reg_type("str", BuiltinType::Str, obj_cls);
+        let _ = reg_type("bytes", BuiltinType::Bytes, obj_cls);
+        let _ = reg_type("list", BuiltinType::List, obj_cls);
+        let _ = reg_type("tuple", BuiltinType::Tuple, obj_cls);
+        let _ = reg_type("dict", BuiltinType::Dict, obj_cls);
+        let _ = reg_type("set", BuiltinType::Set, obj_cls);
+        let _ = reg_type("range", BuiltinType::Range, obj_cls);
+        let _ = reg_type("slice", BuiltinType::Slice, obj_cls);
+        let _ = reg_type("property", BuiltinType::Property, obj_cls);
+        let _ = reg_type("classmethod", BuiltinType::ClassMethod, obj_cls);
+        let _ = reg_type("staticmethod", BuiltinType::StaticMethod, obj_cls);
+        let _ = reg_type("super", BuiltinType::Super, obj_cls);
+
+        let mut reg_internal_type = |name: &str, bt: BuiltinType| {
+            let cls = rt.alloc(PyObject::Class(PyClass {
+                name: name.to_owned(),
+                qualname: name.to_owned(),
+                doc: None,
+                bases: vec![obj_cls],
+                mro: Vec::new(),
+                metaclass: type_cls,
+                slots: None,
+                has_dict: false,
+                attrs: Vec::new(),
+                builtin_type: Some(bt),
+                is_exception: false,
+            }));
+            if let Some(cid) = cls.as_obj()
+                && let Some(PyObject::Class(c)) = rt.get_mut(cid)
+            {
+                c.mro = vec![cls, obj_cls];
+            }
+            rt.type_classes.insert(bt, cls);
+        };
+        reg_internal_type("NoneType", BuiltinType::NoneType);
+        reg_internal_type("function", BuiltinType::Function);
+        reg_internal_type("module", BuiltinType::Module);
+        reg_internal_type("weakref", BuiltinType::WeakRef);
+        reg_internal_type("Thread", BuiltinType::Thread);
+        reg_internal_type("lock", BuiltinType::Lock);
+        reg_internal_type("Event", BuiltinType::Event);
+        reg_internal_type("Queue", BuiltinType::Queue);
+        reg_internal_type("NotImplementedType", BuiltinType::NotImplementedType);
+        reg_internal_type("code", BuiltinType::Code);
+        reg_internal_type("generator", BuiltinType::Generator);
+        reg_internal_type("coroutine", BuiltinType::Coroutine);
+        reg_internal_type("async_generator", BuiltinType::AsyncGenerator);
+        reg_internal_type("ContextVar", BuiltinType::ContextVar);
+        reg_internal_type("Context", BuiltinType::Context);
+        reg_internal_type("Token", BuiltinType::Token);
+        reg_internal_type("Task", BuiltinType::Task);
+
+        // 2. Standard Python exception hierarchy.
+        let mut reg_exc = |name: &str, base: PyVal| -> PyVal {
+            let base_mro = rt.class_mro(base);
+            let cls = rt.alloc(PyObject::Class(PyClass {
+                name: name.to_owned(),
+                qualname: name.to_owned(),
+                doc: None,
+                bases: vec![base],
+                mro: Vec::new(),
+                metaclass: type_cls,
+                slots: None,
+                has_dict: true,
+                attrs: Vec::new(),
+                builtin_type: Some(BuiltinType::Exception),
+                is_exception: true,
+            }));
+            let mut mro = vec![cls];
+            mro.extend(base_mro);
+            if let Some(cid) = cls.as_obj()
+                && let Some(PyObject::Class(c)) = rt.get_mut(cid)
+            {
+                c.mro = mro;
+            }
+            rt.exc_classes.insert(name.to_owned(), cls);
+            rt.builtins.insert(name.to_owned(), cls);
+            cls
+        };
+
+        let base_exc = reg_exc("BaseException", obj_cls);
+        let _ = reg_exc("GeneratorExit", base_exc);
+        let exc = reg_exc("Exception", base_exc);
+        let base_exc_group = reg_exc("BaseExceptionGroup", base_exc);
+        let arith = reg_exc("ArithmeticError", exc);
+        let _ = reg_exc("ZeroDivisionError", arith);
+        let _ = reg_exc("OverflowError", arith);
+        let lookup = reg_exc("LookupError", exc);
+        let _ = reg_exc("IndexError", lookup);
+        let _ = reg_exc("KeyError", lookup);
+        let _ = reg_exc("ValueError", exc);
+        let _ = reg_exc("TypeError", exc);
+        let _ = reg_exc("AttributeError", exc);
+        let _ = reg_exc("NameError", exc);
+        let _ = reg_exc("UnboundLocalError", exc);
+        let _ = reg_exc("RuntimeError", exc);
+        let _ = reg_exc("NotImplementedError", exc);
+        let _ = reg_exc("AssertionError", exc);
+        let _ = reg_exc("StopIteration", exc);
+        let _ = reg_exc("StopAsyncIteration", exc);
+        let _ = reg_exc("ImportError", exc);
+        let _ = reg_exc("ModuleNotFoundError", exc);
+        let os_err = reg_exc("OSError", exc);
+        let _ = reg_exc("FileNotFoundError", os_err);
+        let _ = reg_exc("PermissionError", os_err);
+        let _ = reg_exc("IsADirectoryError", os_err);
+        let _ = reg_exc("TimeoutError", os_err);
+        let _ = reg_exc("ConnectionError", os_err);
+        let _ = reg_exc("BrokenPipeError", os_err);
+        let _ = reg_exc("SyntaxError", exc);
+        let _ = reg_exc("RecursionError", exc);
+        let _ = reg_exc("MemoryError", exc);
+        let _ = reg_exc("EOFError", exc);
+        let unicode_err = reg_exc("UnicodeError", exc);
+        let _ = reg_exc("UnicodeDecodeError", unicode_err);
+        let _ = reg_exc("UnicodeEncodeError", unicode_err);
+        let _ = reg_exc("SystemExit", base_exc);
+        let _ = reg_exc("KeyboardInterrupt", base_exc);
+        let warning_cls = reg_exc("Warning", exc);
+        let _ = reg_exc("DeprecationWarning", warning_cls);
+
+        // `ExceptionGroup` inherits from `(BaseExceptionGroup, Exception)` per PEP 654!
+        let exc_group = rt.alloc(PyObject::Class(PyClass {
+            name: "ExceptionGroup".to_owned(),
+            qualname: "ExceptionGroup".to_owned(),
+            doc: None,
+            bases: vec![base_exc_group, exc],
+            mro: Vec::new(),
+            metaclass: type_cls,
+            slots: None,
+            has_dict: true,
+            attrs: Vec::new(),
+            builtin_type: Some(BuiltinType::Exception),
+            is_exception: true,
+        }));
+        if let Some(cid) = exc_group.as_obj()
+            && let Some(PyObject::Class(c)) = rt.get_mut(cid)
+        {
+            c.mro = vec![exc_group, base_exc_group, exc, base_exc, obj_cls];
+        }
+        rt.exc_classes.insert("ExceptionGroup".to_owned(), exc_group);
+        rt.builtins.insert("ExceptionGroup".to_owned(), exc_group);
+
+        // 3. Built-in functions.
+        let funcs: &[(&str, BuiltinId)] = &[
+            ("print", BuiltinId::Print),
+            ("len", BuiltinId::Len),
+            ("abs", BuiltinId::Abs),
+            ("min", BuiltinId::Min),
+            ("max", BuiltinId::Max),
+            ("sum", BuiltinId::Sum),
+            ("chr", BuiltinId::Chr),
+            ("ord", BuiltinId::Ord),
+            ("repr", BuiltinId::Repr),
+            ("ascii", BuiltinId::Ascii),
+            ("isinstance", BuiltinId::IsInstance),
+            ("issubclass", BuiltinId::IsSubclass),
+            ("enumerate", BuiltinId::Enumerate),
+            ("zip", BuiltinId::Zip),
+            ("sorted", BuiltinId::Sorted),
+            ("reversed", BuiltinId::Reversed),
+            ("any", BuiltinId::Any),
+            ("all", BuiltinId::All),
+            ("map", BuiltinId::Map),
+            ("filter", BuiltinId::Filter),
+            ("pow", BuiltinId::Pow),
+            ("divmod", BuiltinId::DivMod),
+            ("round", BuiltinId::Round),
+            ("hex", BuiltinId::Hex),
+            ("bin", BuiltinId::Bin),
+            ("oct", BuiltinId::Oct),
+            ("hash", BuiltinId::Hash),
+            ("id", BuiltinId::Id),
+            ("getattr", BuiltinId::GetAttr),
+            ("setattr", BuiltinId::SetAttr),
+            ("delattr", BuiltinId::DelAttr),
+            ("hasattr", BuiltinId::HasAttr),
+            ("callable", BuiltinId::Callable),
+            ("iter", BuiltinId::Iter),
+            ("next", BuiltinId::Next),
+            ("vars", BuiltinId::Vars),
+            ("dir", BuiltinId::Dir),
+            ("format", BuiltinId::Format),
+            ("eval", BuiltinId::Eval),
+            ("exec", BuiltinId::Exec),
+            ("compile", BuiltinId::Compile),
+            ("globals", BuiltinId::Globals),
+            ("locals", BuiltinId::Locals),
+            ("open", BuiltinId::Open),
+            ("__import__", BuiltinId::BuiltinImport),
+            ("memoryview", BuiltinId::MemoryView),
+        ];
+        for &(name, id) in funcs {
+            let v = rt.alloc(PyObject::BuiltinFn(id));
+            rt.builtins.insert(name.to_owned(), v);
+        }
+
+        // Standard module singletons & constants.
+        let not_impl = rt.alloc(PyObject::NotImplemented);
+        rt.not_implemented = not_impl;
+        rt.builtins.insert("NotImplemented".to_owned(), not_impl);
+        rt.builtins.insert("True".to_owned(), PyVal::TRUE);
+        rt.builtins.insert("False".to_owned(), PyVal::FALSE);
+        rt.builtins.insert("None".to_owned(), PyVal::NONE);
+        let debug_val = PyVal::from_bool(rt.optimize == 0);
+        rt.builtins.insert("__debug__".to_owned(), debug_val);
+        let main_name = rt.make_str("__main__");
+        rt.globals.insert("__name__".to_owned(), main_name);
+        rt.initialized = true;
+    });
+}
+
+/// Imports any module through the full Phase 9 resolver (`sys.modules`, AOT, stdlib, JIT, C-API).
+pub fn import_module(name: &str) -> PyVal {
+    crate::hooks::import_module_full(name)
+}
+
+/// Imports a built-in core module hosted inside `pyc-rt`.
+pub fn try_import_core_module(name: &str) -> Option<PyVal> {
+    with_rt_mut(|rt| {
+        if let Some(&cached) = rt.modules.get(name) {
+            return Some(cached);
+        }
+        let m = match name {
+            "math" => {
+                let attrs = vec![
+                    ("pi".to_owned(), PyVal::from_float(std::f64::consts::PI)),
+                    ("e".to_owned(), PyVal::from_float(std::f64::consts::E)),
+                    ("tau".to_owned(), PyVal::from_float(std::f64::consts::TAU)),
+                    ("inf".to_owned(), PyVal::from_float(f64::INFINITY)),
+                    ("nan".to_owned(), PyVal::from_float(f64::NAN)),
+                    ("sqrt".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathSqrt))),
+                    ("sin".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathSin))),
+                    ("cos".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathCos))),
+                    ("tan".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathTan))),
+                    ("floor".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFloor))),
+                    ("ceil".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathCeil))),
+                    ("fabs".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFabs))),
+                    ("log".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog))),
+                    ("log2".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog2))),
+                    ("log10".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathLog10))),
+                    ("exp".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathExp))),
+                    ("pow".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathPow))),
+                    ("gcd".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathGcd))),
+                    ("factorial".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFactorial))),
+                    ("isnan".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsNan))),
+                    ("isinf".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsInf))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "math".to_owned(),
+                    attrs,
+                })
+            }
+            "sys" => {
+                let maxsize = rt.make_int(i64::MAX);
+                let plat = rt.make_str(std::env::consts::OS);
+                let argv_items: Vec<PyVal> = rt
+                    .sys_argv
+                    .clone()
+                    .into_iter()
+                    .map(|s| rt.make_str(s))
+                    .collect();
+                let argv = rt.make_list(argv_items);
+                let path_items: Vec<PyVal> = rt
+                    .sys_path
+                    .clone()
+                    .into_iter()
+                    .map(|s| rt.make_str(s))
+                    .collect();
+                let path = rt.make_list(path_items);
+                let ver = rt.make_str("3.14.0 (pyc)");
+                let vinfo = {
+                    let a = rt.make_int(3);
+                    let b = rt.make_int(14);
+                    let c = rt.make_int(0);
+                    let d = rt.make_str("final");
+                    let e = rt.make_int(0);
+                    rt.alloc(PyObject::Tuple(vec![a, b, c, d, e]))
+                };
+                let byteorder = rt.make_str(if cfg!(target_endian = "little") {
+                    "little"
+                } else {
+                    "big"
+                });
+                let prefix = rt.make_str(rt.prefix.clone());
+                let base_prefix = rt.make_str(rt.base_prefix.clone());
+                let exec_str = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let executable = rt.make_str(exec_str);
+                let flags_obj = {
+                    let opt = rt.make_int(i64::from(rt.optimize));
+                    let iso = rt.make_int(i64::from(rt.isolated));
+                    let zero = rt.make_int(0);
+                    let one = rt.make_int(1);
+                    rt.alloc(PyObject::NativeObj {
+                        type_name: "sys.flags".to_owned(),
+                        attrs: vec![
+                            ("debug".to_owned(), zero),
+                            ("inspect".to_owned(), zero),
+                            ("interactive".to_owned(), zero),
+                            ("optimize".to_owned(), opt),
+                            ("dont_write_bytecode".to_owned(), zero),
+                            ("no_user_site".to_owned(), iso),
+                            ("no_site".to_owned(), zero),
+                            ("ignore_environment".to_owned(), iso),
+                            ("verbose".to_owned(), zero),
+                            ("bytes_warning".to_owned(), zero),
+                            ("quiet".to_owned(), zero),
+                            ("hash_randomization".to_owned(), one),
+                            ("isolated".to_owned(), iso),
+                            ("dev_mode".to_owned(), PyVal::FALSE),
+                            ("utf8_mode".to_owned(), one),
+                            ("safe_path".to_owned(), PyVal::from_bool(rt.isolated)),
+                        ],
+                        payload: NativePayload(Arc::new(())),
+                    })
+                };
+                let exit_fn = rt.alloc(PyObject::NativeFn {
+                    name: "exit".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|args, _| {
+                        with_rt_mut(|rt| {
+                            let cls = rt
+                                .exc_classes
+                                .get("SystemExit")
+                                .copied()
+                                .unwrap_or(PyVal::NONE);
+                            let exc = rt.alloc(PyObject::Exception(crate::heap::PyException {
+                                class: cls,
+                                type_name: "SystemExit".to_owned(),
+                                args: args.to_vec(),
+                                exceptions: None,
+                            }));
+                            rt.inc_ref_val(exc);
+                            crate::heap::set_thread_exc(Some(exc));
+                            PyVal::NONE
+                        })
+                    })),
+                });
+                let stdout_write = rt.alloc(PyObject::NativeFn {
+                    name: "write".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|args, _| {
+                        let s = args.first().map(|v| fmt::py_str(*v)).unwrap_or_default();
+                        let len = s.chars().count();
+                        let unbuf = with_rt(|rt| rt.unbuffered);
+                        let mut out = std::io::stdout().lock();
+                        let _ = out.write_all(s.as_bytes());
+                        if unbuf {
+                            let _ = out.flush();
+                        }
+                        with_rt_mut(|rt| rt.make_int(i64::try_from(len).unwrap_or(i64::MAX)))
+                    })),
+                });
+                let stdout_flush = rt.alloc(PyObject::NativeFn {
+                    name: "flush".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|_, _| {
+                        let _ = std::io::stdout().flush();
+                        PyVal::NONE
+                    })),
+                });
+                let utf8 = rt.make_str("utf-8");
+                let stdout_obj = rt.alloc(PyObject::NativeObj {
+                    type_name: "TextIOWrapper".to_owned(),
+                    attrs: vec![
+                        ("write".to_owned(), stdout_write),
+                        ("flush".to_owned(), stdout_flush),
+                        ("encoding".to_owned(), utf8),
+                    ],
+                    payload: NativePayload(Arc::new(())),
+                });
+                let stderr_write = rt.alloc(PyObject::NativeFn {
+                    name: "write".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|args, _| {
+                        let s = args.first().map(|v| fmt::py_str(*v)).unwrap_or_default();
+                        let len = s.chars().count();
+                        let unbuf = with_rt(|rt| rt.unbuffered);
+                        let mut err = std::io::stderr().lock();
+                        let _ = err.write_all(s.as_bytes());
+                        if unbuf {
+                            let _ = err.flush();
+                        }
+                        with_rt_mut(|rt| rt.make_int(i64::try_from(len).unwrap_or(i64::MAX)))
+                    })),
+                });
+                let stderr_flush = rt.alloc(PyObject::NativeFn {
+                    name: "flush".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|_, _| {
+                        let _ = std::io::stderr().flush();
+                        PyVal::NONE
+                    })),
+                });
+                let stderr_obj = rt.alloc(PyObject::NativeObj {
+                    type_name: "TextIOWrapper".to_owned(),
+                    attrs: vec![
+                        ("write".to_owned(), stderr_write),
+                        ("flush".to_owned(), stderr_flush),
+                        ("encoding".to_owned(), utf8),
+                    ],
+                    payload: NativePayload(Arc::new(())),
+                });
+                let mod_pairs: Vec<(PyVal, PyVal)> = rt
+                    .modules
+                    .clone()
+                    .into_iter()
+                    .map(|(k, v)| (rt.make_str(k), v))
+                    .collect();
+                let modules_dict = rt.alloc(PyObject::Dict(mod_pairs));
+                let mut attrs = vec![
+                    ("maxsize".to_owned(), maxsize),
+                    ("platform".to_owned(), plat),
+                    ("argv".to_owned(), argv),
+                    ("path".to_owned(), path),
+                    ("version".to_owned(), ver),
+                    ("version_info".to_owned(), vinfo),
+                    ("byteorder".to_owned(), byteorder),
+                    ("prefix".to_owned(), prefix),
+                    ("base_prefix".to_owned(), base_prefix),
+                    ("executable".to_owned(), executable),
+                    ("flags".to_owned(), flags_obj),
+                    ("exit".to_owned(), exit_fn),
+                    ("stdout".to_owned(), stdout_obj),
+                    ("stderr".to_owned(), stderr_obj),
+                    ("modules".to_owned(), modules_dict),
+                ];
+                if rt.frozen {
+                    attrs.push(("frozen".to_owned(), PyVal::TRUE));
+                }
+                rt.alloc(PyObject::Module {
+                    name: "sys".to_owned(),
+                    attrs,
+                })
+            }
+            "time" => {
+                let attrs = vec![
+                    ("perf_counter".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::TimePerfCounter))),
+                    ("time".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::TimeTime))),
+                    ("sleep".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::TimeSleep))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "time".to_owned(),
+                    attrs,
+                })
+            }
+            "functools" => {
+                let attrs = vec![(
+                    "reduce".to_owned(),
+                    rt.alloc(PyObject::BuiltinFn(BuiltinId::FunctoolsReduce)),
+                )];
+                rt.alloc(PyObject::Module {
+                    name: "functools".to_owned(),
+                    attrs,
+                })
+            }
+            "gc" => {
+                let attrs = vec![
+                    ("collect".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcCollect))),
+                    ("enable".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcEnable))),
+                    ("disable".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcDisable))),
+                    ("isenabled".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcIsEnabled))),
+                    ("get_count".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcGetCount))),
+                    ("get_stats".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::GcGetStats))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "gc".to_owned(),
+                    attrs,
+                })
+            }
+            "weakref" => {
+                let attrs = vec![(
+                    "ref".to_owned(),
+                    rt.alloc(PyObject::BuiltinFn(BuiltinId::WeakRefNew)),
+                )];
+                rt.alloc(PyObject::Module {
+                    name: "weakref".to_owned(),
+                    attrs,
+                })
+            }
+            "threading" => {
+                let attrs = vec![
+                    ("Thread".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingThread))),
+                    ("Lock".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock))),
+                    ("RLock".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingRLock))),
+                    ("Event".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingEvent))),
+                    ("get_ident".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingCurrentIdent))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "threading".to_owned(),
+                    attrs,
+                })
+            }
+            "_thread" => {
+                let attrs = vec![
+                    ("allocate_lock".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock))),
+                    ("get_ident".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingCurrentIdent))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "_thread".to_owned(),
+                    attrs,
+                })
+            }
+            "queue" => {
+                let attrs = vec![(
+                    "Queue".to_owned(),
+                    rt.alloc(PyObject::BuiltinFn(BuiltinId::QueueNew)),
+                )];
+                rt.alloc(PyObject::Module {
+                    name: "queue".to_owned(),
+                    attrs,
+                })
+            }
+            "asyncio" => {
+                let attrs = vec![
+                    ("run".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioRun))),
+                    ("sleep".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioSleep))),
+                    ("gather".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioGather))),
+                    ("create_task".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::AsyncioCreateTask))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "asyncio".to_owned(),
+                    attrs,
+                })
+            }
+            "contextvars" => {
+                let attrs = vec![
+                    ("ContextVar".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ContextVarNew))),
+                    ("Context".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::ContextNew))),
+                    ("copy_context".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::CopyContext))),
+                ];
+                rt.alloc(PyObject::Module {
+                    name: "contextvars".to_owned(),
+                    attrs,
+                })
+            }
+            "builtins" => {
+                let attrs: Vec<(String, PyVal)> =
+                    rt.builtins.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                rt.alloc(PyObject::Module {
+                    name: "builtins".to_owned(),
+                    attrs,
+                })
+            }
+            "pyc_bundle" => {
+                let list_assets = rt.alloc(PyObject::NativeFn {
+                    name: "list_assets".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|_, _| {
+                        with_rt_mut(|rt| {
+                            let mut names: Vec<String> =
+                                rt.bundled_assets.keys().cloned().collect();
+                            names.sort();
+                            let vals: Vec<PyVal> =
+                                names.into_iter().map(|n| rt.make_str(n)).collect();
+                            rt.make_list(vals)
+                        })
+                    })),
+                });
+                let has_asset = rt.alloc(PyObject::NativeFn {
+                    name: "has_asset".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|args, _| {
+                        let key = args.first().map(|v| fmt::py_str(*v)).unwrap_or_default();
+                        let found = with_rt(|rt| rt.bundled_assets.contains_key(&key));
+                        PyVal::from_bool(found)
+                    })),
+                });
+                let read_bytes = rt.alloc(PyObject::NativeFn {
+                    name: "read_bytes".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|args, _| {
+                        let Some(&a0) = args.first() else {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg("TypeError", "read_bytes() requires asset name")
+                            });
+                        };
+                        let key = fmt::py_str(a0);
+                        with_rt_mut(|rt| match rt.bundled_assets.get(&key).cloned() {
+                            Some(data) => rt.alloc(PyObject::Bytes(data)),
+                            None => rt.raise_msg(
+                                "FileNotFoundError",
+                                format!("bundled asset not found: {key}"),
+                            ),
+                        })
+                    })),
+                });
+                let read_text = rt.alloc(PyObject::NativeFn {
+                    name: "read_text".to_owned(),
+                    func: NativeFnWrapper(Arc::new(|args, _| {
+                        let Some(&a0) = args.first() else {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg("TypeError", "read_text() requires asset name")
+                            });
+                        };
+                        let key = fmt::py_str(a0);
+                        with_rt_mut(|rt| match rt.bundled_assets.get(&key).cloned() {
+                            Some(data) => match String::from_utf8(data) {
+                                Ok(s) => rt.make_str(s),
+                                Err(e) => rt.raise_msg(
+                                    "UnicodeDecodeError",
+                                    format!("asset '{key}' is not valid UTF-8: {e}"),
+                                ),
+                            },
+                            None => rt.raise_msg(
+                                "FileNotFoundError",
+                                format!("bundled asset not found: {key}"),
+                            ),
+                        })
+                    })),
+                });
+                rt.alloc(PyObject::Module {
+                    name: "pyc_bundle".to_owned(),
+                    attrs: vec![
+                        ("list_assets".to_owned(), list_assets),
+                        ("has_asset".to_owned(), has_asset),
+                        ("read_bytes".to_owned(), read_bytes),
+                        ("read_text".to_owned(), read_text),
+                    ],
+                })
+            }
+            _ => return None,
+        };
+        rt.inc_ref_val(m);
+        rt.modules.insert(name.to_owned(), m);
+        Some(m)
+    })
+}
+
+/// Calls a built-in type constructor (`int`, `float`, `str`, `bool`, `list`, `tuple`, `dict`, `set`, `range`, `type`, ...).
+pub fn call_builtin_type(bt: BuiltinType, args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
+    match bt {
+        BuiltinType::Int => call_builtin(BuiltinId::Int, args, kw),
+        BuiltinType::Float => call_builtin(BuiltinId::Float, args, kw),
+        BuiltinType::Str => call_builtin(BuiltinId::Str, args, kw),
+        BuiltinType::Bool => call_builtin(BuiltinId::Bool, args, kw),
+        BuiltinType::List => call_builtin(BuiltinId::List, args, kw),
+        BuiltinType::Tuple => call_builtin(BuiltinId::Tuple, args, kw),
+        BuiltinType::Dict => call_builtin(BuiltinId::Dict, args, kw),
+        BuiltinType::Set => call_builtin(BuiltinId::Set, args, kw),
+        BuiltinType::Bytes => call_builtin(BuiltinId::Bytes, args, kw),
+        BuiltinType::Complex => call_builtin(BuiltinId::Complex, args, kw),
+        BuiltinType::Range => call_builtin(BuiltinId::Range, args, kw),
+        BuiltinType::Type => call_builtin(BuiltinId::Type, args, kw),
+        BuiltinType::Property => call_builtin(BuiltinId::Property, args, kw),
+        BuiltinType::ClassMethod => call_builtin(BuiltinId::ClassMethod, args, kw),
+        BuiltinType::StaticMethod => call_builtin(BuiltinId::StaticMethod, args, kw),
+        BuiltinType::Super => call_builtin(BuiltinId::Super, args, kw),
+        BuiltinType::Slice => {
+            let (s, e, st) = match args.len() {
+                1 => (None, with_rt(|rt| rt.as_i64(args[0])), None),
+                2 => (
+                    with_rt(|rt| rt.as_i64(args[0])),
+                    with_rt(|rt| rt.as_i64(args[1])),
+                    None,
+                ),
+                3 => (
+                    with_rt(|rt| rt.as_i64(args[0])),
+                    with_rt(|rt| rt.as_i64(args[1])),
+                    with_rt(|rt| rt.as_i64(args[2])),
+                ),
+                _ => {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "slice expected 1 to 3 arguments")
+                    });
+                }
+            };
+            with_rt_mut(|rt| {
+                rt.alloc(PyObject::Slice {
+                    start: s,
+                    stop: e,
+                    step: st,
+                })
+            })
+        }
+        BuiltinType::Object => with_rt_mut(|rt| {
+            let cls = rt
+                .type_classes
+                .get(&BuiltinType::Object)
+                .copied()
+                .unwrap_or(PyVal::NONE);
+            rt.alloc(PyObject::Instance(crate::heap::PyInstance::new(cls)))
+        }),
+        _ => PyVal::NONE,
+    }
+}
+
+/// Dispatches all built-in Python functions.
+pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
+    match id {
+        BuiltinId::Print => {
+            let mut sep = " ".to_owned();
+            let mut end = "\n".to_owned();
+            let mut flush = false;
+            let mut file_obj: Option<PyVal> = None;
+            for (k, v) in kw {
+                if k == "sep" && !v.is_none() {
+                    sep = fmt::py_str(*v);
+                } else if k == "end" && !v.is_none() {
+                    end = fmt::py_str(*v);
+                } else if k == "flush" {
+                    flush = ops::py_truthy(*v);
+                } else if k == "file" && !v.is_none() {
+                    file_obj = Some(*v);
+                }
+            }
+            let mut out = String::new();
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&sep);
+                }
+                out.push_str(&fmt::py_str(arg));
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+            }
+            out.push_str(&end);
+            let unbuf = with_rt(|rt| rt.unbuffered);
+            if let Some(fobj) = file_obj {
+                let write_fn = ops::py_getattr(fobj, "write");
+                if !ops::has_exc() {
+                    let s_val = with_rt_mut(|rt| rt.make_str(out));
+                    let _ = ops::call_value(write_fn, &[s_val], &[]);
+                }
+                if (flush || unbuf) && !ops::has_exc() {
+                    let flush_fn = ops::py_getattr(fobj, "flush");
+                    if !ops::has_exc() {
+                        let _ = ops::call_value(flush_fn, &[], &[]);
+                    }
+                }
+            } else {
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(out.as_bytes());
+                if flush || unbuf {
+                    let _ = stdout.flush();
+                }
+            }
+            PyVal::NONE
+        }
+        BuiltinId::Len => {
+            let Some(&v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "len() takes exactly one argument"));
+            };
+            match ops::py_len(v) {
+                Some(n) => with_rt_mut(|rt| rt.make_int(n)),
+                None if ops::has_exc() => PyVal::NONE,
+                None => with_rt_mut(|rt| rt.raise_msg("TypeError", "object has no len()")),
+            }
+        }
+        BuiltinId::Range => {
+            let (start, stop, step) = match args.len() {
+                1 => (0, with_rt(|rt| rt.as_i64(args[0])), Some(1)),
+                2 => (
+                    with_rt(|rt| rt.as_i64(args[0])).unwrap_or(0),
+                    with_rt(|rt| rt.as_i64(args[1])),
+                    Some(1),
+                ),
+                3 => (
+                    with_rt(|rt| rt.as_i64(args[0])).unwrap_or(0),
+                    with_rt(|rt| rt.as_i64(args[1])),
+                    with_rt(|rt| rt.as_i64(args[2])),
+                ),
+                _ => {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "range expected 1 to 3 arguments")
+                    });
+                }
+            };
+            let (Some(stop), Some(step)) = (stop, step) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "range() arguments must be ints"));
+            };
+            if step == 0 {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("ValueError", "range() arg 3 must not be zero")
+                });
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Range { start, stop, step }))
+        }
+        BuiltinId::Abs => {
+            let Some(&v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "abs() takes one argument"));
+            };
+            let dunder = with_rt(|rt| {
+                if let Some(oid) = v.as_obj()
+                    && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                {
+                    return rt.class_lookup(inst.class, "__abs__");
+                }
+                None
+            });
+            if let Some(m) = dunder {
+                return ops::call_value(m, &[v], &[]);
+            }
+            with_rt_mut(|rt| {
+                if let Some(f) = v.as_float() {
+                    return PyVal::from_float(f.abs());
+                }
+                if let Some(bi) = rt.as_bigint(v) {
+                    return rt.make_bigint(bi.abs());
+                }
+                if let Some(oid) = v.as_obj()
+                    && let Some(PyObject::Complex(r, i)) = rt.get(oid)
+                {
+                    return PyVal::from_float(r.hypot(*i));
+                }
+                rt.raise_msg("TypeError", "bad operand type for abs()")
+            })
+        }
+        BuiltinId::Min | BuiltinId::Max => {
+            let is_max = id == BuiltinId::Max;
+            let key_fn = kw.iter().find(|(k, _)| k == "key").map(|(_, v)| *v);
+            let default_v = kw.iter().find(|(k, _)| k == "default").map(|(_, v)| *v);
+            let items = if args.len() == 1 {
+                ops::collect_iterable(args[0])
+            } else {
+                args.to_vec()
+            };
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            if items.is_empty() {
+                if let Some(d) = default_v {
+                    return d;
+                }
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "arg is an empty sequence"));
+            }
+            let mut best = items[0];
+            let mut best_key = match key_fn {
+                Some(kf) if !kf.is_none() => ops::call_value(kf, &[best], &[]),
+                _ => best,
+            };
+            for &item in &items[1..] {
+                let k = match key_fn {
+                    Some(kf) if !kf.is_none() => ops::call_value(kf, &[item], &[]),
+                    _ => item,
+                };
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if let Some(ord) = ops::py_order(k, best_key) {
+                    let better = if is_max {
+                        ord == Ordering::Greater
+                    } else {
+                        ord == Ordering::Less
+                    };
+                    if better {
+                        best = item;
+                        best_key = k;
+                    }
+                }
+            }
+            best
+        }
+        BuiltinId::Sum => {
+            let Some(&iter_v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "sum() missing iterable"));
+            };
+            let start = args
+                .get(1)
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "start").map(|(_, v)| *v));
+            let iter = ops::py_get_iter(iter_v);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            crate::heap::inc_ref(iter);
+            let mut acc = match start {
+                None => crate::heap::SumAcc::I128(0),
+                Some(s) => {
+                    if let Some(n) = with_rt(|rt| rt.as_i64(s)) {
+                        crate::heap::SumAcc::I128(i128::from(n))
+                    } else if let Some(f) = s.as_float() {
+                        crate::heap::SumAcc::Float(f)
+                    } else {
+                        crate::heap::inc_ref(s);
+                        crate::heap::SumAcc::Dyn(s)
+                    }
+                }
+            };
+            let mut steps: u32 = 0;
+            loop {
+                let item = ops::py_iter_next(iter);
+                if ops::has_exc() {
+                    crate::heap::dec_ref(iter);
+                    if let crate::heap::SumAcc::Dyn(v) = acc {
+                        crate::heap::dec_ref(v);
+                    }
+                    return PyVal::NONE;
+                }
+                if item == PyVal::STOP_ITER {
+                    break;
+                }
+                crate::ffi::sum_acc_add_val(&mut acc, item);
+                if ops::has_exc() {
+                    crate::heap::dec_ref(iter);
+                    if let crate::heap::SumAcc::Dyn(v) = acc {
+                        crate::heap::dec_ref(v);
+                    }
+                    return PyVal::NONE;
+                }
+                steps = steps.wrapping_add(1);
+                if steps & 1023 == 0 {
+                    crate::heap::drain_current_temp_frame();
+                }
+            }
+            crate::heap::dec_ref(iter);
+            crate::ffi::sum_acc_into_pyval(acc)
+        }
+        BuiltinId::Int => {
+            if args.is_empty() {
+                return with_rt_mut(|rt| rt.make_int(0));
+            }
+            let v = args[0];
+            let base = args
+                .get(1)
+                .and_then(|&b| with_rt(|rt| rt.as_i64(b)))
+                .or_else(|| {
+                    kw.iter()
+                        .find(|(k, _)| k == "base")
+                        .and_then(|(_, b)| with_rt(|rt| rt.as_i64(*b)))
+                });
+            if base.is_none() {
+                let dunder = with_rt(|rt| {
+                    if let Some(oid) = v.as_obj()
+                        && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                    {
+                        return rt
+                            .class_lookup(inst.class, "__int__")
+                            .or_else(|| rt.class_lookup(inst.class, "__index__"));
+                    }
+                    None
+                });
+                if let Some(m) = dunder {
+                    return ops::call_value(m, &[v], &[]);
+                }
+            }
+            with_rt_mut(|rt| {
+                if let Some(s) = v.as_obj().and_then(|id| match rt.get(id) {
+                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    _ => None,
+                }) {
+                    let trimmed = s.trim().replace('_', "");
+                    let radix = match base {
+                        None => 10u32,
+                        Some(0) => {
+                            let body = trimmed.trim_start_matches(['+', '-']);
+                            if body.starts_with("0x") || body.starts_with("0X") {
+                                16
+                            } else if body.starts_with("0b") || body.starts_with("0B") {
+                                2
+                            } else if body.starts_with("0o") || body.starts_with("0O") {
+                                8
+                            } else {
+                                10
+                            }
+                        }
+                        Some(b) if (2..=36).contains(&b) => b as u32,
+                        Some(_) => return rt.raise_msg("ValueError", "int() base must be >= 2 and <= 36"),
+                    };
+                    let neg = trimmed.starts_with('-');
+                    let mut body = trimmed.trim_start_matches(['+', '-']);
+                    if (radix == 16 && (body.starts_with("0x") || body.starts_with("0X")))
+                        || (radix == 2 && (body.starts_with("0b") || body.starts_with("0B")))
+                        || (radix == 8 && (body.starts_with("0o") || body.starts_with("0O")))
+                    {
+                        body = &body[2..];
+                    }
+                    return match BigInt::from_str_radix(body, radix) {
+                        Ok(bi) => rt.make_bigint(if neg { -bi } else { bi }),
+                        Err(_) => rt.raise_msg("ValueError", format!("invalid literal for int(): '{s}'")),
+                    };
+                }
+                if let Some(bi) = rt.as_bigint(v)
+                    && !v.is_float()
+                {
+                    return rt.make_bigint(bi);
+                }
+                if let Some(f) = v.as_float() {
+                    return rt.make_int(f.trunc() as i64);
+                }
+                rt.raise_msg("TypeError", "int() argument must be a string or number")
+            })
+        }
+        BuiltinId::Float => {
+            if args.is_empty() {
+                return PyVal::from_float(0.0);
+            }
+            let v = args[0];
+            with_rt_mut(|rt| {
+                if let Some(f) = rt.as_f64(v) {
+                    return PyVal::from_float(f);
+                }
+                if let Some(s) = v.as_obj().and_then(|id| match rt.get(id) {
+                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    _ => None,
+                }) {
+                    let clean = s.trim().replace('_', "");
+                    if let Ok(f) = clean.parse::<f64>() {
+                        return PyVal::from_float(f);
+                    }
+                    return rt.raise_msg("ValueError", format!("could not convert string to float: '{s}'"));
+                }
+                rt.raise_msg("TypeError", "float() argument must be a string or number")
+            })
+        }
+        BuiltinId::Str => {
+            let s = match args.first() {
+                Some(&v) => fmt::py_str(v),
+                None => String::new(),
+            };
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinId::Bool => PyVal::from_bool(args.first().copied().is_some_and(ops::py_truthy)),
+        BuiltinId::List => {
+            let items = match args.first() {
+                Some(&v) => ops::collect_iterable(v),
+                None => Vec::new(),
+            };
+            with_rt_mut(|rt| rt.make_list(items))
+        }
+        BuiltinId::Tuple => {
+            let items = match args.first() {
+                Some(&v) => ops::collect_iterable(v),
+                None => Vec::new(),
+            };
+            with_rt_mut(|rt| rt.alloc(PyObject::Tuple(items)))
+        }
+        BuiltinId::Dict => {
+            let dict = with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new())));
+            if let Some(&src) = args.first() {
+                let is_dict = with_rt(|rt| {
+                    src.as_obj()
+                        .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+                });
+                if is_dict {
+                    ops::py_dict_update(dict, src);
+                } else {
+                    let pairs = ops::collect_iterable(src);
+                    for p in pairs {
+                        let kv = ops::collect_iterable(p);
+                        if kv.len() == 2 {
+                            ops::py_dict_set(dict, kv[0], kv[1]);
+                        }
+                    }
+                }
+            }
+            for (k, v) in kw {
+                let ks = with_rt_mut(|rt| rt.make_str(k.clone()));
+                ops::py_dict_set(dict, ks, *v);
+            }
+            dict
+        }
+        BuiltinId::Set => {
+            let set = with_rt_mut(|rt| rt.alloc(PyObject::Set(Vec::new())));
+            if let Some(&src) = args.first() {
+                ops::py_set_update(set, src);
+            }
+            set
+        }
+        BuiltinId::Bytes => {
+            if args.is_empty() {
+                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(Vec::new())));
+            }
+            if let Some(n) = with_rt(|rt| rt.as_i64(args[0])) {
+                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0u8; n.max(0) as usize])));
+            }
+            let items = ops::collect_iterable(args[0]);
+            let bs: Vec<u8> = items
+                .into_iter()
+                .map(|v| with_rt(|rt| rt.as_i64(v).unwrap_or(0) as u8))
+                .collect();
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
+        }
+        BuiltinId::Complex => {
+            let r = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            let i = args.get(1).and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            with_rt_mut(|rt| rt.alloc(PyObject::Complex(r, i)))
+        }
+        BuiltinId::Chr => {
+            let Some(cp) = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "chr() requires an integer"));
+            };
+            match u32::try_from(cp).ok().and_then(char::from_u32) {
+                Some(ch) => with_rt_mut(|rt| rt.make_str(ch.to_string())),
+                None => with_rt_mut(|rt| rt.raise_msg("ValueError", "chr() arg not in range")),
+            }
+        }
+        BuiltinId::Ord => {
+            let s = args.first().and_then(|&v| {
+                with_rt(|rt| {
+                    v.as_obj().and_then(|id| match rt.get(id) {
+                        Some(PyObject::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                })
+            });
+            match s {
+                Some(st) if st.chars().count() == 1 => {
+                    let cp = st.chars().next().map_or(0, |c| c as i64);
+                    with_rt_mut(|rt| rt.make_int(cp))
+                }
+                _ => with_rt_mut(|rt| rt.raise_msg("TypeError", "ord() expected a character")),
+            }
+        }
+        BuiltinId::Repr => {
+            let r = args.first().map_or_else(String::new, |&v| fmt::py_repr(v));
+            with_rt_mut(|rt| rt.make_str(r))
+        }
+        BuiltinId::Ascii => {
+            let r = args.first().map_or_else(String::new, |&v| fmt::py_ascii(v));
+            with_rt_mut(|rt| rt.make_str(r))
+        }
+        BuiltinId::Type => match args.len() {
+            1 => with_rt(|rt| rt.type_of(args[0])),
+            3 => {
+                let name = fmt::py_str(args[0]);
+                let bases = ops::collect_iterable(args[1]);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                let type_cls = with_rt(|rt| {
+                    rt.type_classes
+                        .get(&BuiltinType::Type)
+                        .copied()
+                        .unwrap_or(PyVal::NONE)
+                });
+                object_model::create_class_from_type(type_cls, &name, &bases, args[2], kw)
+            }
+            _ => with_rt_mut(|rt| rt.raise_msg("TypeError", "type() takes 1 or 3 arguments")),
+        },
+        BuiltinId::IsInstance => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "isinstance expected 2 args"));
+            }
+            let obj_ty = with_rt(|rt| rt.type_of(args[0]));
+            let target = args[1];
+            let res = with_rt(|rt| {
+                if let Some(tid) = target.as_obj()
+                    && let Some(PyObject::Tuple(elts)) = rt.get(tid)
+                {
+                    return elts.iter().any(|&t| rt.is_subclass(obj_ty, t));
+                }
+                rt.is_subclass(obj_ty, target)
+            });
+            PyVal::from_bool(res)
+        }
+        BuiltinId::IsSubclass => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "issubclass expected 2 args"));
+            }
+            let res = with_rt(|rt| rt.is_subclass(args[0], args[1]));
+            PyVal::from_bool(res)
+        }
+        BuiltinId::Enumerate => {
+            let Some(&src) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "enumerate() missing iterable"));
+            };
+            let start = args
+                .get(1)
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .or_else(|| {
+                    kw.iter()
+                        .find(|(k, _)| k == "start")
+                        .and_then(|(_, v)| with_rt(|rt| rt.as_i64(*v)))
+                })
+                .unwrap_or(0);
+            let inner = ops::py_get_iter(src);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let Some(iid) = inner.as_obj() else {
+                return PyVal::NONE;
+            };
+            with_rt_mut(|rt| {
+                rt.alloc(PyObject::Iterator(PyIter::Enumerate {
+                    inner: iid,
+                    count: start,
+                }))
+            })
+        }
+        BuiltinId::Zip => {
+            let mut inners = Vec::with_capacity(args.len());
+            for &a in args {
+                let it = ops::py_get_iter(a);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if let Some(id) = it.as_obj() {
+                    inners.push(id);
+                }
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Zip { inners })))
+        }
+        BuiltinId::Sorted => {
+            let Some(&src) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "sorted() missing iterable"));
+            };
+            let key_fn = kw.iter().find(|(k, _)| k == "key").map(|(_, v)| *v);
+            let reverse = kw
+                .iter()
+                .find(|(k, _)| k == "reverse")
+                .is_some_and(|(_, v)| ops::py_truthy(*v));
+            let items = ops::collect_iterable(src);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let sorted = sort_py_items(items, key_fn, reverse);
+            with_rt_mut(|rt| rt.make_list(sorted))
+        }
+        BuiltinId::Reversed => {
+            let Some(&src) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "reversed() missing sequence"));
+            };
+            let dunder = with_rt(|rt| {
+                if let Some(oid) = src.as_obj()
+                    && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                {
+                    return rt.class_lookup(inst.class, "__reversed__");
+                }
+                None
+            });
+            if let Some(m) = dunder {
+                return ops::call_value(m, &[src], &[]);
+            }
+            let mut items = ops::collect_iterable(src);
+            items.reverse();
+            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 })))
+        }
+        BuiltinId::Any => {
+            let Some(&src) = args.first() else {
+                return PyVal::FALSE;
+            };
+            let it = ops::py_get_iter(src);
+            loop {
+                let v = ops::py_iter_next(it);
+                if ops::has_exc() || v.is_stop_iter() {
+                    return PyVal::FALSE;
+                }
+                if ops::py_truthy(v) {
+                    return PyVal::TRUE;
+                }
+            }
+        }
+        BuiltinId::All => {
+            let Some(&src) = args.first() else {
+                return PyVal::TRUE;
+            };
+            let it = ops::py_get_iter(src);
+            loop {
+                let v = ops::py_iter_next(it);
+                if ops::has_exc() || v.is_stop_iter() {
+                    return PyVal::TRUE;
+                }
+                if !ops::py_truthy(v) {
+                    return PyVal::FALSE;
+                }
+            }
+        }
+        BuiltinId::Map => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "map() requires at least 2 args"));
+            }
+            let func = args[0];
+            let mut inners = Vec::with_capacity(args.len() - 1);
+            for &a in &args[1..] {
+                let it = ops::py_get_iter(a);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if let Some(id) = it.as_obj() {
+                    inners.push(id);
+                }
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Map { func, inners })))
+        }
+        BuiltinId::Filter => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "filter() requires 2 args"));
+            }
+            let func = if args[0].is_none() { None } else { Some(args[0]) };
+            let it = ops::py_get_iter(args[1]);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let Some(inner) = it.as_obj() else {
+                return PyVal::NONE;
+            };
+            with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Filter { func, inner })))
+        }
+        BuiltinId::Pow => {
+            if args.len() == 2 {
+                ops::py_binop(ops::BINOP_POW, args[0], args[1])
+            } else if args.len() == 3 {
+                with_rt_mut(|rt| {
+                    let (Some(a), Some(b), Some(m)) = (
+                        rt.as_bigint(args[0]),
+                        rt.as_bigint(args[1]),
+                        rt.as_bigint(args[2]),
+                    ) else {
+                        return rt.raise_msg("TypeError", "pow() 3-arg requires ints");
+                    };
+                    if m.is_zero() {
+                        return rt.raise_msg("ValueError", "pow() 3rd argument cannot be 0");
+                    }
+                    rt.make_bigint(a.modpow(&b, &m))
+                })
+            } else {
+                with_rt_mut(|rt| rt.raise_msg("TypeError", "pow() expected 2 or 3 args"))
+            }
+        }
+        BuiltinId::DivMod => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "divmod() expected 2 args"));
+            }
+            let q = ops::py_binop(ops::BINOP_FLOORDIV, args[0], args[1]);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let r = ops::py_binop(ops::BINOP_MOD, args[0], args[1]);
+            with_rt_mut(|rt| rt.alloc(PyObject::Tuple(vec![q, r])))
+        }
+        BuiltinId::Round => {
+            let Some(&v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "round() missing argument"));
+            };
+            let ndigits = args
+                .get(1)
+                .filter(|v| !v.is_none())
+                .and_then(|&d| with_rt(|rt| rt.as_i64(d)));
+            let Some(f) = with_rt(|rt| rt.as_f64(v)) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "round() requires number"));
+            };
+            if let Some(nd) = ndigits {
+                let scale = 10f64.powi(nd as i32);
+                let r = (f * scale).round_ties_even() / scale;
+                if v.is_float() {
+                    PyVal::from_float(r)
+                } else {
+                    with_rt_mut(|rt| rt.make_int(r as i64))
+                }
+            } else {
+                let r = f.round_ties_even() as i64;
+                with_rt_mut(|rt| rt.make_int(r))
+            }
+        }
+        BuiltinId::Hex => {
+            let Some(bi) = args.first().and_then(|&v| with_rt(|rt| rt.as_bigint(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "hex() requires int"));
+            };
+            let s = if bi.is_negative() {
+                format!("-0x{:x}", -bi)
+            } else {
+                format!("0x{bi:x}")
+            };
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinId::Bin => {
+            let Some(bi) = args.first().and_then(|&v| with_rt(|rt| rt.as_bigint(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "bin() requires int"));
+            };
+            let s = if bi.is_negative() {
+                format!("-0b{:b}", -bi)
+            } else {
+                format!("0b{bi:b}")
+            };
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinId::Oct => {
+            let Some(bi) = args.first().and_then(|&v| with_rt(|rt| rt.as_bigint(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "oct() requires int"));
+            };
+            let s = if bi.is_negative() {
+                format!("-0o{:o}", -bi)
+            } else {
+                format!("0o{bi:o}")
+            };
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinId::Hash => {
+            let Some(&v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "hash() takes exactly one argument"));
+            };
+            let dunder = with_rt(|rt| {
+                if let Some(oid) = v.as_obj()
+                    && let Some(PyObject::Instance(inst)) = rt.get(oid)
+                {
+                    return rt.class_lookup(inst.class, "__hash__");
+                }
+                None
+            });
+            if let Some(h) = dunder {
+                if h.is_none() {
+                    return with_rt_mut(|rt| rt.raise_msg("TypeError", "unhashable type"));
+                }
+                return ops::call_value(h, &[v], &[]);
+            }
+            let bits = v.to_bits();
+            with_rt_mut(|rt| rt.make_int((bits & 0x7FFF_FFFF_FFFF) as i64))
+        }
+        BuiltinId::Id => {
+            let bits = args.first().map_or(0, |v| v.to_bits());
+            with_rt_mut(|rt| rt.make_int((bits & 0x7FFF_FFFF_FFFF) as i64))
+        }
+        BuiltinId::GetAttr => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "getattr expected 2 or 3 args"));
+            }
+            let name = fmt::py_str(args[1]);
+            let v = ops::py_getattr(args[0], &name);
+            if ops::has_exc()
+                && let Some(&default) = args.get(2)
+            {
+                ops::clear_exc();
+                return default;
+            }
+            v
+        }
+        BuiltinId::SetAttr => {
+            if args.len() < 3 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "setattr expected 3 args"));
+            }
+            let name = fmt::py_str(args[1]);
+            ops::py_setattr(args[0], &name, args[2]);
+            PyVal::NONE
+        }
+        BuiltinId::HasAttr => {
+            if args.len() < 2 {
+                return PyVal::FALSE;
+            }
+            let name = fmt::py_str(args[1]);
+            let _ = ops::py_getattr(args[0], &name);
+            if ops::has_exc() {
+                ops::clear_exc();
+                PyVal::FALSE
+            } else {
+                PyVal::TRUE
+            }
+        }
+        BuiltinId::Callable => {
+            let Some(&v) = args.first() else {
+                return PyVal::FALSE;
+            };
+            let ok = with_rt(|rt| {
+                v.as_obj().is_some_and(|id| match rt.get(id) {
+                    Some(
+                        PyObject::Func(_)
+                        | PyObject::BuiltinFn(_)
+                        | PyObject::BoundMethod { .. }
+                        | PyObject::BuiltinMethod { .. }
+                        | PyObject::Class(_)
+                        | PyObject::WeakRef { .. },
+                    ) => true,
+                    Some(PyObject::Instance(inst)) => {
+                        rt.class_lookup(inst.class, "__call__").is_some()
+                    }
+                    _ => false,
+                })
+            });
+            PyVal::from_bool(ok)
+        }
+        BuiltinId::Iter => match args.first() {
+            Some(&v) => ops::py_get_iter(v),
+            None => with_rt_mut(|rt| rt.raise_msg("TypeError", "iter() expected at least 1 arg")),
+        },
+        BuiltinId::Next => {
+            let Some(&it) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "next() expected 1 or 2 args"));
+            };
+            coro::set_last_stop_value(PyVal::NONE);
+            let v = ops::py_iter_next(it);
+            if v.is_stop_iter() {
+                if let Some(&default) = args.get(1) {
+                    return default;
+                }
+                return coro::raise_stop_iteration(coro::last_stop_value());
+            }
+            v
+        }
+        // Math builtins
+        BuiltinId::MathSqrt => {
+            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            };
+            if x < 0.0 {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+            }
+            PyVal::from_float(x.sqrt())
+        }
+        BuiltinId::MathSin => math_unary(args, f64::sin),
+        BuiltinId::MathCos => math_unary(args, f64::cos),
+        BuiltinId::MathTan => math_unary(args, f64::tan),
+        BuiltinId::MathFabs => math_unary(args, f64::abs),
+        BuiltinId::MathExp => math_unary(args, f64::exp),
+        BuiltinId::MathLog2 => {
+            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            };
+            if x <= 0.0 {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+            }
+            PyVal::from_float(x.log2())
+        }
+        BuiltinId::MathLog10 => {
+            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            };
+            if x <= 0.0 {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+            }
+            PyVal::from_float(x.log10())
+        }
+        BuiltinId::MathLog => {
+            let Some(x) = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "must be real number"));
+            };
+            if x <= 0.0 {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+            }
+            if let Some(base) = args.get(1).and_then(|&v| with_rt(|rt| rt.as_f64(v))) {
+                if base <= 0.0 {
+                    return with_rt_mut(|rt| rt.raise_msg("ValueError", "math domain error"));
+                }
+                PyVal::from_float(x.log(base))
+            } else {
+                PyVal::from_float(x.ln())
+            }
+        }
+        BuiltinId::MathFloor => {
+            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            with_rt_mut(|rt| rt.make_int(x.floor() as i64))
+        }
+        BuiltinId::MathCeil => {
+            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            with_rt_mut(|rt| rt.make_int(x.ceil() as i64))
+        }
+        BuiltinId::MathPow => {
+            let a = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            let b = args.get(1).and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            PyVal::from_float(a.powf(b))
+        }
+        BuiltinId::MathGcd => {
+            let mut g = BigInt::zero();
+            for &arg in args {
+                let Some(bi) = with_rt(|rt| rt.as_bigint(arg)) else {
+                    return with_rt_mut(|rt| rt.raise_msg("TypeError", "gcd() requires ints"));
+                };
+                g = bigint_gcd(g, bi.abs());
+            }
+            with_rt_mut(|rt| rt.make_bigint(g))
+        }
+        BuiltinId::MathFactorial => {
+            let Some(n) = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v))) else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "factorial() requires int"));
+            };
+            if n < 0 {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("ValueError", "factorial() not defined for negative values")
+                });
+            }
+            let mut acc = BigInt::from(1);
+            for k in 2..=n {
+                acc *= k;
+            }
+            with_rt_mut(|rt| rt.make_bigint(acc))
+        }
+        BuiltinId::MathIsNan => {
+            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            PyVal::from_bool(x.is_nan())
+        }
+        BuiltinId::MathIsInf => {
+            let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+            PyVal::from_bool(x.is_infinite())
+        }
+        BuiltinId::TimePerfCounter => {
+            thread_local! {
+                static START: Instant = Instant::now();
+            }
+            let secs = START.with(|s| s.elapsed().as_secs_f64());
+            PyVal::from_float(secs)
+        }
+        BuiltinId::TimeTime => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            PyVal::from_float(secs)
+        }
+        BuiltinId::TimeSleep => {
+            let secs = args
+                .first()
+                .and_then(|&v| with_rt(|rt| rt.as_f64(v)))
+                .unwrap_or(0.0);
+            if secs > 0.0 {
+                std::thread::sleep(Duration::from_secs_f64(secs));
+            }
+            PyVal::NONE
+        }
+        BuiltinId::FunctoolsReduce => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "reduce() requires 2 or 3 args"));
+            }
+            let func = args[0];
+            let items = ops::collect_iterable(args[1]);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let mut iter = items.into_iter();
+            let mut acc = if let Some(&init) = args.get(2) {
+                init
+            } else if let Some(first) = iter.next() {
+                first
+            } else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "reduce() of empty iterable with no initial value")
+                });
+            };
+            for item in iter {
+                acc = ops::call_value(func, &[acc, item], &[]);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+            }
+            acc
+        }
+        // Phase 6: GC builtins
+        BuiltinId::GcCollect => {
+            let collected = gc::gc_collect();
+            with_rt_mut(|rt| rt.make_int(collected))
+        }
+        BuiltinId::GcEnable => {
+            with_rt_mut(|rt| rt.gc_enabled = true);
+            PyVal::NONE
+        }
+        BuiltinId::GcDisable => {
+            with_rt_mut(|rt| rt.gc_enabled = false);
+            PyVal::NONE
+        }
+        BuiltinId::GcIsEnabled => PyVal::from_bool(with_rt(|rt| rt.gc_enabled)),
+        BuiltinId::GcGetCount => with_rt_mut(|rt| {
+            let a = rt.make_int(rt.allocs_since_gc as i64);
+            let b = rt.make_int(rt.live_objects as i64);
+            let c = rt.make_int(rt.slots.len() as i64);
+            rt.alloc(PyObject::Tuple(vec![a, b, c]))
+        }),
+        BuiltinId::GcGetStats => with_rt_mut(|rt| {
+            let k_col = rt.make_str("collections");
+            let v_col = rt.make_int(rt.gc_collections as i64);
+            let k_cld = rt.make_str("collected");
+            let v_cld = rt.make_int(rt.gc_collected as i64);
+            let k_live = rt.make_str("live_objects");
+            let v_live = rt.make_int(rt.live_objects as i64);
+            let k_slots = rt.make_str("slots");
+            let v_slots = rt.make_int(rt.slots.len() as i64);
+            let k_freed = rt.make_str("freed");
+            let v_freed = rt.make_int(rt.total_freed as i64);
+            let d = rt.alloc(PyObject::Dict(vec![
+                (k_col, v_col),
+                (k_cld, v_cld),
+                (k_live, v_live),
+                (k_slots, v_slots),
+                (k_freed, v_freed),
+            ]));
+            rt.make_list(vec![d])
+        }),
+        // Phase 6: Weakref
+        BuiltinId::WeakRefNew => {
+            let Some(&target) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "ref() expected at least 1 argument")
+                });
+            };
+            gc::make_weakref(target)
+        }
+        // Phase 6: Threading & queue
+        BuiltinId::ThreadingThread => threading::make_thread(args, kw),
+        BuiltinId::ThreadingLock => threading::make_lock(false),
+        BuiltinId::ThreadingRLock => threading::make_lock(true),
+        BuiltinId::ThreadingEvent => threading::make_event(),
+        BuiltinId::ThreadingCurrentIdent => with_rt_mut(|rt| rt.make_int(i64::from(current_tid()))),
+        BuiltinId::QueueNew => threading::make_queue(),
+        // Phase 7: Complete Object Model builtins
+        BuiltinId::Property => {
+            let get_opt = |idx: usize, key: &str| -> Option<PyVal> {
+                args.get(idx)
+                    .copied()
+                    .or_else(|| kw.iter().find(|(k, _)| k == key).map(|(_, v)| *v))
+                    .filter(|v| !v.is_none())
+            };
+            let fget = get_opt(0, "fget");
+            let fset = get_opt(1, "fset");
+            let fdel = get_opt(2, "fdel");
+            let doc = get_opt(3, "doc");
+            with_rt_mut(|rt| {
+                rt.alloc(PyObject::Property {
+                    fget,
+                    fset,
+                    fdel,
+                    doc,
+                })
+            })
+        }
+        BuiltinId::ClassMethod => {
+            let Some(&f) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "classmethod expected 1 argument"));
+            };
+            with_rt_mut(|rt| rt.alloc(PyObject::ClassMethod(f)))
+        }
+        BuiltinId::StaticMethod => {
+            let Some(&f) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "staticmethod expected 1 argument"));
+            };
+            with_rt_mut(|rt| rt.alloc(PyObject::StaticMethod(f)))
+        }
+        BuiltinId::Super => object_model::make_super(args),
+        BuiltinId::DelAttr => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "delattr expected 2 arguments"));
+            }
+            let name = fmt::py_str(args[1]);
+            ops::py_delattr(args[0], &name);
+            PyVal::NONE
+        }
+        BuiltinId::Vars => {
+            let Some(&obj) = args.first() else {
+                return with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new())));
+            };
+            ops::py_getattr(obj, "__dict__")
+        }
+        BuiltinId::Dir => {
+            let Some(&obj) = args.first() else {
+                let mut names: Vec<String> = with_rt(|rt| rt.globals.keys().cloned().collect());
+                names.sort();
+                return with_rt_mut(|rt| {
+                    let vals: Vec<PyVal> = names.into_iter().map(|n| rt.make_str(n)).collect();
+                    rt.make_list(vals)
+                });
+            };
+            let mut names: Vec<String> = with_rt(|rt| {
+                let mut set: Vec<String> = Vec::new();
+                let mut push_uniq = |s: &str| {
+                    if !set.iter().any(|x| x == s) {
+                        set.push(s.to_owned());
+                    }
+                };
+                if let Some(id) = obj.as_obj() {
+                    match rt.get(id) {
+                        Some(PyObject::Instance(inst)) => {
+                            for k in rt.shapes.names(inst.shape_id) {
+                                push_uniq(k);
+                            }
+                            for m in rt.class_mro(inst.class) {
+                                if let Some(cid) = m.as_obj()
+                                    && let Some(PyObject::Class(c)) = rt.get(cid)
+                                {
+                                    for (k, _) in &c.attrs {
+                                        push_uniq(k);
+                                    }
+                                }
+                            }
+                        }
+                        Some(PyObject::Class(_)) => {
+                            for m in rt.class_mro(obj) {
+                                if let Some(cid) = m.as_obj()
+                                    && let Some(PyObject::Class(c)) = rt.get(cid)
+                                {
+                                    for (k, _) in &c.attrs {
+                                        push_uniq(k);
+                                    }
+                                }
+                            }
+                        }
+                        Some(PyObject::Module { attrs, .. }) => {
+                            for (k, _) in attrs {
+                                push_uniq(k);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                set
+            });
+            names.sort();
+            with_rt_mut(|rt| {
+                let vals: Vec<PyVal> = names.into_iter().map(|n| rt.make_str(n)).collect();
+                rt.make_list(vals)
+            })
+        }
+        BuiltinId::Format => {
+            let Some(&v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "format() takes 1 or 2 arguments"));
+            };
+            let spec = args.get(1).map_or_else(String::new, |&s| fmt::py_str(s));
+            let formatted = fmt::apply_format_spec(v, &spec);
+            with_rt_mut(|rt| rt.make_str(formatted))
+        }
+        BuiltinId::ObjectNew => {
+            let Some(&cls) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "object.__new__(): not enough arguments"));
+            };
+            object_model::object_new(cls)
+        }
+        BuiltinId::TypeNew => {
+            if args.len() < 4 {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "type.__new__() takes 4 arguments (mcs, name, bases, dict)")
+                });
+            }
+            let mcs = args[0];
+            let name = fmt::py_str(args[1]);
+            let bases = ops::collect_iterable(args[2]);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            object_model::create_class_from_type(mcs, &name, &bases, args[3], kw)
+        }
+        BuiltinId::TypeCall => {
+            let Some(&cls) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "type.__call__() requires a class argument")
+                });
+            };
+            ops::type_call_default(cls, &args[1..], kw)
+        }
+        BuiltinId::AsyncioRun => coro::asyncio_run(args),
+        BuiltinId::AsyncioSleep => coro::asyncio_sleep(args),
+        BuiltinId::AsyncioGather => coro::asyncio_gather(args),
+        BuiltinId::AsyncioCreateTask => coro::asyncio_create_task(args),
+        BuiltinId::ContextVarNew => coro::contextvar_new(args, kw),
+        BuiltinId::ContextNew => coro::context_new(),
+        BuiltinId::CopyContext => coro::copy_context(),
+        BuiltinId::Eval => {
+            let Some(&code_or_src) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "eval expected at least 1 argument"));
+            };
+            let src = extract_eval_source(code_or_src);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let globals = args.get(1).copied().unwrap_or(PyVal::NONE);
+            let locals = args.get(2).copied().unwrap_or(PyVal::NONE);
+            crate::hooks::call_eval_hook(&src, crate::hooks::EvalMode::Eval, globals, locals)
+        }
+        BuiltinId::Exec => {
+            let Some(&code_or_src) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "exec expected at least 1 argument"));
+            };
+            let src = extract_eval_source(code_or_src);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let globals = args.get(1).copied().unwrap_or(PyVal::NONE);
+            let locals = args.get(2).copied().unwrap_or(PyVal::NONE);
+            let _ = crate::hooks::call_eval_hook(&src, crate::hooks::EvalMode::Exec, globals, locals);
+            PyVal::NONE
+        }
+        BuiltinId::Compile => {
+            if args.len() < 3 {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "compile() requires source, filename, and mode")
+                });
+            }
+            let source = fmt::py_str(args[0]);
+            let filename = fmt::py_str(args[1]);
+            let mode = fmt::py_str(args[2]);
+            if !matches!(mode.as_str(), "exec" | "eval" | "single") {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("ValueError", "compile() mode must be 'exec', 'eval' or 'single'")
+                });
+            }
+            with_rt_mut(|rt| {
+                rt.alloc(PyObject::CompiledCode {
+                    source,
+                    filename,
+                    mode,
+                })
+            })
+        }
+        BuiltinId::Globals => crate::hooks::live_globals_view(),
+        BuiltinId::Locals => crate::hooks::current_globals_dict(),
+        BuiltinId::Open => crate::hooks::call_open(args, kw),
+        BuiltinId::BuiltinImport => {
+            let Some(&name_v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "__import__() missing argument 'name'"));
+            };
+            let name = fmt::py_str(name_v);
+            crate::hooks::import_module_full(&name)
+        }
+        BuiltinId::MemoryView => crate::hooks::call_memoryview(args, kw),
+    }
+}
+
+fn extract_eval_source(val: PyVal) -> String {
+    let compiled = with_rt(|rt| {
+        val.as_obj().and_then(|id| match rt.get(id) {
+            Some(PyObject::CompiledCode { source, .. }) => Some(source.clone()),
+            Some(PyObject::Str(s)) => Some(s.clone()),
+            _ => None,
+        })
+    });
+    if let Some(s) = compiled {
+        return s;
+    }
+    with_rt_mut(|rt| {
+        rt.raise_msg("TypeError", "arg 1 must be a string, bytes or code object");
+    });
+    String::new()
+}
+
+fn math_unary(args: &[PyVal], f: fn(f64) -> f64) -> PyVal {
+    let x = args.first().and_then(|&v| with_rt(|rt| rt.as_f64(v))).unwrap_or(0.0);
+    PyVal::from_float(f(x))
+}
+
+fn bigint_gcd(mut a: BigInt, mut b: BigInt) -> BigInt {
+    while !b.is_zero() {
+        let r = &a % &b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn sort_py_items(items: Vec<PyVal>, key_fn: Option<PyVal>, reverse: bool) -> Vec<PyVal> {
+    let mut keyed: Vec<(PyVal, PyVal)> = Vec::with_capacity(items.len());
+    for item in items {
+        let k = match key_fn {
+            Some(kf) if !kf.is_none() => ops::call_value(kf, &[item], &[]),
+            _ => item,
+        };
+        if ops::has_exc() {
+            return Vec::new();
+        }
+        keyed.push((item, k));
+    }
+    keyed.sort_by(|a, b| {
+        let ord = ops::py_order(a.1, b.1).unwrap_or(Ordering::Equal);
+        if reverse { ord.reverse() } else { ord }
+    });
+    keyed.into_iter().map(|(item, _)| item).collect()
+}
+
+/// Dispatches built-in methods on `str`, `list`, `tuple`, `dict`, `set`, and `bytes`.
+pub fn call_builtin_method(
+    recv: PyVal,
+    kind: BuiltinMethodKind,
+    args: &[PyVal],
+    kw: &[(String, PyVal)],
+) -> PyVal {
+    let Some(rid) = recv.as_obj() else {
+        return PyVal::NONE;
+    };
+
+    // Helper for extracting string receiver.
+    let get_str = || -> String {
+        with_rt(|rt| match rt.get(rid) {
+            Some(PyObject::Str(s)) => s.clone(),
+            _ => String::new(),
+        })
+    };
+
+    match kind {
+        // ---------------- str methods ----------------
+        BuiltinMethodKind::StrUpper => {
+            let s = get_str().to_uppercase();
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinMethodKind::StrLower => {
+            let s = get_str().to_lowercase();
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinMethodKind::StrStrip => {
+            let s = get_str();
+            let res = match args.first().filter(|v| !v.is_none()) {
+                Some(&chars_v) => {
+                    let cs: Vec<char> = fmt::py_str(chars_v).chars().collect();
+                    s.trim_matches(|c| cs.contains(&c)).to_owned()
+                }
+                None => s.trim().to_owned(),
+            };
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrLStrip => {
+            let s = get_str();
+            let res = match args.first().filter(|v| !v.is_none()) {
+                Some(&chars_v) => {
+                    let cs: Vec<char> = fmt::py_str(chars_v).chars().collect();
+                    s.trim_start_matches(|c| cs.contains(&c)).to_owned()
+                }
+                None => s.trim_start().to_owned(),
+            };
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrRStrip => {
+            let s = get_str();
+            let res = match args.first().filter(|v| !v.is_none()) {
+                Some(&chars_v) => {
+                    let cs: Vec<char> = fmt::py_str(chars_v).chars().collect();
+                    s.trim_end_matches(|c| cs.contains(&c)).to_owned()
+                }
+                None => s.trim_end().to_owned(),
+            };
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrSplit => {
+            let s = get_str();
+            let maxsplit = args
+                .get(1)
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(-1);
+            let parts: Vec<String> = match args.first().filter(|v| !v.is_none()) {
+                Some(&sep_v) => {
+                    let sep = fmt::py_str(sep_v);
+                    if maxsplit >= 0 {
+                        s.splitn(maxsplit as usize + 1, &sep).map(str::to_owned).collect()
+                    } else {
+                        s.split(&sep).map(str::to_owned).collect()
+                    }
+                }
+                None => {
+                    if maxsplit < 0 {
+                        s.split_whitespace().map(str::to_owned).collect()
+                    } else {
+                        let mut out = Vec::new();
+                        let mut rest = s.trim_start();
+                        for _ in 0..maxsplit {
+                            if let Some(pos) = rest.find(char::is_whitespace) {
+                                out.push(rest[..pos].to_owned());
+                                rest = rest[pos..].trim_start();
+                            } else {
+                                break;
+                            }
+                        }
+                        if !rest.is_empty() {
+                            out.push(rest.to_owned());
+                        }
+                        out
+                    }
+                }
+            };
+            with_rt_mut(|rt| {
+                let vals: Vec<PyVal> = parts.into_iter().map(|p| rt.make_str(p)).collect();
+                rt.make_list(vals)
+            })
+        }
+        BuiltinMethodKind::StrRSplit => {
+            let s = get_str();
+            let maxsplit = args
+                .get(1)
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(-1);
+            let mut parts: Vec<String> = match args.first().filter(|v| !v.is_none()) {
+                Some(&sep_v) => {
+                    let sep = fmt::py_str(sep_v);
+                    if maxsplit >= 0 {
+                        s.rsplitn(maxsplit as usize + 1, &sep).map(str::to_owned).collect()
+                    } else {
+                        s.rsplit(&sep).map(str::to_owned).collect()
+                    }
+                }
+                None => s.split_whitespace().rev().map(str::to_owned).collect(),
+            };
+            parts.reverse();
+            with_rt_mut(|rt| {
+                let vals: Vec<PyVal> = parts.into_iter().map(|p| rt.make_str(p)).collect();
+                rt.make_list(vals)
+            })
+        }
+        BuiltinMethodKind::StrSplitLines => {
+            let s = get_str();
+            let lines: Vec<String> = s.lines().map(str::to_owned).collect();
+            with_rt_mut(|rt| {
+                let vals: Vec<PyVal> = lines.into_iter().map(|l| rt.make_str(l)).collect();
+                rt.make_list(vals)
+            })
+        }
+        BuiltinMethodKind::StrJoin => {
+            let sep = get_str();
+            let Some(&iter_v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "join() requires an iterable"));
+            };
+            let items = ops::collect_iterable(iter_v);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let strs: Vec<String> = items.into_iter().map(fmt::py_str).collect();
+            with_rt_mut(|rt| rt.make_str(strs.join(&sep)))
+        }
+        BuiltinMethodKind::StrReplace => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "replace() requires 2 args"));
+            }
+            let s = get_str();
+            let old = fmt::py_str(args[0]);
+            let new = fmt::py_str(args[1]);
+            let res = match args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v))) {
+                Some(cnt) if cnt >= 0 => s.replacen(&old, &new, cnt as usize),
+                _ => s.replace(&old, &new),
+            };
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrStartsWith => {
+            let s = get_str();
+            let pfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            PyVal::from_bool(s.starts_with(&pfx))
+        }
+        BuiltinMethodKind::StrEndsWith => {
+            let s = get_str();
+            let sfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            PyVal::from_bool(s.ends_with(&sfx))
+        }
+        BuiltinMethodKind::StrFind | BuiltinMethodKind::StrIndex => {
+            let s = get_str();
+            let sub = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            if let Some(byte_pos) = s.find(&sub) {
+                let char_pos = s[..byte_pos].chars().count() as i64;
+                with_rt_mut(|rt| rt.make_int(char_pos))
+            } else if kind == BuiltinMethodKind::StrIndex {
+                with_rt_mut(|rt| rt.raise_msg("ValueError", "substring not found"))
+            } else {
+                with_rt_mut(|rt| rt.make_int(-1))
+            }
+        }
+        BuiltinMethodKind::StrRFind => {
+            let s = get_str();
+            let sub = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            if let Some(byte_pos) = s.rfind(&sub) {
+                let char_pos = s[..byte_pos].chars().count() as i64;
+                with_rt_mut(|rt| rt.make_int(char_pos))
+            } else {
+                with_rt_mut(|rt| rt.make_int(-1))
+            }
+        }
+        BuiltinMethodKind::StrCount => {
+            let s = get_str();
+            let sub = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            with_rt_mut(|rt| rt.make_int(s.matches(&sub).count() as i64))
+        }
+        BuiltinMethodKind::StrIsDigit => {
+            let s = get_str();
+            PyVal::from_bool(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        }
+        BuiltinMethodKind::StrIsAlpha => {
+            let s = get_str();
+            PyVal::from_bool(!s.is_empty() && s.chars().all(char::is_alphabetic))
+        }
+        BuiltinMethodKind::StrIsAlnum => {
+            let s = get_str();
+            PyVal::from_bool(!s.is_empty() && s.chars().all(char::is_alphanumeric))
+        }
+        BuiltinMethodKind::StrIsSpace => {
+            let s = get_str();
+            PyVal::from_bool(!s.is_empty() && s.chars().all(char::is_whitespace))
+        }
+        BuiltinMethodKind::StrTitle => {
+            let s = get_str();
+            let mut out = String::with_capacity(s.len());
+            let mut prev_cased = false;
+            for ch in s.chars() {
+                if ch.is_alphabetic() {
+                    if prev_cased {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    } else {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                    }
+                    prev_cased = true;
+                } else {
+                    out.push(ch);
+                    prev_cased = false;
+                }
+            }
+            with_rt_mut(|rt| rt.make_str(out))
+        }
+        BuiltinMethodKind::StrCapitalize => {
+            let s = get_str();
+            let mut chars = s.chars();
+            let mut out = String::with_capacity(s.len());
+            if let Some(first) = chars.next() {
+                for uc in first.to_uppercase() {
+                    out.push(uc);
+                }
+                for rest in chars {
+                    for lc in rest.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            }
+            with_rt_mut(|rt| rt.make_str(out))
+        }
+        BuiltinMethodKind::StrFormat => {
+            let tmpl = get_str();
+            let formatted = simple_str_format(&tmpl, args, kw);
+            with_rt_mut(|rt| rt.make_str(formatted))
+        }
+        BuiltinMethodKind::StrEncode => {
+            let s = get_str();
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(s.into_bytes())))
+        }
+
+        // ---------------- list methods ----------------
+        BuiltinMethodKind::ListAppend => {
+            if let Some(&v) = args.first() {
+                with_rt_mut(|rt| {
+                    rt.list_push(rid, v);
+                });
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListExtend => {
+            if let Some(&other) = args.first() {
+                ops::py_list_extend(recv, other);
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListPop => {
+            let idx_arg = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let popped = with_rt_mut(|rt| {
+                let len = match rt.get(rid) {
+                    Some(PyObject::List(xs)) => xs.len(),
+                    _ => return None,
+                };
+                if len == 0 {
+                    let _ = rt.raise_msg("IndexError", "pop from empty list");
+                    return None;
+                }
+                let mut i = idx_arg.unwrap_or(len as i64 - 1);
+                if i < 0 {
+                    i += len as i64;
+                }
+                if i >= 0 && (i as usize) < len {
+                    rt.list_remove_at(rid, i as usize)
+                } else {
+                    let _ = rt.raise_msg("IndexError", "pop index out of range");
+                    None
+                }
+            });
+            if let Some(val) = popped {
+                if let Some(id) = val.as_obj()
+                    && has_active_temp_frame()
+                {
+                    push_temp_root(id);
+                }
+                val
+            } else {
+                PyVal::NONE
+            }
+        }
+        BuiltinMethodKind::ListInsert => {
+            if args.len() >= 2 {
+                let idx = with_rt(|rt| rt.as_i64(args[0])).unwrap_or(0);
+                let val = args[1];
+                with_rt_mut(|rt| {
+                    if matches!(rt.get(rid), Some(PyObject::List(_))) {
+                        rt.list_widen_dyn(rid);
+                        rt.inc_ref_val(val);
+                        if let Some(PyObject::List(pl)) = rt.get_mut(rid)
+                            && let crate::list_storage::ListStorage::Dyn(xs) = &mut pl.storage
+                        {
+                            let len = xs.len() as i64;
+                            let pos = if idx < 0 {
+                                (len + idx).max(0) as usize
+                            } else {
+                                (idx as usize).min(xs.len())
+                            };
+                            xs.insert(pos, val);
+                        }
+                    }
+                });
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListRemove => {
+            if let Some(&target) = args.first() {
+                let xs = with_rt_mut(|rt| rt.list_to_vals(rid).unwrap_or_default());
+                if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
+                    let removed = with_rt_mut(|rt| rt.list_remove_at(rid, pos));
+                    if let Some(old) = removed {
+                        dec_ref(old);
+                    }
+                } else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("ValueError", "list.remove(x): x not in list")
+                    });
+                }
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListReverse => {
+            with_rt_mut(|rt| {
+                if let Some(PyObject::List(xs)) = rt.get_mut(rid) {
+                    xs.reverse();
+                }
+            });
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListSort => {
+            let key_fn = kw.iter().find(|(k, _)| k == "key").map(|(_, v)| *v);
+            let reverse = kw
+                .iter()
+                .find(|(k, _)| k == "reverse")
+                .is_some_and(|(_, v)| ops::py_truthy(*v));
+            let xs = with_rt_mut(|rt| rt.list_to_vals(rid).unwrap_or_default());
+            let sorted = sort_py_items(xs, key_fn, reverse);
+            if !ops::has_exc() {
+                with_rt_mut(|rt| {
+                    if let Some(PyObject::List(list)) = rt.get_mut(rid) {
+                        *list = crate::list_storage::PyList::from_vals(sorted);
+                    }
+                });
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListCopy => {
+            let cloned = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::List(xs)) => xs.clone(),
+                _ => crate::list_storage::PyList::new(),
+            });
+            with_rt_mut(|rt| rt.alloc_pylist(cloned))
+        }
+        BuiltinMethodKind::ListClear => {
+            let old_ids: Vec<_> = with_rt_mut(|rt| {
+                if let Some(PyObject::List(pl)) = rt.get_mut(rid) {
+                    let ids = match &mut pl.storage {
+                        crate::list_storage::ListStorage::Dyn(xs) => {
+                            xs.drain(..).filter_map(PyVal::as_obj).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    pl.clear();
+                    ids
+                } else {
+                    Vec::new()
+                }
+            });
+            if !old_ids.is_empty() {
+                dec_ref_many(old_ids);
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::ListIndex | BuiltinMethodKind::TupleIndex => {
+            let Some(&target) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "index() requires 1 arg"));
+            };
+            let xs = with_rt_mut(|rt| {
+                if matches!(rt.get(rid), Some(PyObject::List(_))) {
+                    rt.list_to_vals(rid).unwrap_or_default()
+                } else if let Some(PyObject::Tuple(t)) = rt.get(rid) {
+                    t.clone()
+                } else {
+                    Vec::new()
+                }
+            });
+            if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
+                with_rt_mut(|rt| rt.make_int(pos as i64))
+            } else {
+                with_rt_mut(|rt| rt.raise_msg("ValueError", "value not in sequence"))
+            }
+        }
+        BuiltinMethodKind::ListCount | BuiltinMethodKind::TupleCount => {
+            let Some(&target) = args.first() else {
+                return with_rt_mut(|rt| rt.make_int(0));
+            };
+            let xs = with_rt_mut(|rt| {
+                if matches!(rt.get(rid), Some(PyObject::List(_))) {
+                    rt.list_to_vals(rid).unwrap_or_default()
+                } else if let Some(PyObject::Tuple(t)) = rt.get(rid) {
+                    t.clone()
+                } else {
+                    Vec::new()
+                }
+            });
+            let c = xs.iter().filter(|&&x| ops::py_eq(x, target)).count() as i64;
+            with_rt_mut(|rt| rt.make_int(c))
+        }
+
+        // ---------------- dict methods ----------------
+        BuiltinMethodKind::DictGet => {
+            let Some(&key) = args.first() else {
+                return PyVal::NONE;
+            };
+            let default = args.get(1).copied().unwrap_or(PyVal::NONE);
+            let pairs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.clone(),
+                _ => Vec::new(),
+            });
+            for (k, v) in pairs {
+                if ops::py_eq(k, key) {
+                    return v;
+                }
+            }
+            default
+        }
+        BuiltinMethodKind::DictKeys => {
+            let keys: Vec<PyVal> = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.iter().map(|&(k, _)| k).collect(),
+                _ => Vec::new(),
+            });
+            with_rt_mut(|rt| rt.make_list(keys))
+        }
+        BuiltinMethodKind::DictValues => {
+            let vals: Vec<PyVal> = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.iter().map(|&(_, v)| v).collect(),
+                _ => Vec::new(),
+            });
+            with_rt_mut(|rt| rt.make_list(vals))
+        }
+        BuiltinMethodKind::DictItems => {
+            let pairs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.clone(),
+                _ => Vec::new(),
+            });
+            with_rt_mut(|rt| {
+                let tups: Vec<PyVal> = pairs
+                    .into_iter()
+                    .map(|(k, v)| rt.alloc(PyObject::Tuple(vec![k, v])))
+                    .collect();
+                rt.make_list(tups)
+            })
+        }
+        BuiltinMethodKind::DictPop => {
+            let Some(&key) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "pop expected at least 1 arg"));
+            };
+            let pairs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.clone(),
+                _ => Vec::new(),
+            });
+            if let Some(pos) = pairs.iter().position(|&(k, _)| ops::py_eq(k, key)) {
+                let removed = with_rt_mut(|rt| {
+                    if let Some(PyObject::Dict(ps)) = rt.get_mut(rid)
+                        && pos < ps.len()
+                    {
+                        Some(ps.remove(pos))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((rk, rv)) = removed {
+                    dec_ref(rk);
+                    if let Some(id) = rv.as_obj()
+                        && has_active_temp_frame()
+                    {
+                        push_temp_root(id);
+                    }
+                    rv
+                } else {
+                    pairs[pos].1
+                }
+            } else if let Some(&def) = args.get(1) {
+                def
+            } else {
+                let ks = fmt::py_repr(key);
+                with_rt_mut(|rt| rt.raise_msg("KeyError", ks))
+            }
+        }
+        BuiltinMethodKind::DictUpdate => {
+            if let Some(&other) = args.first() {
+                ops::py_dict_update(recv, other);
+            }
+            for (k, v) in kw {
+                let ks = with_rt_mut(|rt| rt.make_str(k.clone()));
+                ops::py_dict_set(recv, ks, *v);
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::DictSetDefault => {
+            let Some(&key) = args.first() else {
+                return PyVal::NONE;
+            };
+            let default = args.get(1).copied().unwrap_or(PyVal::NONE);
+            let pairs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.clone(),
+                _ => Vec::new(),
+            });
+            for (k, v) in pairs {
+                if ops::py_eq(k, key) {
+                    return v;
+                }
+            }
+            ops::py_dict_set(recv, key, default);
+            default
+        }
+        BuiltinMethodKind::DictCopy => {
+            let pairs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(ps)) => ps.clone(),
+                _ => Vec::new(),
+            });
+            with_rt_mut(|rt| rt.alloc(PyObject::Dict(pairs)))
+        }
+        BuiltinMethodKind::DictClear => {
+            let old_ids: Vec<_> = with_rt_mut(|rt| {
+                if let Some(PyObject::Dict(ps)) = rt.get_mut(rid) {
+                    ps.drain(..)
+                        .flat_map(|(k, v)| [k.as_obj(), v.as_obj()])
+                        .flatten()
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            });
+            if !old_ids.is_empty() {
+                dec_ref_many(old_ids);
+            }
+            PyVal::NONE
+        }
+
+        // ---------------- set methods ----------------
+        BuiltinMethodKind::SetAdd => {
+            if let Some(&v) = args.first() {
+                ops::py_set_add(recv, v);
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::SetRemove | BuiltinMethodKind::SetDiscard => {
+            if let Some(&target) = args.first() {
+                let xs = with_rt(|rt| match rt.get(rid) {
+                    Some(PyObject::Set(xs)) => xs.clone(),
+                    _ => Vec::new(),
+                });
+                if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
+                    let removed = with_rt_mut(|rt| {
+                        if let Some(PyObject::Set(s)) = rt.get_mut(rid)
+                            && pos < s.len()
+                        {
+                            Some(s.remove(pos))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(old) = removed {
+                        dec_ref(old);
+                    }
+                } else if kind == BuiltinMethodKind::SetRemove {
+                    let ks = fmt::py_repr(target);
+                    return with_rt_mut(|rt| rt.raise_msg("KeyError", ks));
+                }
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::SetPop => {
+            let popped = with_rt_mut(|rt| {
+                if let Some(PyObject::Set(xs)) = rt.get_mut(rid)
+                    && let Some(v) = xs.pop()
+                {
+                    return Some(v);
+                }
+                let _ = rt.raise_msg("KeyError", "pop from an empty set");
+                None
+            });
+            if let Some(v) = popped {
+                if let Some(id) = v.as_obj()
+                    && has_active_temp_frame()
+                {
+                    push_temp_root(id);
+                }
+                v
+            } else {
+                PyVal::NONE
+            }
+        }
+        BuiltinMethodKind::SetUpdate => {
+            for &a in args {
+                ops::py_set_update(recv, a);
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::SetUnion => {
+            let base = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            let out = with_rt_mut(|rt| rt.alloc(PyObject::Set(base)));
+            for &a in args {
+                ops::py_set_update(out, a);
+            }
+            out
+        }
+        BuiltinMethodKind::SetIntersection => {
+            let base = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
+            let res: Vec<PyVal> = base
+                .into_iter()
+                .filter(|&x| other.iter().any(|&y| ops::py_eq(x, y)))
+                .collect();
+            with_rt_mut(|rt| rt.alloc(PyObject::Set(res)))
+        }
+        BuiltinMethodKind::SetDifference => {
+            let base = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
+            let res: Vec<PyVal> = base
+                .into_iter()
+                .filter(|&x| !other.iter().any(|&y| ops::py_eq(x, y)))
+                .collect();
+            with_rt_mut(|rt| rt.alloc(PyObject::Set(res)))
+        }
+        BuiltinMethodKind::SetSymmetricDifference => {
+            let base = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
+            let mut res: Vec<PyVal> = base
+                .iter()
+                .copied()
+                .filter(|&x| !other.iter().any(|&y| ops::py_eq(x, y)))
+                .collect();
+            for y in other {
+                if !base.iter().any(|&x| ops::py_eq(x, y)) && !res.iter().any(|&r| ops::py_eq(r, y))
+                {
+                    res.push(y);
+                }
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Set(res)))
+        }
+        BuiltinMethodKind::SetIsSubset => {
+            let base = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
+            PyVal::from_bool(base.iter().all(|&x| other.iter().any(|&y| ops::py_eq(x, y))))
+        }
+        BuiltinMethodKind::SetIsSuperset => {
+            let base = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
+            PyVal::from_bool(other.iter().all(|&y| base.iter().any(|&x| ops::py_eq(x, y))))
+        }
+        BuiltinMethodKind::SetCopy => {
+            let xs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(xs)) => xs.clone(),
+                _ => Vec::new(),
+            });
+            with_rt_mut(|rt| rt.alloc(PyObject::Set(xs)))
+        }
+        BuiltinMethodKind::SetClear => {
+            let old_ids: Vec<_> = with_rt_mut(|rt| {
+                if let Some(PyObject::Set(xs)) = rt.get_mut(rid) {
+                    xs.drain(..).filter_map(PyVal::as_obj).collect()
+                } else {
+                    Vec::new()
+                }
+            });
+            if !old_ids.is_empty() {
+                dec_ref_many(old_ids);
+            }
+            PyVal::NONE
+        }
+
+        // ---------------- bytes methods ----------------
+        BuiltinMethodKind::BytesDecode => {
+            let bs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            let s = String::from_utf8_lossy(&bs).into_owned();
+            with_rt_mut(|rt| rt.make_str(s))
+        }
+
+        // ---------------- Phase 6: threading & queue methods ----------------
+        BuiltinMethodKind::ThreadStart => threading::thread_start(rid),
+        BuiltinMethodKind::ThreadJoin => threading::thread_join(rid),
+        BuiltinMethodKind::ThreadIsAlive => threading::thread_is_alive(rid),
+        BuiltinMethodKind::LockAcquire => {
+            let blocking = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "blocking").map(|(_, v)| *v))
+                .is_none_or(ops::py_truthy);
+            threading::lock_acquire(rid, blocking)
+        }
+        BuiltinMethodKind::LockRelease => threading::lock_release(rid),
+        BuiltinMethodKind::LockEnter => threading::lock_acquire(rid, true),
+        BuiltinMethodKind::LockExit => {
+            let _ = threading::lock_release(rid);
+            PyVal::FALSE
+        }
+        BuiltinMethodKind::EventSet => threading::event_set(rid),
+        BuiltinMethodKind::EventClear => threading::event_clear(rid),
+        BuiltinMethodKind::EventIsSet => threading::event_is_set(rid),
+        BuiltinMethodKind::EventWait => {
+            let timeout = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "timeout").map(|(_, v)| *v))
+                .filter(|v| !v.is_none())
+                .and_then(|v| with_rt(|rt| rt.as_f64(v)));
+            threading::event_wait(rid, timeout)
+        }
+        BuiltinMethodKind::QueuePut => {
+            let val = args.first().copied().unwrap_or(PyVal::NONE);
+            threading::queue_put(rid, val)
+        }
+        BuiltinMethodKind::QueueGet => {
+            let block = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "block").map(|(_, v)| *v))
+                .is_none_or(ops::py_truthy);
+            threading::queue_get(rid, block)
+        }
+        BuiltinMethodKind::QueueEmpty => threading::queue_empty(rid),
+        BuiltinMethodKind::QueueQsize => threading::queue_qsize(rid),
+
+        // ---------------- Phase 7: property decorator methods ----------------
+        BuiltinMethodKind::PropGetter
+        | BuiltinMethodKind::PropSetter
+        | BuiltinMethodKind::PropDeleter => {
+            let new_fn = args.first().copied().filter(|v| !v.is_none());
+            with_rt_mut(|rt| {
+                let (mut fget, mut fset, mut fdel, doc) = match rt.get(rid) {
+                    Some(PyObject::Property {
+                        fget,
+                        fset,
+                        fdel,
+                        doc,
+                    }) => (*fget, *fset, *fdel, *doc),
+                    _ => (None, None, None, None),
+                };
+                match kind {
+                    BuiltinMethodKind::PropGetter => fget = new_fn,
+                    BuiltinMethodKind::PropSetter => fset = new_fn,
+                    BuiltinMethodKind::PropDeleter => fdel = new_fn,
+                    _ => {}
+                }
+                rt.alloc(PyObject::Property {
+                    fget,
+                    fset,
+                    fdel,
+                    doc,
+                })
+            })
+        }
+
+        // ---------------- Phase 8: generators, coroutines, ExceptionGroup, asyncio, contextvars ----------------
+        BuiltinMethodKind::GenSend => {
+            let sent = args.first().copied().unwrap_or(PyVal::NONE);
+            coro::gen_send(PyVal::from_obj(rid), sent)
+        }
+        BuiltinMethodKind::GenThrow => coro::gen_throw(PyVal::from_obj(rid), args),
+        BuiltinMethodKind::GenClose => coro::gen_close(PyVal::from_obj(rid)),
+        BuiltinMethodKind::GenIter | BuiltinMethodKind::AsyncGenAiter => PyVal::from_obj(rid),
+        BuiltinMethodKind::GenNext => coro::gen_send(PyVal::from_obj(rid), PyVal::NONE),
+        BuiltinMethodKind::AsyncGenAnext => coro::async_gen_anext(PyVal::from_obj(rid)),
+        BuiltinMethodKind::ExcGroupSplit => coro::exc_group_method_split(PyVal::from_obj(rid), args),
+        BuiltinMethodKind::ExcGroupSubgroup => {
+            coro::exc_group_method_subgroup(PyVal::from_obj(rid), args)
+        }
+        BuiltinMethodKind::TaskDone => coro::task_done(rid),
+        BuiltinMethodKind::TaskResult => coro::task_result(rid),
+        BuiltinMethodKind::ContextVarGet => coro::contextvar_get(rid, args),
+        BuiltinMethodKind::ContextVarSet => coro::contextvar_set(rid, args),
+        BuiltinMethodKind::ContextVarReset => coro::contextvar_reset(rid, args),
+        BuiltinMethodKind::ContextRun => coro::context_run(rid, args, kw),
+        BuiltinMethodKind::ContextCopy => coro::context_copy(rid),
+        BuiltinMethodKind::ContextGet => coro::context_get(rid, args),
+    }
+}
+
+fn simple_str_format(tmpl: &str, args: &[PyVal], kw: &[(String, PyVal)]) -> String {
+    let mut out = String::with_capacity(tmpl.len());
+    let chars: Vec<char> = tmpl.chars().collect();
+    let mut i = 0usize;
+    let mut auto_idx = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                out.push('{');
+                i += 2;
+                continue;
+            }
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                let field: String = chars[i + 1..i + 1 + end].iter().collect();
+                let (name_part, spec_part) = match field.split_once(':') {
+                    Some((n, s)) => (n, s),
+                    None => (field.as_str(), ""),
+                };
+                let val = if name_part.is_empty() {
+                    let v = args.get(auto_idx).copied().unwrap_or(PyVal::NONE);
+                    auto_idx += 1;
+                    v
+                } else if let Ok(idx) = name_part.parse::<usize>() {
+                    args.get(idx).copied().unwrap_or(PyVal::NONE)
+                } else {
+                    kw.iter()
+                        .find(|(k, _)| k == name_part)
+                        .map_or(PyVal::NONE, |(_, v)| *v)
+                };
+                out.push_str(&fmt::apply_format_spec(val, spec_part));
+                i = i + 2 + end;
+                continue;
+            }
+        } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+            out.push('}');
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}

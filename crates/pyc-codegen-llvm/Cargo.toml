@@ -1,0 +1,13 @@
+[package]
+name = "pyc-codegen-llvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-ir = { workspace = true }
+pyc-rt = { workspace = true }
+rustc-hash = { workspace = true }

@@ -1,0 +1,26 @@
+//! Phase 6 Runtime (`pyc-rt`): IEEE-754 64-bit NaN-boxed `PyVal`, pinned slab allocator,
+//! PEP 703-style biased reference counting, trial-deletion cycle GC, `weakref`,
+//! OS multi-threading (`threading`/`queue`), and thin C-ABI linkage shim.
+
+pub mod buffer_ops;
+pub mod native_ffi;
+pub mod builtins;
+pub mod coro;
+pub mod ffi;
+pub mod fmt;
+pub mod gc;
+pub mod heap;
+pub mod hooks;
+pub mod ic;
+pub mod list_storage;
+pub mod object_model;
+pub mod ops;
+pub mod pgo;
+pub mod shape;
+pub mod threading;
+pub mod val;
+pub mod venv;
+
+pub use heap::{init_runtime, reset_runtime};
+pub use list_storage::{ListStorage, PyList};
+pub use val::{ObjId, PyVal};

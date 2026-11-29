@@ -1,0 +1,19 @@
+[package]
+name = "pyc-linker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-ast.workspace = true
+pyc-codegen.workspace = true
+pyc-ir.workspace = true
+pyc-opt.workspace = true
+pyc-parser.workspace = true
+pyc-rt.workspace = true
+pyc-sema.workspace = true
+pyc-source.workspace = true
+rustc-hash.workspace = true

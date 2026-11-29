@@ -1,0 +1,20 @@
+//! Phase 3: Typed CFG + SSA IR (`pyc-ir`), lowering from Unified AST + SemanticModel,
+//! structural SSA verifier, and textual IR pretty-printer.
+
+pub mod coro_split;
+pub mod dump;
+pub mod ir;
+pub mod lower;
+pub mod native_stub;
+pub mod verify;
+
+pub use dump::dump_module;
+pub use ir::{
+    BasicBlock, BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType,
+    LocalDecl, LocalId, NativeTy, Terminator, UnaryOpKind, ValueId,
+};
+pub use lower::{
+    lower_module, lower_module_with_options, lower_module_with_source, lower_module_with_stubs,
+};
+pub use native_stub::{NativeStub, NativeStubTable, detect_native_stubs};
+pub use verify::verify_module;

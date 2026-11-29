@@ -1,0 +1,228 @@
+//! Phase 17 runtime support for `IrOp::CallNative` (`pyc-bindgen` generated zero-`PyObject` FFI).
+//!
+//! * [`native_resolve`] lazily `dlopen`s a shared library and `dlsym`s a symbol exactly once per call
+//!   site (the compiled code caches the returned function pointer in a writable data slot).
+//! * [`native_arg_i64`] / [`native_arg_f64`] / [`native_arg_ptr`] convert boxed Python values into raw
+//!   C ABI scalars and pointers with CPython-style `TypeError`s (used only when the compiler could
+//!   not prove the argument is already an unboxed scalar).
+//! * [`native_ret_cstr`] converts a returned `char*` into a Python `str`.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::heap::{PyObject, with_rt, with_rt_mut};
+use crate::hooks::acquire_buffer_view_nocopy;
+use crate::list_storage::{BUF_KIND_F64, BUF_KIND_I64, BUF_KIND_U8, pin_buffer};
+use crate::val::PyVal;
+
+const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
+/// Maximum number of live NUL-terminated string conversions kept alive across nested native calls.
+const CSTR_RING: usize = 64;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
+}
+
+/// Native argument codes shared with `pyc_ir::NativeTy::code`.
+const CODE_CSTR: i32 = 13;
+const CODE_BUF_U8: i32 = 14;
+const CODE_BUF_I32: i32 = 15;
+const CODE_BUF_I64: i32 = 16;
+const CODE_BUF_F32: i32 = 17;
+const CODE_BUF_F64: i32 = 18;
+
+type ResolveCache = HashMap<(String, String), u64>;
+
+fn resolve_cache() -> &'static Mutex<ResolveCache> {
+    static CACHE: OnceLock<Mutex<ResolveCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_dl_error() -> String {
+    // SAFETY: `dlerror` returns either NULL or a valid NUL-terminated string owned by libc.
+    let p = unsafe { dlerror() };
+    if p.is_null() {
+        "unknown dynamic loader error".to_owned()
+    } else {
+        // SAFETY: non-null pointer returned by `dlerror` is a valid C string.
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn raise(exc: &str, msg: String) {
+    let _ = with_rt_mut(|rt| rt.raise_msg(exc, msg));
+}
+
+/// Resolves `lib::sym` to a function address (`0` plus a pending `OSError`/`AttributeError` on failure).
+pub fn native_resolve(lib: &str, sym: &str) -> u64 {
+    let key = (lib.to_owned(), sym.to_owned());
+    if let Some(&addr) = resolve_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return addr;
+    }
+    let Ok(csym) = CString::new(sym) else {
+        raise("ValueError", format!("invalid native symbol name {sym:?}"));
+        return 0;
+    };
+    let handle = if lib.is_empty() {
+        // SAFETY: `dlopen(NULL, ...)` returns a handle for the main program and its global scope.
+        unsafe { dlopen(std::ptr::null(), RTLD_NOW | RTLD_GLOBAL) }
+    } else {
+        let Ok(clib) = CString::new(lib) else {
+            raise("ValueError", format!("invalid native library name {lib:?}"));
+            return 0;
+        };
+        // SAFETY: `clib` is a valid NUL-terminated string for the duration of the call.
+        unsafe { dlopen(clib.as_ptr(), RTLD_NOW | RTLD_GLOBAL) }
+    };
+    if handle.is_null() {
+        raise(
+            "OSError",
+            format!("cannot load native library '{lib}': {}", last_dl_error()),
+        );
+        return 0;
+    }
+    // SAFETY: `handle` is a live dlopen handle and `csym` is a valid C string.
+    let addr = unsafe { dlsym(handle, csym.as_ptr()) } as usize as u64;
+    if addr == 0 {
+        raise(
+            "AttributeError",
+            format!("native library '{lib}' has no symbol '{sym}'"),
+        );
+        return 0;
+    }
+    resolve_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, addr);
+    addr
+}
+
+/// Converts `v` (`int`/`bool`) into an `i64` register value (`TypeError` + `0` otherwise).
+pub fn native_arg_i64(v: PyVal) -> i64 {
+    if let Some(n) = with_rt(|rt| rt.as_i64(v)) {
+        return n;
+    }
+    let big_u64 = with_rt(|rt| {
+        v.as_obj().and_then(|id| match rt.get(id) {
+            Some(PyObject::BigInt(bi)) => bi.to_string().parse::<u64>().ok(),
+            _ => None,
+        })
+    });
+    if let Some(u) = big_u64 {
+        return u as i64;
+    }
+    raise(
+        "TypeError",
+        "native call: an integer is required".to_owned(),
+    );
+    0
+}
+
+/// Converts `v` (`float`/`int`/`bool`) into an `f64` register value (`TypeError` + `0.0` otherwise).
+pub fn native_arg_f64(v: PyVal) -> f64 {
+    if let Some(f) = v.as_float() {
+        return f;
+    }
+    if let Some(n) = with_rt(|rt| rt.as_i64(v)) {
+        return n as f64;
+    }
+    raise("TypeError", "native call: a float is required".to_owned());
+    0.0
+}
+
+thread_local! {
+    static CSTR_KEEPALIVE: RefCell<VecDeque<CString>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn keep_cstring(c: CString) -> u64 {
+    let ptr = c.as_ptr() as usize as u64;
+    CSTR_KEEPALIVE.with(|ring| {
+        let mut ring = ring.borrow_mut();
+        ring.push_back(c);
+        while ring.len() > CSTR_RING {
+            ring.pop_front();
+        }
+    });
+    ptr
+}
+
+fn view_ptr(v: PyVal, itemsize: usize, formats: &[&str]) -> Option<u64> {
+    let view = acquire_buffer_view_nocopy(v)?;
+    if view.ptr == 0 || view.ndim != 1 || view.itemsize != itemsize {
+        return None;
+    }
+    if view.strides.first().copied() != Some(itemsize as isize) {
+        return None;
+    }
+    if !formats.contains(&view.format.as_str()) {
+        return None;
+    }
+    Some(view.ptr as u64)
+}
+
+/// Converts `v` into a raw pointer according to `code` (`cstr` or one of the contiguous buffer kinds).
+/// `None` maps to a NULL pointer. Returns `0` with a pending `TypeError` when the object is unsuitable.
+pub fn native_arg_ptr(v: PyVal, code: i32) -> u64 {
+    if v == PyVal::NONE {
+        return 0;
+    }
+    let ptr = match code {
+        CODE_CSTR => {
+            let text: Option<Vec<u8>> = with_rt(|rt| {
+                v.as_obj().and_then(|id| match rt.get(id) {
+                    Some(PyObject::Str(s)) => Some(s.as_bytes().to_vec()),
+                    Some(PyObject::Bytes(b)) => Some(b.clone()),
+                    _ => None,
+                })
+            });
+            text.and_then(|bytes| CString::new(bytes).ok())
+                .map(keep_cstring)
+        }
+        CODE_BUF_U8 => pin_buffer(v, BUF_KIND_U8, false)
+            .map(|(p, _)| p as u64)
+            .or_else(|| view_ptr(v, 1, &["B", "b", "c"])),
+        CODE_BUF_I64 => pin_buffer(v, BUF_KIND_I64, false)
+            .map(|(p, _)| p as u64)
+            .or_else(|| view_ptr(v, 8, &["q", "l"])),
+        CODE_BUF_F64 => pin_buffer(v, BUF_KIND_F64, false)
+            .map(|(p, _)| p as u64)
+            .or_else(|| view_ptr(v, 8, &["d"])),
+        CODE_BUF_I32 => view_ptr(v, 4, &["i", "l"]),
+        CODE_BUF_F32 => view_ptr(v, 4, &["f"]),
+        _ => None,
+    };
+    match ptr {
+        Some(p) => p,
+        None => {
+            raise(
+                "TypeError",
+                "native call: argument does not provide a compatible contiguous buffer or string"
+                    .to_owned(),
+            );
+            0
+        }
+    }
+}
+
+/// Converts a returned `char*` into a Python `str` (`None` for NULL).
+pub fn native_ret_cstr(ptr: u64) -> PyVal {
+    if ptr == 0 {
+        return PyVal::NONE;
+    }
+    // SAFETY: the native callee contract guarantees a valid NUL-terminated C string.
+    let text = unsafe { CStr::from_ptr(ptr as usize as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    with_rt_mut(|rt| rt.make_str(text))
+}
