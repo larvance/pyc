@@ -600,7 +600,7 @@ unsafe fn pyval_to_cpy(api: &CPyApi, v: PyVal) -> *mut CPythonObject {
             Some(PycObj::Str(s)) => Snap::Str(s.clone()),
             Some(PycObj::Bytes(b)) => Snap::Bytes(b.clone()),
             Some(PycObj::Tuple(xs)) => Snap::Tuple(xs.clone()),
-            Some(PycObj::Dict(ps)) => Snap::Dict(ps.clone()),
+            Some(PycObj::Dict(d)) => Snap::Dict(d.pairs_vec()),
             Some(
                 PycObj::Func(_)
                 | PycObj::NativeFn { .. }
@@ -752,7 +752,7 @@ unsafe fn cpy_to_pyval_owned(api: &'static CPyApi, ptr: *mut CPythonObject) -> P
             let pv = unsafe { cpy_to_pyval_owned(api, v) };
             pairs.push((pk, pv));
         }
-        Some(with_rt_mut(|rt| rt.alloc(PycObj::Dict(pairs))))
+        Some(pyc_rt::dict_storage::alloc_dict_from_pairs(pairs))
     } else {
         None
     };
@@ -1367,9 +1367,7 @@ fn sync_pyc_sys_path_to_cpython(api: &CPyApi) {
             .copied()
             .and_then(PyVal::as_obj)
             .and_then(|sid| match rt.get(sid) {
-                Some(PycObj::Module { attrs, .. }) => {
-                    attrs.iter().find(|(k, _)| k == "path").map(|(_, v)| *v)
-                }
+                Some(PycObj::Module { attrs, .. }) => attrs.get("path"),
                 _ => None,
             })
             .and_then(PyVal::as_obj);

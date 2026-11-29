@@ -443,11 +443,7 @@ fn invoke_c_method(
                 let kw_ptr = if kw.is_empty() {
                     std::ptr::null_mut()
                 } else {
-                    let pairs: Vec<(PyVal, PyVal)> = kw
-                        .iter()
-                        .map(|(k, v)| (with_rt_mut(|rt| rt.make_str(k.clone())), *v))
-                        .collect();
-                    let dv = with_rt_mut(|rt| rt.alloc(PycObj::Dict(pairs)));
+                    let dv = with_rt_mut(|rt| rt.make_str_dict(kw));
                     box_pyval(dv)
                 };
                 let f: PyCFunctionWithKw = unsafe { std::mem::transmute(meth_addr) };
@@ -491,11 +487,7 @@ fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
             let kw_ptr = if kw.is_empty() {
                 std::ptr::null_mut()
             } else {
-                let pairs: Vec<(PyVal, PyVal)> = kw
-                    .iter()
-                    .map(|(k, v)| (with_rt_mut(|rt| rt.make_str(k.clone())), *v))
-                    .collect();
-                let dv = with_rt_mut(|rt| rt.alloc(PycObj::Dict(pairs)));
+                let dv = with_rt_mut(|rt| rt.make_str_dict(kw));
                 box_pyval(dv)
             };
 
@@ -998,7 +990,7 @@ pub unsafe extern "C" fn pyc_PyModule_Create2(
     let mod_val = with_rt_mut(|rt| {
         rt.alloc(PycObj::Module {
             name: name.clone(),
-            attrs: attrs.clone(),
+            attrs: pyc_rt::OrderedAttrMap::from_vec(attrs.clone()),
         })
     });
     let mod_bits = mod_val.to_bits();
@@ -1027,7 +1019,7 @@ pub unsafe extern "C" fn pyc_PyModule_Create2(
         if let Some(id) = mod_val.as_obj()
             && let Some(PycObj::Module { attrs: ma, .. }) = rt.get_mut(id)
         {
-            *ma = attrs;
+            *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
         }
     });
     mod_ptr
@@ -1050,11 +1042,7 @@ pub unsafe extern "C" fn pyc_PyModule_AddObject(
         if let Some(id) = mval.as_obj()
             && let Some(PycObj::Module { attrs, .. }) = rt.get_mut(id)
         {
-            if let Some((_, slot)) = attrs.iter_mut().find(|(ak, _)| ak == &k) {
-                *slot = vval;
-            } else {
-                attrs.push((k, vval));
-            }
+            let _ = attrs.set(k, vval);
         }
     });
     0
@@ -1406,7 +1394,7 @@ pub unsafe extern "C" fn pyc_PyTuple_SetItem(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_PyDict_New() -> *mut PycPyObject {
-    let pv = with_rt_mut(|rt| rt.alloc(PycObj::Dict(Vec::new())));
+    let pv = with_rt_mut(|rt| rt.make_dict_empty());
     box_pyval(pv)
 }
 
@@ -1440,13 +1428,7 @@ pub unsafe extern "C" fn pyc_PyDict_GetItemString(
     let ks = unsafe { CStr::from_ptr(key) }.to_string_lossy();
     let found = with_rt(|rt| {
         dv.as_obj().and_then(|id| match rt.get(id) {
-            Some(PycObj::Dict(pairs)) => pairs.iter().find_map(|&(k, v)| {
-                let kmatch = k.as_obj().and_then(|kid| match rt.get(kid) {
-                    Some(PycObj::Str(s)) => Some(s.as_str() == ks.as_ref()),
-                    _ => None,
-                });
-                if kmatch == Some(true) { Some(v) } else { None }
-            }),
+            Some(PycObj::Dict(dict)) => dict.get_str(rt, ks.as_ref()),
             _ => None,
         })
     });
@@ -1462,7 +1444,7 @@ pub unsafe extern "C" fn pyc_PyDict_Size(d: *mut PycPyObject) -> isize {
     with_rt(|rt| {
         dv.as_obj()
             .and_then(|id| match rt.get(id) {
-                Some(PycObj::Dict(ps)) => Some(ps.len() as isize),
+                Some(PycObj::Dict(dict)) => Some(dict.len() as isize),
                 _ => None,
             })
             .unwrap_or(-1)
@@ -1500,9 +1482,9 @@ pub unsafe extern "C" fn pyc_PyObject_Call(
         with_rt(|rt| {
             kv.as_obj()
                 .and_then(|id| match rt.get(id) {
-                    Some(PycObj::Dict(ps)) => Some(
-                        ps.iter()
-                            .filter_map(|&(k, v)| {
+                    Some(PycObj::Dict(dict)) => Some(
+                        dict.iter_pairs()
+                            .filter_map(|(k, v)| {
                                 k.as_obj().and_then(|kid| match rt.get(kid) {
                                     Some(PycObj::Str(s)) => Some((s.clone(), v)),
                                     _ => None,
@@ -1965,7 +1947,7 @@ unsafe extern "C" fn hpy_tuple_from_array(
 }
 
 unsafe extern "C" fn hpy_dict_new(_ctx: *mut HPyContext) -> HPy {
-    hpy_owned(with_rt_mut(|rt| rt.alloc(PycObj::Dict(Vec::new()))))
+    hpy_owned(with_rt_mut(|rt| rt.make_dict_empty()))
 }
 
 unsafe extern "C" fn hpy_length(_ctx: *mut HPyContext, h: HPy) -> isize {
@@ -2051,9 +2033,9 @@ unsafe extern "C" fn hpy_call_tuple_dict(
             kw.to_val()
                 .as_obj()
                 .and_then(|id| match rt.get(id) {
-                    Some(PycObj::Dict(ps)) => Some(
-                        ps.iter()
-                            .filter_map(|&(k, v)| {
+                    Some(PycObj::Dict(dict)) => Some(
+                        dict.iter_pairs()
+                            .filter_map(|(k, v)| {
                                 k.as_obj().and_then(|kid| match rt.get(kid) {
                                     Some(PycObj::Str(s)) => Some((s.clone(), v)),
                                     _ => None,
@@ -2115,7 +2097,7 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
         let ns = rt.make_str(name.clone());
         rt.alloc(PycObj::Module {
             name: name.clone(),
-            attrs: vec![("__name__".to_owned(), ns)],
+            attrs: pyc_rt::OrderedAttrMap::from_vec(vec![("__name__".to_owned(), ns)]),
         })
     });
     let self_h = HPy::from_val(mod_val);
@@ -2184,7 +2166,7 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
         if let Some(id) = mod_val.as_obj()
             && let Some(PycObj::Module { attrs: ma, .. }) = rt.get_mut(id)
         {
-            *ma = attrs;
+            *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
         }
     });
     self_h
@@ -2255,9 +2237,7 @@ fn collect_search_dirs() -> Vec<PathBuf> {
             .copied()
             .and_then(PyVal::as_obj)
             .and_then(|sid| match rt.get(sid) {
-                Some(PycObj::Module { attrs, .. }) => {
-                    attrs.iter().find(|(k, _)| k == "path").map(|(_, v)| *v)
-                }
+                Some(PycObj::Module { attrs, .. }) => attrs.get("path"),
                 _ => None,
             })
             .and_then(PyVal::as_obj);

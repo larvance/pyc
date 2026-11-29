@@ -10,6 +10,7 @@ use num_bigint::BigInt;
 use num_traits::{Num, Signed, Zero};
 
 use crate::coro;
+use crate::dict_storage::{self, DictViewKind, OrderedAttrMap, PyDict, PySet};
 use crate::fmt;
 use crate::gc;
 use crate::heap::{
@@ -40,7 +41,7 @@ pub fn init_builtins() {
             metaclass: PyVal::NONE,
             slots: None,
             has_dict: false,
-            attrs: vec![("__new__".to_owned(), obj_new)],
+            attrs: OrderedAttrMap::from_vec(vec![("__new__".to_owned(), obj_new)]),
             builtin_type: Some(BuiltinType::Object),
             is_exception: false,
         }));
@@ -63,10 +64,10 @@ pub fn init_builtins() {
             metaclass: PyVal::NONE,
             slots: None,
             has_dict: false,
-            attrs: vec![
+            attrs: OrderedAttrMap::from_vec(vec![
                 ("__new__".to_owned(), type_new),
                 ("__call__".to_owned(), type_call),
-            ],
+            ]),
             builtin_type: Some(BuiltinType::Type),
             is_exception: false,
         }));
@@ -96,7 +97,7 @@ pub fn init_builtins() {
                 metaclass: type_cls,
                 slots: None,
                 has_dict: false,
-                attrs: Vec::new(),
+                attrs: OrderedAttrMap::new(),
                 builtin_type: Some(bt),
                 is_exception: false,
             }));
@@ -120,7 +121,7 @@ pub fn init_builtins() {
         let _ = reg_type("bytes", BuiltinType::Bytes, obj_cls);
         let _ = reg_type("list", BuiltinType::List, obj_cls);
         let _ = reg_type("tuple", BuiltinType::Tuple, obj_cls);
-        let _ = reg_type("dict", BuiltinType::Dict, obj_cls);
+        let dict_cls = reg_type("dict", BuiltinType::Dict, obj_cls);
         let _ = reg_type("set", BuiltinType::Set, obj_cls);
         let _ = reg_type("range", BuiltinType::Range, obj_cls);
         let _ = reg_type("slice", BuiltinType::Slice, obj_cls);
@@ -128,6 +129,38 @@ pub fn init_builtins() {
         let _ = reg_type("classmethod", BuiltinType::ClassMethod, obj_cls);
         let _ = reg_type("staticmethod", BuiltinType::StaticMethod, obj_cls);
         let _ = reg_type("super", BuiltinType::Super, obj_cls);
+
+        let fromkeys_fn = rt.alloc(PyObject::NativeFn {
+            name: "fromkeys".to_owned(),
+            func: NativeFnWrapper(Arc::new(|args, _| {
+                // ClassMethod passes `(cls, iterable[, value])`.
+                let Some(&iterable) = args.get(1) else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "fromkeys expected at least 1 argument")
+                    });
+                };
+                let value = args.get(2).copied().unwrap_or(PyVal::NONE);
+                let keys = ops::collect_iterable(iterable);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                let d = with_rt_mut(|rt| rt.alloc(PyObject::Dict(PyDict::with_capacity(keys.len()))));
+                if let Some(did) = d.as_obj() {
+                    for k in keys {
+                        if dict_storage::dict_set(did, k, value).is_err() {
+                            return PyVal::NONE;
+                        }
+                    }
+                }
+                d
+            })),
+        });
+        let fromkeys_cm = rt.alloc(PyObject::ClassMethod(fromkeys_fn));
+        if let Some(dcid) = dict_cls.as_obj()
+            && let Some(PyObject::Class(dc)) = rt.get_mut(dcid)
+        {
+            dc.attrs.set("fromkeys".to_owned(), fromkeys_cm);
+        }
 
         let mut reg_internal_type = |name: &str, bt: BuiltinType| {
             let cls = rt.alloc(PyObject::Class(PyClass {
@@ -139,7 +172,7 @@ pub fn init_builtins() {
                 metaclass: type_cls,
                 slots: None,
                 has_dict: false,
-                attrs: Vec::new(),
+                attrs: OrderedAttrMap::new(),
                 builtin_type: Some(bt),
                 is_exception: false,
             }));
@@ -167,6 +200,9 @@ pub fn init_builtins() {
         reg_internal_type("Context", BuiltinType::Context);
         reg_internal_type("Token", BuiltinType::Token);
         reg_internal_type("Task", BuiltinType::Task);
+        reg_internal_type("dict_keys", BuiltinType::DictKeys);
+        reg_internal_type("dict_values", BuiltinType::DictValues);
+        reg_internal_type("dict_items", BuiltinType::DictItems);
 
         // 2. Standard Python exception hierarchy.
         let mut reg_exc = |name: &str, base: PyVal| -> PyVal {
@@ -180,7 +216,7 @@ pub fn init_builtins() {
                 metaclass: type_cls,
                 slots: None,
                 has_dict: true,
-                attrs: Vec::new(),
+                attrs: OrderedAttrMap::new(),
                 builtin_type: Some(BuiltinType::Exception),
                 is_exception: true,
             }));
@@ -247,7 +283,7 @@ pub fn init_builtins() {
             metaclass: type_cls,
             slots: None,
             has_dict: true,
-            attrs: Vec::new(),
+            attrs: OrderedAttrMap::new(),
             builtin_type: Some(BuiltinType::Exception),
             is_exception: true,
         }));
@@ -366,7 +402,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "math".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "sys" => {
@@ -522,7 +558,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     .into_iter()
                     .map(|(k, v)| (rt.make_str(k), v))
                     .collect();
-                let modules_dict = rt.alloc(PyObject::Dict(mod_pairs));
+                let modules_dict = rt.make_dict_fast(mod_pairs);
                 let mut attrs = vec![
                     ("maxsize".to_owned(), maxsize),
                     ("platform".to_owned(), plat),
@@ -545,7 +581,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 }
                 rt.alloc(PyObject::Module {
                     name: "sys".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "time" => {
@@ -556,7 +592,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "time".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "functools" => {
@@ -566,7 +602,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 )];
                 rt.alloc(PyObject::Module {
                     name: "functools".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "gc" => {
@@ -580,7 +616,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "gc".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "weakref" => {
@@ -590,7 +626,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 )];
                 rt.alloc(PyObject::Module {
                     name: "weakref".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "threading" => {
@@ -603,7 +639,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "threading".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "_thread" => {
@@ -613,7 +649,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "_thread".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "queue" => {
@@ -623,7 +659,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 )];
                 rt.alloc(PyObject::Module {
                     name: "queue".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "asyncio" => {
@@ -635,7 +671,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "asyncio".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "contextvars" => {
@@ -646,7 +682,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 ];
                 rt.alloc(PyObject::Module {
                     name: "contextvars".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "builtins" => {
@@ -654,7 +690,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     rt.builtins.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 rt.alloc(PyObject::Module {
                     name: "builtins".to_owned(),
-                    attrs,
+                    attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
             "pyc_bundle" => {
@@ -723,12 +759,12 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                 });
                 rt.alloc(PyObject::Module {
                     name: "pyc_bundle".to_owned(),
-                    attrs: vec![
+                    attrs: OrderedAttrMap::from_vec(vec![
                         ("list_assets".to_owned(), list_assets),
                         ("has_asset".to_owned(), has_asset),
                         ("read_bytes".to_owned(), read_bytes),
                         ("read_text".to_owned(), read_text),
-                    ],
+                    ]),
                 })
             }
             _ => return None,
@@ -1138,7 +1174,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             with_rt_mut(|rt| rt.alloc(PyObject::Tuple(items)))
         }
         BuiltinId::Dict => {
-            let dict = with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new())));
+            let dict = with_rt_mut(|rt| rt.make_dict_empty());
             if let Some(&src) = args.first() {
                 let is_dict = with_rt(|rt| {
                     src.as_obj()
@@ -1148,10 +1184,26 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     ops::py_dict_update(dict, src);
                 } else {
                     let pairs = ops::collect_iterable(src);
+                    if ops::has_exc() {
+                        return PyVal::NONE;
+                    }
                     for p in pairs {
                         let kv = ops::collect_iterable(p);
+                        if ops::has_exc() {
+                            return PyVal::NONE;
+                        }
                         if kv.len() == 2 {
                             ops::py_dict_set(dict, kv[0], kv[1]);
+                            if ops::has_exc() {
+                                return PyVal::NONE;
+                            }
+                        } else {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg(
+                                    "ValueError",
+                                    format!("dictionary update sequence element has length {}; 2 is required", kv.len()),
+                                )
+                            });
                         }
                     }
                 }
@@ -1163,7 +1215,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             dict
         }
         BuiltinId::Set => {
-            let set = with_rt_mut(|rt| rt.alloc(PyObject::Set(Vec::new())));
+            let set = with_rt_mut(|rt| rt.make_set_empty());
             if let Some(&src) = args.first() {
                 ops::py_set_update(set, src);
             }
@@ -1334,6 +1386,28 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             if let Some(m) = dunder {
                 return ops::call_value(m, &[src], &[]);
             }
+            let dict_rev = with_rt_mut(|rt| {
+                let oid = src.as_obj()?;
+                let (did, kind) = match rt.get(oid) {
+                    Some(PyObject::Dict(_)) => (oid, DictViewKind::Keys),
+                    Some(PyObject::DictView { dict_id, kind }) => (*dict_id, *kind),
+                    _ => return None,
+                };
+                let (len, sv) = match rt.get(did) {
+                    Some(PyObject::Dict(d)) => (d.entries.len(), d.size_version),
+                    _ => return None,
+                };
+                Some(rt.alloc(PyObject::Iterator(PyIter::DictIter {
+                    dict_id: did,
+                    next_idx: len,
+                    kind,
+                    expected_size_version: sv,
+                    reverse: true,
+                })))
+            });
+            if let Some(it) = dict_rev {
+                return it;
+            }
             let mut items = ops::collect_iterable(src);
             items.reverse();
             with_rt_mut(|rt| rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 })))
@@ -1492,22 +1566,10 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(&v) = args.first() else {
                 return with_rt_mut(|rt| rt.raise_msg("TypeError", "hash() takes exactly one argument"));
             };
-            let dunder = with_rt(|rt| {
-                if let Some(oid) = v.as_obj()
-                    && let Some(PyObject::Instance(inst)) = rt.get(oid)
-                {
-                    return rt.class_lookup(inst.class, "__hash__");
-                }
-                None
-            });
-            if let Some(h) = dunder {
-                if h.is_none() {
-                    return with_rt_mut(|rt| rt.raise_msg("TypeError", "unhashable type"));
-                }
-                return ops::call_value(h, &[v], &[]);
+            match dict_storage::py_hash_u64(v) {
+                Some(h) => with_rt_mut(|rt| rt.make_int(h as i64)),
+                None => PyVal::NONE,
             }
-            let bits = v.to_bits();
-            with_rt_mut(|rt| rt.make_int((bits & 0x7FFF_FFFF_FFFF) as i64))
         }
         BuiltinId::Id => {
             let bits = args.first().map_or(0, |v| v.to_bits());
@@ -1764,13 +1826,13 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let v_slots = rt.make_int(rt.slots.len() as i64);
             let k_freed = rt.make_str("freed");
             let v_freed = rt.make_int(rt.total_freed as i64);
-            let d = rt.alloc(PyObject::Dict(vec![
+            let d = rt.make_dict_fast(vec![
                 (k_col, v_col),
                 (k_cld, v_cld),
                 (k_live, v_live),
                 (k_slots, v_slots),
                 (k_freed, v_freed),
-            ]));
+            ]);
             rt.make_list(vec![d])
         }),
         // Phase 6: Weakref
@@ -1833,7 +1895,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Vars => {
             let Some(&obj) = args.first() else {
-                return with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new())));
+                return with_rt_mut(|rt| rt.make_dict_empty());
             };
             ops::py_getattr(obj, "__dict__")
         }
@@ -1863,7 +1925,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                                 if let Some(cid) = m.as_obj()
                                     && let Some(PyObject::Class(c)) = rt.get(cid)
                                 {
-                                    for (k, _) in &c.attrs {
+                                    for (k, _) in c.attrs.as_slice() {
                                         push_uniq(k);
                                     }
                                 }
@@ -1874,14 +1936,14 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                                 if let Some(cid) = m.as_obj()
                                     && let Some(PyObject::Class(c)) = rt.get(cid)
                                 {
-                                    for (k, _) in &c.attrs {
+                                    for (k, _) in c.attrs.as_slice() {
                                         push_uniq(k);
                                     }
                                 }
                             }
                         }
                         Some(PyObject::Module { attrs, .. }) => {
-                            for (k, _) in attrs {
+                            for (k, _) in attrs.as_slice() {
                                 push_uniq(k);
                             }
                         }
@@ -2490,86 +2552,83 @@ pub fn call_builtin_method(
         // ---------------- dict methods ----------------
         BuiltinMethodKind::DictGet => {
             let Some(&key) = args.first() else {
-                return PyVal::NONE;
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "get expected at least 1 argument"));
             };
             let default = args.get(1).copied().unwrap_or(PyVal::NONE);
-            let pairs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.clone(),
-                _ => Vec::new(),
-            });
-            for (k, v) in pairs {
-                if ops::py_eq(k, key) {
-                    return v;
-                }
+            match dict_storage::dict_get(rid, key) {
+                Ok(Some(v)) => v,
+                Ok(None) => default,
+                Err(_) => PyVal::NONE,
             }
-            default
         }
-        BuiltinMethodKind::DictKeys => {
-            let keys: Vec<PyVal> = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.iter().map(|&(k, _)| k).collect(),
-                _ => Vec::new(),
-            });
-            with_rt_mut(|rt| rt.make_list(keys))
-        }
-        BuiltinMethodKind::DictValues => {
-            let vals: Vec<PyVal> = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.iter().map(|&(_, v)| v).collect(),
-                _ => Vec::new(),
-            });
-            with_rt_mut(|rt| rt.make_list(vals))
-        }
-        BuiltinMethodKind::DictItems => {
-            let pairs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.clone(),
-                _ => Vec::new(),
-            });
-            with_rt_mut(|rt| {
-                let tups: Vec<PyVal> = pairs
-                    .into_iter()
-                    .map(|(k, v)| rt.alloc(PyObject::Tuple(vec![k, v])))
-                    .collect();
-                rt.make_list(tups)
+        BuiltinMethodKind::DictKeys => with_rt_mut(|rt| {
+            rt.alloc(PyObject::DictView {
+                dict_id: rid,
+                kind: DictViewKind::Keys,
             })
-        }
+        }),
+        BuiltinMethodKind::DictValues => with_rt_mut(|rt| {
+            rt.alloc(PyObject::DictView {
+                dict_id: rid,
+                kind: DictViewKind::Values,
+            })
+        }),
+        BuiltinMethodKind::DictItems => with_rt_mut(|rt| {
+            rt.alloc(PyObject::DictView {
+                dict_id: rid,
+                kind: DictViewKind::Items,
+            })
+        }),
         BuiltinMethodKind::DictPop => {
             let Some(&key) = args.first() else {
                 return with_rt_mut(|rt| rt.raise_msg("TypeError", "pop expected at least 1 arg"));
             };
-            let pairs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.clone(),
-                _ => Vec::new(),
-            });
-            if let Some(pos) = pairs.iter().position(|&(k, _)| ops::py_eq(k, key)) {
-                let removed = with_rt_mut(|rt| {
-                    if let Some(PyObject::Dict(ps)) = rt.get_mut(rid)
-                        && pos < ps.len()
-                    {
-                        Some(ps.remove(pos))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((rk, rv)) = removed {
-                    dec_ref(rk);
+            match dict_storage::dict_remove(rid, key) {
+                Ok(Some(rv)) => {
                     if let Some(id) = rv.as_obj()
                         && has_active_temp_frame()
                     {
                         push_temp_root(id);
                     }
                     rv
-                } else {
-                    pairs[pos].1
                 }
-            } else if let Some(&def) = args.get(1) {
-                def
+                Ok(None) => {
+                    if let Some(&def) = args.get(1) {
+                        def
+                    } else {
+                        let ks = fmt::py_repr(key);
+                        with_rt_mut(|rt| rt.raise_msg("KeyError", ks))
+                    }
+                }
+                Err(_) => PyVal::NONE,
+            }
+        }
+        BuiltinMethodKind::DictPopItem => {
+            let popped = with_rt_mut(|rt| {
+                if let Some(PyObject::Dict(d)) = rt.get_mut(rid)
+                    && let Some((k, v)) = d.popitem()
+                {
+                    let tup = rt.alloc(PyObject::Tuple(vec![k, v]));
+                    return Some((tup, k, v));
+                }
+                let _ = rt.raise_msg("KeyError", "popitem(): dictionary is empty");
+                None
+            });
+            if let Some((tup, k, v)) = popped {
+                // `rt.alloc(Tuple)` incremented refs for `k` and `v`; release the dict's transferred refs.
+                dec_ref(k);
+                dec_ref(v);
+                tup
             } else {
-                let ks = fmt::py_repr(key);
-                with_rt_mut(|rt| rt.raise_msg("KeyError", ks))
+                PyVal::NONE
             }
         }
         BuiltinMethodKind::DictUpdate => {
             if let Some(&other) = args.first() {
                 ops::py_dict_update(recv, other);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
             }
             for (k, v) in kw {
                 let ks = with_rt_mut(|rt| rt.make_str(k.clone()));
@@ -2579,32 +2638,35 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::DictSetDefault => {
             let Some(&key) = args.first() else {
-                return PyVal::NONE;
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "setdefault expected at least 1 argument")
+                });
             };
             let default = args.get(1).copied().unwrap_or(PyVal::NONE);
-            let pairs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.clone(),
-                _ => Vec::new(),
-            });
-            for (k, v) in pairs {
-                if ops::py_eq(k, key) {
-                    return v;
+            match dict_storage::dict_get(rid, key) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    if dict_storage::dict_set(rid, key, default).is_err() {
+                        PyVal::NONE
+                    } else {
+                        default
+                    }
                 }
+                Err(_) => PyVal::NONE,
             }
-            ops::py_dict_set(recv, key, default);
-            default
         }
         BuiltinMethodKind::DictCopy => {
-            let pairs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Dict(ps)) => ps.clone(),
-                _ => Vec::new(),
+            let copied = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Dict(d)) => d.clone(),
+                _ => PyDict::new(),
             });
-            with_rt_mut(|rt| rt.alloc(PyObject::Dict(pairs)))
+            with_rt_mut(|rt| rt.alloc(PyObject::Dict(copied)))
         }
         BuiltinMethodKind::DictClear => {
             let old_ids: Vec<_> = with_rt_mut(|rt| {
-                if let Some(PyObject::Dict(ps)) = rt.get_mut(rid) {
-                    ps.drain(..)
+                if let Some(PyObject::Dict(d)) = rt.get_mut(rid) {
+                    d.clear()
+                        .into_iter()
                         .flat_map(|(k, v)| [k.as_obj(), v.as_obj()])
                         .flatten()
                         .collect()
@@ -2617,6 +2679,17 @@ pub fn call_builtin_method(
             }
             PyVal::NONE
         }
+        BuiltinMethodKind::DictViewIsDisjoint => {
+            let Some(&other) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "isdisjoint() takes exactly one argument")
+                });
+            };
+            let Some(sid) = dict_storage::materialize_as_set(recv) else {
+                return PyVal::NONE;
+            };
+            PyVal::from_bool(dict_storage::set_isdisjoint_iter(sid, other))
+        }
 
         // ---------------- set methods ----------------
         BuiltinMethodKind::SetAdd => {
@@ -2627,34 +2700,23 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::SetRemove | BuiltinMethodKind::SetDiscard => {
             if let Some(&target) = args.first() {
-                let xs = with_rt(|rt| match rt.get(rid) {
-                    Some(PyObject::Set(xs)) => xs.clone(),
-                    _ => Vec::new(),
-                });
-                if let Some(pos) = xs.iter().position(|&x| ops::py_eq(x, target)) {
-                    let removed = with_rt_mut(|rt| {
-                        if let Some(PyObject::Set(s)) = rt.get_mut(rid)
-                            && pos < s.len()
-                        {
-                            Some(s.remove(pos))
-                        } else {
-                            None
+                match dict_storage::set_remove(rid, target) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if kind == BuiltinMethodKind::SetRemove {
+                            let ks = fmt::py_repr(target);
+                            return with_rt_mut(|rt| rt.raise_msg("KeyError", ks));
                         }
-                    });
-                    if let Some(old) = removed {
-                        dec_ref(old);
                     }
-                } else if kind == BuiltinMethodKind::SetRemove {
-                    let ks = fmt::py_repr(target);
-                    return with_rt_mut(|rt| rt.raise_msg("KeyError", ks));
+                    Err(_) => {}
                 }
             }
             PyVal::NONE
         }
         BuiltinMethodKind::SetPop => {
             let popped = with_rt_mut(|rt| {
-                if let Some(PyObject::Set(xs)) = rt.get_mut(rid)
-                    && let Some(v) = xs.pop()
+                if let Some(PyObject::Set(s)) = rt.get_mut(rid)
+                    && let Some(v) = s.pop()
                 {
                     return Some(v);
                 }
@@ -2675,90 +2737,128 @@ pub fn call_builtin_method(
         BuiltinMethodKind::SetUpdate => {
             for &a in args {
                 ops::py_set_update(recv, a);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
             }
             PyVal::NONE
         }
         BuiltinMethodKind::SetUnion => {
             let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
+                Some(PyObject::Set(s)) => s.clone(),
+                _ => PySet::new(),
             });
             let out = with_rt_mut(|rt| rt.alloc(PyObject::Set(base)));
             for &a in args {
                 ops::py_set_update(out, a);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
             }
             out
         }
         BuiltinMethodKind::SetIntersection => {
-            let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
-            });
-            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
-            let res: Vec<PyVal> = base
-                .into_iter()
-                .filter(|&x| other.iter().any(|&y| ops::py_eq(x, y)))
-                .collect();
-            with_rt_mut(|rt| rt.alloc(PyObject::Set(res)))
-        }
-        BuiltinMethodKind::SetDifference => {
-            let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
-            });
-            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
-            let res: Vec<PyVal> = base
-                .into_iter()
-                .filter(|&x| !other.iter().any(|&y| ops::py_eq(x, y)))
-                .collect();
-            with_rt_mut(|rt| rt.alloc(PyObject::Set(res)))
-        }
-        BuiltinMethodKind::SetSymmetricDifference => {
-            let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
-            });
-            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
-            let mut res: Vec<PyVal> = base
-                .iter()
-                .copied()
-                .filter(|&x| !other.iter().any(|&y| ops::py_eq(x, y)))
-                .collect();
-            for y in other {
-                if !base.iter().any(|&x| ops::py_eq(x, y)) && !res.iter().any(|&r| ops::py_eq(r, y))
-                {
-                    res.push(y);
+            let mut cur_id = rid;
+            let mut cur_val = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .map(|s| with_rt_mut(|rt| rt.alloc(PyObject::Set(s))))
+            .unwrap_or_else(|| with_rt_mut(|rt| rt.make_set_empty()));
+            if let Some(id) = cur_val.as_obj() {
+                cur_id = id;
+            }
+            for &a in args {
+                let Some(oid) = dict_storage::materialize_as_set(a) else {
+                    return PyVal::NONE;
+                };
+                cur_val = dict_storage::set_binop(ops::BINOP_BITAND, cur_id, oid);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if let Some(id) = cur_val.as_obj() {
+                    cur_id = id;
                 }
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Set(res)))
+            cur_val
+        }
+        BuiltinMethodKind::SetDifference => {
+            let mut cur_id = rid;
+            let mut cur_val = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .map(|s| with_rt_mut(|rt| rt.alloc(PyObject::Set(s))))
+            .unwrap_or_else(|| with_rt_mut(|rt| rt.make_set_empty()));
+            if let Some(id) = cur_val.as_obj() {
+                cur_id = id;
+            }
+            for &a in args {
+                let Some(oid) = dict_storage::materialize_as_set(a) else {
+                    return PyVal::NONE;
+                };
+                cur_val = dict_storage::set_binop(ops::BINOP_SUB, cur_id, oid);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if let Some(id) = cur_val.as_obj() {
+                    cur_id = id;
+                }
+            }
+            cur_val
+        }
+        BuiltinMethodKind::SetSymmetricDifference => {
+            let Some(&a) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "symmetric_difference() takes exactly one argument")
+                });
+            };
+            let Some(oid) = dict_storage::materialize_as_set(a) else {
+                return PyVal::NONE;
+            };
+            dict_storage::set_binop(ops::BINOP_BITXOR, rid, oid)
         }
         BuiltinMethodKind::SetIsSubset => {
-            let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
-            });
-            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
-            PyVal::from_bool(base.iter().all(|&x| other.iter().any(|&y| ops::py_eq(x, y))))
+            let Some(&a) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "issubset() takes exactly one argument")
+                });
+            };
+            let Some(oid) = dict_storage::materialize_as_set(a) else {
+                return PyVal::NONE;
+            };
+            PyVal::from_bool(dict_storage::set_issubset(rid, oid))
         }
         BuiltinMethodKind::SetIsSuperset => {
-            let base = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
-            });
-            let other = args.first().map_or_else(Vec::new, |&a| ops::collect_iterable(a));
-            PyVal::from_bool(other.iter().all(|&y| base.iter().any(|&x| ops::py_eq(x, y))))
+            let Some(&a) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "issuperset() takes exactly one argument")
+                });
+            };
+            let Some(oid) = dict_storage::materialize_as_set(a) else {
+                return PyVal::NONE;
+            };
+            PyVal::from_bool(dict_storage::set_issubset(oid, rid))
+        }
+        BuiltinMethodKind::SetIsDisjoint => {
+            let Some(&a) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "isdisjoint() takes exactly one argument")
+                });
+            };
+            PyVal::from_bool(dict_storage::set_isdisjoint_iter(rid, a))
         }
         BuiltinMethodKind::SetCopy => {
-            let xs = with_rt(|rt| match rt.get(rid) {
-                Some(PyObject::Set(xs)) => xs.clone(),
-                _ => Vec::new(),
+            let copied = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Set(s)) => s.clone(),
+                _ => PySet::new(),
             });
-            with_rt_mut(|rt| rt.alloc(PyObject::Set(xs)))
+            with_rt_mut(|rt| rt.alloc(PyObject::Set(copied)))
         }
         BuiltinMethodKind::SetClear => {
             let old_ids: Vec<_> = with_rt_mut(|rt| {
-                if let Some(PyObject::Set(xs)) = rt.get_mut(rid) {
-                    xs.drain(..).filter_map(PyVal::as_obj).collect()
+                if let Some(PyObject::Set(s)) = rt.get_mut(rid) {
+                    s.clear().into_iter().filter_map(PyVal::as_obj).collect()
                 } else {
                     Vec::new()
                 }

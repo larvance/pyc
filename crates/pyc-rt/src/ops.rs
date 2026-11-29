@@ -8,6 +8,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 
 use crate::builtins;
 use crate::coro;
+use crate::dict_storage::{self, DictViewKind};
 use crate::fmt;
 use crate::gc;
 use crate::heap::{
@@ -252,8 +253,11 @@ pub fn py_truthy(v: PyVal) -> bool {
             Some(PyObject::Bytes(b)) => !b.is_empty(),
             Some(PyObject::List(xs)) => !xs.is_empty(),
             Some(PyObject::Tuple(xs)) => !xs.is_empty(),
-            Some(PyObject::Dict(pairs)) => !pairs.is_empty(),
-            Some(PyObject::Set(xs)) => !xs.is_empty(),
+            Some(PyObject::Dict(d)) => !d.is_empty(),
+            Some(PyObject::Set(s)) => !s.is_empty(),
+            Some(PyObject::DictView { dict_id, .. }) => {
+                matches!(rt.get(*dict_id), Some(PyObject::Dict(d)) if !d.is_empty())
+            }
             Some(PyObject::Range { start, stop, step }) => range_len(*start, *stop, *step) > 0,
             _ => true,
         }
@@ -303,8 +307,12 @@ pub fn py_len(v: PyVal) -> Option<i64> {
             PyObject::Bytes(b) => Some(b.len() as i64),
             PyObject::List(xs) => Some(xs.len() as i64),
             PyObject::Tuple(xs) => Some(xs.len() as i64),
-            PyObject::Dict(pairs) => Some(pairs.len() as i64),
-            PyObject::Set(xs) => Some(xs.len() as i64),
+            PyObject::Dict(d) => Some(d.len() as i64),
+            PyObject::Set(s) => Some(s.len() as i64),
+            PyObject::DictView { dict_id, .. } => match rt.get(*dict_id) {
+                Some(PyObject::Dict(d)) => Some(d.len() as i64),
+                _ => Some(0),
+            },
             PyObject::Range { start, stop, step } => Some(range_len(*start, *stop, *step)),
             _ => None,
         }
@@ -692,93 +700,89 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 BINOP_BITOR | BINOP_BITAND | BINOP_SUB | BINOP_BITXOR,
                 Some(PyObject::Set(_)),
                 Some(PyObject::Set(_)),
+            )
+            | (
+                BINOP_BITOR | BINOP_BITAND | BINOP_SUB | BINOP_BITXOR,
+                Some(PyObject::DictView {
+                    kind: DictViewKind::Keys | DictViewKind::Items,
+                    ..
+                }),
+                _,
+            )
+            | (
+                BINOP_BITOR | BINOP_BITAND | BINOP_SUB | BINOP_BITXOR,
+                _,
+                Some(PyObject::DictView {
+                    kind: DictViewKind::Keys | DictViewKind::Items,
+                    ..
+                }),
             ) => {
-                // Handled below using structural `py_eq` without holding `RUNTIME` borrow!
+                // Handled below using O(N) hash operations without holding `RUNTIME` borrow!
                 PyVal::STOP_ITER
             }
             _ => rt.raise_msg("TypeError", "unsupported operand type(s) for binary operator"),
         }
     });
 
-    // Finish Dict `|` and Set `|`, `&`, `-`, `^` using full structural `py_eq`.
+    // Finish Dict `|`, Set `|`, `&`, `-`, `^`, and DictView set algebra without holding lock.
     if !res.is_stop_iter() {
         return res;
     }
 
     enum SetOrDict {
-        Dict(Vec<(PyVal, PyVal)>, Vec<(PyVal, PyVal)>),
-        Set(Vec<PyVal>, Vec<PyVal>),
+        Dict(ObjId, ObjId),
+        Set(ObjId, ObjId),
+        ViewSetLike,
     }
     let sd = with_rt(|rt| {
-        let (Some(aid), Some(bid)) = (lhs.as_obj(), rhs.as_obj()) else {
-            return None;
-        };
-        match (rt.get(aid), rt.get(bid)) {
-            (Some(PyObject::Dict(a)), Some(PyObject::Dict(b))) => {
-                Some(SetOrDict::Dict(a.clone(), b.clone()))
+        let (aid, bid) = (lhs.as_obj(), rhs.as_obj());
+        match (aid.and_then(|i| rt.get(i)), bid.and_then(|i| rt.get(i))) {
+            (Some(PyObject::Dict(_)), Some(PyObject::Dict(_))) => {
+                Some(SetOrDict::Dict(aid?, bid?))
             }
-            (Some(PyObject::Set(a)), Some(PyObject::Set(b))) => {
-                Some(SetOrDict::Set(a.clone(), b.clone()))
+            (Some(PyObject::Set(_)), Some(PyObject::Set(_))) => {
+                Some(SetOrDict::Set(aid?, bid?))
             }
-            _ => None,
+            _ => Some(SetOrDict::ViewSetLike),
         }
     });
 
     match sd {
-        Some(SetOrDict::Dict(mut a, b)) => {
-            for (k, v) in b {
-                if let Some((_, slot)) = a.iter_mut().find(|(ek, _)| py_eq(*ek, k)) {
-                    *slot = v;
-                } else {
-                    a.push((k, v));
+        Some(SetOrDict::Dict(aid, bid)) => {
+            let base = with_rt(|rt| match rt.get(aid) {
+                Some(PyObject::Dict(a)) => a.clone(),
+                _ => crate::dict_storage::PyDict::new(),
+            });
+            let out = with_rt_mut(|rt| rt.alloc(PyObject::Dict(base)));
+            let b_pairs = with_rt(|rt| match rt.get(bid) {
+                Some(PyObject::Dict(b)) => b.pairs_vec(),
+                _ => Vec::new(),
+            });
+            if let Some(oid) = out.as_obj() {
+                for (k, v) in b_pairs {
+                    if dict_storage::dict_set(oid, k, v).is_err() {
+                        return PyVal::NONE;
+                    }
                 }
             }
-            with_rt_mut(|rt| rt.alloc(PyObject::Dict(a)))
+            out
         }
-        Some(SetOrDict::Set(a, b)) => {
-            let out: Vec<PyVal> = match op {
-                BINOP_BITOR => {
-                    let mut res = a;
-                    for item in b {
-                        if !res.iter().any(|&x| py_eq(x, item)) {
-                            res.push(item);
-                        }
-                    }
-                    res
-                }
-                BINOP_BITAND => a
-                    .into_iter()
-                    .filter(|&x| b.iter().any(|&y| py_eq(x, y)))
-                    .collect(),
-                BINOP_SUB => a
-                    .into_iter()
-                    .filter(|&x| !b.iter().any(|&y| py_eq(x, y)))
-                    .collect(),
-                BINOP_BITXOR => {
-                    let mut res: Vec<PyVal> = a
-                        .iter()
-                        .copied()
-                        .filter(|&x| !b.iter().any(|&y| py_eq(x, y)))
-                        .collect();
-                    for item in b {
-                        if !a.iter().any(|&x| py_eq(x, item))
-                            && !res.iter().any(|&x| py_eq(x, item))
-                        {
-                            res.push(item);
-                        }
-                    }
-                    res
-                }
-                _ => Vec::new(),
+        Some(SetOrDict::Set(aid, bid)) => dict_storage::set_binop(op, aid, bid),
+        Some(SetOrDict::ViewSetLike) => {
+            let Some(sa) = dict_storage::materialize_as_set(lhs) else {
+                return PyVal::NONE;
             };
-            with_rt_mut(|rt| rt.alloc(PyObject::Set(out)))
+            let Some(sb) = dict_storage::materialize_as_set(rhs) else {
+                return PyVal::NONE;
+            };
+            dict_storage::set_binop(op, sa, sb)
         }
         None => PyVal::NONE,
     }
 }
 
 /// Dynamic in-place binary operator (`+=`, `-=`, `*=`, `|=`, etc.) honoring `__i<op>__` dunders
-/// and in-place container mutation (`list +=`, `dict |=`, `set |=`), falling back to [`py_binop`].
+/// and in-place container mutation (`list +=`, `dict |=`, `set |= &= -= ^=`), falling back to [`py_binop`].
 pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
     // 1. User instance `__i<op>__` hook first!
     let idunder = match op {
@@ -815,11 +819,12 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         }
     }
 
-    // 2. Built-in mutable container in-place operations (`list +=`, `dict |=`, `set |=`).
+    // 2. Built-in mutable container in-place operations (`list +=`, `dict |=`, `set |= &= -= ^=`).
     enum InplaceBuiltin {
         ListExtend,
         DictUpdate,
         SetUpdate,
+        SetInplaceOp(u8),
         Fallback,
     }
     let kind = with_rt(|rt| {
@@ -830,6 +835,9 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
             (BINOP_ADD, Some(PyObject::List(_))) => InplaceBuiltin::ListExtend,
             (BINOP_BITOR, Some(PyObject::Dict(_))) => InplaceBuiltin::DictUpdate,
             (BINOP_BITOR, Some(PyObject::Set(_))) => InplaceBuiltin::SetUpdate,
+            (BINOP_BITAND | BINOP_SUB | BINOP_BITXOR, Some(PyObject::Set(_))) => {
+                InplaceBuiltin::SetInplaceOp(op)
+            }
             _ => InplaceBuiltin::Fallback,
         }
     });
@@ -844,6 +852,51 @@ pub fn py_inplace_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         }
         InplaceBuiltin::SetUpdate => {
             py_set_update(lhs, rhs);
+            lhs
+        }
+        InplaceBuiltin::SetInplaceOp(sop) => {
+            let Some(lid) = lhs.as_obj() else {
+                return lhs;
+            };
+            let Some(rid) = rhs.as_obj() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "unsupported operand type(s) for set in-place op")
+                });
+            };
+            let is_rhs_set = with_rt(|rt| matches!(rt.get(rid), Some(PyObject::Set(_))));
+            if !is_rhs_set {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "unsupported operand type(s) for set in-place op")
+                });
+            }
+            let new_set_val = dict_storage::set_binop(sop, lid, rid);
+            if has_exc() {
+                return PyVal::NONE;
+            }
+            let new_set = with_rt(|rt| {
+                new_set_val.as_obj().and_then(|nid| match rt.get(nid) {
+                    Some(PyObject::Set(s)) => Some(s.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(ns) = new_set {
+                let evicted: Vec<_> = with_rt_mut(|rt| {
+                    let new_items: Vec<PyVal> = ns.items_vec();
+                    for v in new_items {
+                        rt.inc_ref_val(v);
+                    }
+                    if let Some(PyObject::Set(cur)) = rt.get_mut(lid) {
+                        let old = cur.clear();
+                        *cur = ns;
+                        old.into_iter().filter_map(PyVal::as_obj).collect()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if !evicted.is_empty() {
+                    crate::heap::dec_ref_many(evicted);
+                }
+            }
             lhs
         }
         InplaceBuiltin::Fallback => py_binop(op, lhs, rhs),
@@ -987,8 +1040,9 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
     enum Pair {
         Bool(bool),
         Seq(Vec<PyVal>, Vec<PyVal>),
-        Dict(Vec<(PyVal, PyVal)>, Vec<(PyVal, PyVal)>),
-        Set(Vec<PyVal>, Vec<PyVal>),
+        Dict(ObjId, ObjId),
+        Set(ObjId, ObjId),
+        SetLike,
     }
 
     let pair = with_rt_mut(|rt| {
@@ -1030,16 +1084,32 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
                 if x.len() != y.len() {
                     Pair::Bool(false)
                 } else {
-                    Pair::Dict(x.clone(), y.clone())
+                    Pair::Dict(aid, bid)
                 }
             }
             (Some(PyObject::Set(x)), Some(PyObject::Set(y))) => {
                 if x.len() != y.len() {
                     Pair::Bool(false)
                 } else {
-                    Pair::Set(x.clone(), y.clone())
+                    Pair::Set(aid, bid)
                 }
             }
+            (
+                Some(
+                    PyObject::Set(_)
+                    | PyObject::DictView {
+                        kind: DictViewKind::Keys | DictViewKind::Items,
+                        ..
+                    },
+                ),
+                Some(
+                    PyObject::Set(_)
+                    | PyObject::DictView {
+                        kind: DictViewKind::Keys | DictViewKind::Items,
+                        ..
+                    },
+                ),
+            ) => Pair::SetLike,
             _ => Pair::Bool(false),
         }
     });
@@ -1047,12 +1117,9 @@ pub fn py_eq(a: PyVal, b: PyVal) -> bool {
     match pair {
         Pair::Bool(eq) => eq,
         Pair::Seq(xs, ys) => xs.iter().zip(ys.iter()).all(|(&x, &y)| py_eq(x, y)),
-        Pair::Dict(xs, ys) => xs.iter().all(|&(k, v)| {
-            ys.iter()
-                .find(|&&(yk, _)| py_eq(k, yk))
-                .is_some_and(|&(_, yv)| py_eq(v, yv))
-        }),
-        Pair::Set(xs, ys) => xs.iter().all(|&x| ys.iter().any(|&y| py_eq(x, y))),
+        Pair::Dict(aid, bid) => dict_storage::dict_eq(aid, bid),
+        Pair::Set(aid, bid) => dict_storage::set_eq(aid, bid),
+        Pair::SetLike => dict_storage::set_like_eq(a, b),
     }
 }
 
@@ -1122,33 +1189,13 @@ pub fn py_order(a: PyVal, b: PyVal) -> Option<Ordering> {
 
 /// Checks Python membership (`needle in container`).
 pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
-    let custom = with_rt(|rt| {
-        let id = container.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt
-                .class_lookup(inst.class, "__contains__")
-                .map(|m| (m, false)),
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == "__contains__")
-                .map(|(_, m)| (*m, true)),
-            _ => None,
-        }
-    });
-    if let Some((m, bound)) = custom {
-        let res = if bound {
-            call_value(m, &[needle], &[])
-        } else {
-            call_value(m, &[container, needle], &[])
-        };
-        if !has_exc() {
-            return py_truthy(res);
-        }
-    }
-
     enum Check {
         Result(bool),
+        Custom(PyVal, bool),
         Items(Vec<PyVal>),
+        DictSlow(ObjId, dict_storage::FastPathErr),
+        SetSlow(ObjId, dict_storage::FastPathErr),
+        DictView(ObjId, DictViewKind),
         Iter(PyVal),
     }
 
@@ -1160,6 +1207,24 @@ pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
             return Check::Items(rt.list_to_vals(cid).unwrap_or_default());
         }
         match rt.get(cid) {
+            Some(PyObject::Dict(d)) => match dict_storage::dict_get_in_rt(rt, d, needle) {
+                Ok(opt) => Check::Result(opt.is_some()),
+                Err(err) => Check::DictSlow(cid, err),
+            },
+            Some(PyObject::Set(s)) => match dict_storage::set_contains_in_rt(rt, s, needle) {
+                Ok(b) => Check::Result(b),
+                Err(err) => Check::SetSlow(cid, err),
+            },
+            Some(PyObject::Instance(inst)) => match rt.class_lookup(inst.class, "__contains__") {
+                Some(m) => Check::Custom(m, false),
+                None => Check::Iter(container),
+            },
+            Some(PyObject::NativeObj { attrs, .. }) => {
+                match attrs.iter().find(|(k, _)| k == "__contains__") {
+                    Some((_, m)) => Check::Custom(*m, true),
+                    None => Check::Iter(container),
+                }
+            }
             Some(PyObject::Str(hay)) => {
                 let sub = needle.as_obj().and_then(|nid| match rt.get(nid) {
                     Some(PyObject::Str(s)) => Some(s.as_str()),
@@ -1170,12 +1235,8 @@ pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
                     None => Check::Result(false),
                 }
             }
-            Some(PyObject::Tuple(xs)) | Some(PyObject::Set(xs)) => {
-                Check::Items(xs.clone())
-            }
-            Some(PyObject::Dict(pairs)) => {
-                Check::Items(pairs.iter().map(|&(k, _)| k).collect())
-            }
+            Some(PyObject::Tuple(xs)) => Check::Items(xs.clone()),
+            Some(PyObject::DictView { dict_id, kind }) => Check::DictView(*dict_id, *kind),
             Some(PyObject::Range { start, stop, step }) => {
                 let Some(n) = rt.as_i64(needle) else {
                     return Check::Result(false);
@@ -1195,7 +1256,27 @@ pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
 
     match chk {
         Check::Result(b) => b,
+        Check::Custom(m, bound) => {
+            let res = if bound {
+                call_value(m, &[needle], &[])
+            } else {
+                call_value(m, &[container, needle], &[])
+            };
+            if has_exc() {
+                false
+            } else {
+                py_truthy(res)
+            }
+        }
         Check::Items(xs) => xs.iter().any(|&x| py_eq(needle, x)),
+        Check::DictSlow(did, err) => dict_storage::dict_get_finish(did, needle, Err(err))
+            .ok()
+            .flatten()
+            .is_some(),
+        Check::SetSlow(sid, err) => {
+            dict_storage::set_contains_finish(sid, needle, Err(err)).unwrap_or(false)
+        }
+        Check::DictView(did, kind) => dict_storage::dict_view_contains(did, kind, needle),
         Check::Iter(c) => {
             let it = py_get_iter(c);
             if has_exc() {
@@ -1307,6 +1388,29 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                     return res;
                 }
             }
+            let is_set_like_pair = with_rt(|rt| {
+                let is_sl = |v: PyVal| {
+                    v.as_obj().is_some_and(|id| {
+                        matches!(
+                            rt.get(id),
+                            Some(
+                                PyObject::Set(_)
+                                    | PyObject::DictView {
+                                        kind: DictViewKind::Keys | DictViewKind::Items,
+                                        ..
+                                    }
+                            )
+                        )
+                    })
+                };
+                is_sl(lhs) && is_sl(rhs)
+            });
+            if is_set_like_pair {
+                if let Some(b) = dict_storage::set_like_cmp(op, lhs, rhs) {
+                    return PyVal::from_bool(b);
+                }
+                return PyVal::NONE;
+            }
             if let Some(ord) = py_order(lhs, rhs) {
                 let res = match op {
                     CMP_LT => ord == Ordering::Less,
@@ -1396,48 +1500,38 @@ pub fn compute_slice_indices(
 
 /// Indexing & slicing read (`obj[key]`).
 pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
-    let custom = with_rt(|rt| {
-        let id = obj.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt
-                .class_lookup(inst.class, "__getitem__")
-                .map(|m| (m, false)),
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == "__getitem__")
-                .map(|(_, m)| (*m, true)),
-            _ => None,
-        }
-    });
-    if let Some((m, bound)) = custom {
-        return if bound {
-            call_value(m, &[key], &[])
-        } else {
-            call_value(m, &[obj, key], &[])
-        };
+    enum GetOutcome {
+        Done(PyVal),
+        Custom(PyVal, bool),
+        DictMissing,
+        DictSlow(ObjId, dict_storage::FastPathErr),
     }
 
-    // Dict lookup requires `py_eq`, so snapshot entries cleanly.
-    let dict_entries = with_rt(|rt| {
-        obj.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Dict(pairs)) => Some(pairs.clone()),
-            _ => None,
-        })
-    });
-    if let Some(pairs) = dict_entries {
-        for (k, v) in pairs {
-            if py_eq(k, key) {
-                return v;
-            }
-        }
-        let kstr = fmt::py_repr(key);
-        return with_rt_mut(|rt| rt.raise_msg("KeyError", kstr));
-    }
-
-    with_rt_mut(|rt| {
+    let outcome = with_rt_mut(|rt| {
         let Some(oid) = obj.as_obj() else {
-            return rt.raise_msg("TypeError", "object is not subscriptable");
+            return GetOutcome::Done(rt.raise_msg("TypeError", "object is not subscriptable"));
         };
+        match rt.get(oid) {
+            Some(PyObject::Dict(d)) => match dict_storage::dict_get_in_rt(rt, d, key) {
+                Ok(Some(v)) => return GetOutcome::Done(v),
+                Ok(None) => return GetOutcome::DictMissing,
+                Err(err) => return GetOutcome::DictSlow(oid, err),
+            },
+            Some(PyObject::Instance(inst)) => {
+                if let Some(m) = rt.class_lookup(inst.class, "__getitem__") {
+                    return GetOutcome::Custom(m, false);
+                }
+                return GetOutcome::Done(rt.raise_msg("TypeError", "object is not subscriptable"));
+            }
+            Some(PyObject::NativeObj { attrs, .. }) => {
+                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__getitem__") {
+                    return GetOutcome::Custom(*m, true);
+                }
+                return GetOutcome::Done(rt.raise_msg("TypeError", "object is not subscriptable"));
+            }
+            _ => {}
+        }
+
         let slice_spec = key.as_obj().and_then(|kid| match rt.get(kid) {
             Some(PyObject::Slice { start, stop, step }) => Some((*start, *stop, *step)),
             _ => None,
@@ -1561,240 +1655,275 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
             _ => GetRes::Err("TypeError", "object is not subscriptable"),
         };
 
-        match res {
+        let val = match res {
             GetRes::Val(v) => v,
             GetRes::Alloc(o) => rt.alloc(o),
             GetRes::Int(n) => rt.make_int(n),
             GetRes::Err(kind, msg) => rt.raise_msg(kind, msg),
+        };
+        GetOutcome::Done(val)
+    });
+
+    match outcome {
+        GetOutcome::Done(v) => v,
+        GetOutcome::Custom(m, bound) => {
+            if bound {
+                call_value(m, &[key], &[])
+            } else {
+                call_value(m, &[obj, key], &[])
+            }
         }
-    })
+        GetOutcome::DictMissing => {
+            let kstr = fmt::py_repr(key);
+            with_rt_mut(|rt| rt.raise_msg("KeyError", kstr))
+        }
+        GetOutcome::DictSlow(did, err) => match dict_storage::dict_get_finish(did, key, Err(err)) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                let kstr = fmt::py_repr(key);
+                with_rt_mut(|rt| rt.raise_msg("KeyError", kstr))
+            }
+            Err(_) => PyVal::NONE,
+        },
+    }
 }
 
 /// Subscript write (`obj[key] = val`).
 pub fn py_setitem(obj: PyVal, key: PyVal, val: PyVal) {
-    let custom = with_rt(|rt| {
-        let id = obj.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt
-                .class_lookup(inst.class, "__setitem__")
-                .map(|m| (m, false)),
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == "__setitem__")
-                .map(|(_, m)| (*m, true)),
-            _ => None,
-        }
-    });
-    if let Some((m, bound)) = custom {
-        let _ = if bound {
-            call_value(m, &[key, val], &[])
-        } else {
-            call_value(m, &[obj, key, val], &[])
-        };
-        return;
+    enum SetOutcome {
+        Done,
+        DecRef(PyVal),
+        Custom(PyVal, bool),
+        DictSlow(ObjId, dict_storage::FastPathErr),
     }
 
-    let is_dict = with_rt(|rt| {
-        obj.as_obj()
-            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
-    });
-    if is_dict {
-        py_dict_set(obj, key, val);
-        return;
-    }
-
-    let replaced = with_rt_mut(|rt| {
+    let outcome = with_rt_mut(|rt| {
         let Some(oid) = obj.as_obj() else {
             rt.raise_msg("TypeError", "object does not support item assignment");
-            return None;
+            return SetOutcome::Done;
         };
-        let int_idx = rt.as_i64(key);
-        let list_len = match rt.get(oid) {
-            Some(PyObject::List(xs)) => Some(xs.len()),
-            _ => None,
-        };
-        if let Some(len) = list_len {
-            if let Some(mut i) = int_idx {
-                if i < 0 {
-                    i += len as i64;
+        match rt.get(oid) {
+            Some(PyObject::Dict(_)) => match dict_storage::dict_set_in_rt(rt, oid, key, val) {
+                Ok(Some(old)) if old.as_obj().is_some() => SetOutcome::DecRef(old),
+                Ok(_) => SetOutcome::Done,
+                Err(err) => SetOutcome::DictSlow(oid, err),
+            },
+            Some(PyObject::Instance(inst)) => {
+                if let Some(m) = rt.class_lookup(inst.class, "__setitem__") {
+                    return SetOutcome::Custom(m, false);
                 }
-                if i >= 0 && (i as usize) < len {
-                    return rt.list_set(oid, i as usize, val);
-                }
-                rt.raise_msg("IndexError", "list assignment index out of range");
-            } else {
-                rt.raise_msg("TypeError", "list indices must be integers");
+                rt.raise_msg("TypeError", "object does not support item assignment");
+                SetOutcome::Done
             }
-        } else {
-            rt.raise_msg("TypeError", "object does not support item assignment");
+            Some(PyObject::NativeObj { attrs, .. }) => {
+                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__setitem__") {
+                    return SetOutcome::Custom(*m, true);
+                }
+                rt.raise_msg("TypeError", "object does not support item assignment");
+                SetOutcome::Done
+            }
+            Some(PyObject::List(xs)) => {
+                let len = xs.len();
+                if let Some(mut i) = rt.as_i64(key) {
+                    if i < 0 {
+                        i += len as i64;
+                    }
+                    if i >= 0 && (i as usize) < len {
+                        return match rt.list_set(oid, i as usize, val) {
+                            Some(old) if old.as_obj().is_some() => SetOutcome::DecRef(old),
+                            _ => SetOutcome::Done,
+                        };
+                    }
+                    rt.raise_msg("IndexError", "list assignment index out of range");
+                } else {
+                    rt.raise_msg("TypeError", "list indices must be integers");
+                }
+                SetOutcome::Done
+            }
+            _ => {
+                rt.raise_msg("TypeError", "object does not support item assignment");
+                SetOutcome::Done
+            }
         }
-        None
     });
-    if let Some(old) = replaced {
-        dec_ref(old);
+
+    match outcome {
+        SetOutcome::Done => {}
+        SetOutcome::DecRef(old) => dec_ref(old),
+        SetOutcome::Custom(m, bound) => {
+            let _ = if bound {
+                call_value(m, &[key, val], &[])
+            } else {
+                call_value(m, &[obj, key, val], &[])
+            };
+        }
+        SetOutcome::DictSlow(did, err) => {
+            let _ = dict_storage::dict_set_finish(did, key, val, Err(err));
+        }
     }
 }
 
 /// Subscript delete (`del obj[key]`).
 pub fn py_delitem(obj: PyVal, key: PyVal) {
-    let custom = with_rt(|rt| {
-        let id = obj.as_obj()?;
-        match rt.get(id) {
-            Some(PyObject::Instance(inst)) => rt
-                .class_lookup(inst.class, "__delitem__")
-                .map(|m| (m, false)),
-            Some(PyObject::NativeObj { attrs, .. }) => attrs
-                .iter()
-                .find(|(k, _)| k == "__delitem__")
-                .map(|(_, m)| (*m, true)),
-            _ => None,
-        }
-    });
-    if let Some((m, bound)) = custom {
-        let _ = if bound {
-            call_value(m, &[key], &[])
-        } else {
-            call_value(m, &[obj, key], &[])
-        };
-        return;
+    enum DelOutcome {
+        Done,
+        DecRef1(PyVal),
+        DecRef2(PyVal, PyVal),
+        Custom(PyVal, bool),
+        DictMissing,
+        DictSlow(ObjId, dict_storage::FastPathErr),
     }
 
-    let dict_entries = with_rt(|rt| {
-        obj.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Dict(pairs)) => Some((id, pairs.clone())),
-            _ => None,
-        })
-    });
-    if let Some((did, pairs)) = dict_entries {
-        if let Some(pos) = pairs.iter().position(|&(k, _)| py_eq(k, key)) {
-            let removed = with_rt_mut(|rt| {
-                if let Some(PyObject::Dict(p)) = rt.get_mut(did)
-                    && pos < p.len()
-                {
-                    return Some(p.remove(pos));
+    let outcome = with_rt_mut(|rt| {
+        let Some(oid) = obj.as_obj() else {
+            rt.raise_msg("TypeError", "object does not support item deletion");
+            return DelOutcome::Done;
+        };
+        match rt.get(oid) {
+            Some(PyObject::Dict(_)) => match dict_storage::dict_remove_in_rt(rt, oid, key) {
+                Ok(Some((ek, ev))) => match (ek.as_obj().is_some(), ev.as_obj().is_some()) {
+                    (true, true) => DelOutcome::DecRef2(ek, ev),
+                    (true, false) => DelOutcome::DecRef1(ek),
+                    (false, true) => DelOutcome::DecRef1(ev),
+                    (false, false) => DelOutcome::Done,
+                },
+                Ok(None) => DelOutcome::DictMissing,
+                Err(err) => DelOutcome::DictSlow(oid, err),
+            },
+            Some(PyObject::Instance(inst)) => {
+                if let Some(m) = rt.class_lookup(inst.class, "__delitem__") {
+                    return DelOutcome::Custom(m, false);
                 }
-                None
-            });
-            if let Some((rk, rv)) = removed {
-                dec_ref(rk);
-                dec_ref(rv);
+                rt.raise_msg("TypeError", "object does not support item deletion");
+                DelOutcome::Done
             }
-        } else {
+            Some(PyObject::NativeObj { attrs, .. }) => {
+                if let Some((_, m)) = attrs.iter().find(|(k, _)| k == "__delitem__") {
+                    return DelOutcome::Custom(*m, true);
+                }
+                rt.raise_msg("TypeError", "object does not support item deletion");
+                DelOutcome::Done
+            }
+            Some(PyObject::List(xs)) => {
+                let len = xs.len();
+                if let Some(mut i) = rt.as_i64(key) {
+                    if i < 0 {
+                        i += len as i64;
+                    }
+                    if i >= 0 && (i as usize) < len {
+                        return match rt.list_remove_at(oid, i as usize) {
+                            Some(old) if old.as_obj().is_some() => DelOutcome::DecRef1(old),
+                            _ => DelOutcome::Done,
+                        };
+                    }
+                    rt.raise_msg("IndexError", "list assignment index out of range");
+                } else {
+                    rt.raise_msg("TypeError", "list indices must be integers");
+                }
+                DelOutcome::Done
+            }
+            _ => {
+                rt.raise_msg("TypeError", "object does not support item deletion");
+                DelOutcome::Done
+            }
+        }
+    });
+
+    match outcome {
+        DelOutcome::Done => {}
+        DelOutcome::DecRef1(v) => dec_ref(v),
+        DelOutcome::DecRef2(a, b) => {
+            dec_ref(a);
+            dec_ref(b);
+        }
+        DelOutcome::Custom(m, bound) => {
+            let _ = if bound {
+                call_value(m, &[key], &[])
+            } else {
+                call_value(m, &[obj, key], &[])
+            };
+        }
+        DelOutcome::DictMissing => {
             let ks = fmt::py_repr(key);
             with_rt_mut(|rt| {
                 rt.raise_msg("KeyError", ks);
             });
         }
-        return;
-    }
-
-    let removed = with_rt_mut(|rt| {
-        let Some(oid) = obj.as_obj() else {
-            rt.raise_msg("TypeError", "object does not support item deletion");
-            return None;
-        };
-        let int_idx = rt.as_i64(key);
-        let list_len = match rt.get(oid) {
-            Some(PyObject::List(xs)) => Some(xs.len()),
-            _ => None,
-        };
-        if let Some(len) = list_len {
-            if let Some(mut i) = int_idx {
-                if i < 0 {
-                    i += len as i64;
+        DelOutcome::DictSlow(did, err) => {
+            match dict_storage::dict_remove_finish(did, key, Err(err)) {
+                Ok(Some(ev)) => {
+                    if ev.as_obj().is_some() {
+                        dec_ref(ev);
+                    }
                 }
-                if i >= 0 && (i as usize) < len {
-                    return rt.list_remove_at(oid, i as usize);
+                Ok(None) => {
+                    let ks = fmt::py_repr(key);
+                    with_rt_mut(|rt| {
+                        rt.raise_msg("KeyError", ks);
+                    });
                 }
-                rt.raise_msg("IndexError", "list assignment index out of range");
-            } else {
-                rt.raise_msg("TypeError", "list indices must be integers");
+                Err(_) => {}
             }
-        } else {
-            rt.raise_msg("TypeError", "object does not support item deletion");
         }
-        None
-    });
-    if let Some(old) = removed {
-        dec_ref(old);
     }
 }
 
-/// Inserts or updates `(key, val)` in dict `dict` while preserving Python 3.7+ insertion order.
+/// Inserts or updates `(key, val)` in dict `dict` while preserving Python 3.7+ insertion order (O(1)).
 pub fn py_dict_set(dict: PyVal, key: PyVal, val: PyVal) {
     let Some(did) = dict.as_obj() else {
         return;
     };
-    let existing_keys: Vec<PyVal> = with_rt(|rt| match rt.get(did) {
-        Some(PyObject::Dict(pairs)) => pairs.iter().map(|&(k, _)| k).collect(),
-        _ => Vec::new(),
-    });
-    let found = existing_keys.iter().position(|&k| py_eq(k, key));
-    let old_val = with_rt_mut(|rt| {
-        rt.inc_ref_val(val);
-        let mut replaced = None;
-        let mut inserted_new = false;
-        if let Some(PyObject::Dict(pairs)) = rt.get_mut(did) {
-            if let Some(pos) = found
-                && pos < pairs.len()
-            {
-                replaced = Some(std::mem::replace(&mut pairs[pos].1, val));
-            } else {
-                pairs.push((key, val));
-                inserted_new = true;
-            }
-        }
-        if inserted_new {
-            rt.inc_ref_val(key);
-        }
-        replaced
-    });
-    if let Some(old) = old_val {
-        dec_ref(old);
-    }
+    let _ = dict_storage::dict_set(did, key, val);
 }
 
-/// Updates `dict` with all key-value pairs from `other`.
+/// Updates `dict` with all key-value pairs from `other` (mapping or iterable of `(k, v)` pairs).
 pub fn py_dict_update(dict: PyVal, other: PyVal) {
     let pairs: Option<Vec<(PyVal, PyVal)>> = with_rt(|rt| {
         other.as_obj().and_then(|oid| match rt.get(oid) {
-            Some(PyObject::Dict(ps)) => Some(ps.clone()),
+            Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
             _ => None,
         })
     });
     if let Some(ps) = pairs {
         for (k, v) in ps {
             py_dict_set(dict, k, v);
+            if has_exc() {
+                return;
+            }
         }
     } else {
-        with_rt_mut(|rt| {
-            rt.raise_msg("TypeError", "dict update requires a mapping");
-        });
+        let items = collect_iterable(other);
+        if has_exc() {
+            return;
+        }
+        for p in items {
+            let kv = collect_iterable(p);
+            if has_exc() {
+                return;
+            }
+            if kv.len() != 2 {
+                with_rt_mut(|rt| {
+                    rt.raise_msg(
+                        "ValueError",
+                        format!("dictionary update sequence element has length {}; 2 is required", kv.len()),
+                    );
+                });
+                return;
+            }
+            py_dict_set(dict, kv[0], kv[1]);
+            if has_exc() {
+                return;
+            }
+        }
     }
 }
 
-/// Inserts `item` into set `set` if not already equal to an existing element.
+/// Inserts `item` into set `set` if not already equal to an existing element (O(1)).
 pub fn py_set_add(set: PyVal, item: PyVal) {
     let Some(sid) = set.as_obj() else {
         return;
     };
-    let existing: Vec<PyVal> = with_rt(|rt| match rt.get(sid) {
-        Some(PyObject::Set(xs)) => xs.clone(),
-        _ => Vec::new(),
-    });
-    if existing.iter().any(|&x| py_eq(x, item)) {
-        return;
-    }
-    with_rt_mut(|rt| {
-        let mut added = false;
-        if let Some(PyObject::Set(xs)) = rt.get_mut(sid) {
-            xs.push(item);
-            added = true;
-        }
-        if added {
-            rt.inc_ref_val(item);
-        }
-    });
+    let _ = dict_storage::set_add(sid, item);
 }
 
 /// Adds all items from iterable `other` into `set`.
@@ -1805,6 +1934,9 @@ pub fn py_set_update(set: PyVal, other: PyVal) {
     }
     for item in items {
         py_set_add(set, item);
+        if has_exc() {
+            return;
+        }
     }
 }
 
@@ -1865,42 +1997,79 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
         let Some(oid) = obj.as_obj() else {
             return rt.raise_msg("TypeError", "object is not iterable");
         };
-        match rt.get(oid).cloned() {
-            Some(PyObject::Iterator(_)) => obj,
-            Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator => obj,
-            Some(PyObject::List(_)) => rt.alloc(PyObject::Iterator(PyIter::ListRef {
-                list_id: oid,
-                pos: 0,
-            })),
-            Some(PyObject::Tuple(xs)) | Some(PyObject::Set(xs)) => {
-                rt.alloc(PyObject::Iterator(PyIter::Seq { items: xs, pos: 0 }))
+        enum IterPlan {
+            SelfObj,
+            ListRef(ObjId),
+            DictIter(ObjId, DictViewKind, u64),
+            SetIter(ObjId, u64),
+            Tuple(Vec<PyVal>),
+            Str(String),
+            Bytes(Vec<u8>),
+            Range(i64, i64, i64),
+            Err,
+        }
+        let plan = match rt.get(oid) {
+            Some(PyObject::Iterator(_)) => IterPlan::SelfObj,
+            Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator => IterPlan::SelfObj,
+            Some(PyObject::List(_)) => IterPlan::ListRef(oid),
+            Some(PyObject::Tuple(xs)) => IterPlan::Tuple(xs.clone()),
+            Some(PyObject::Dict(d)) => {
+                IterPlan::DictIter(oid, DictViewKind::Keys, d.size_version)
             }
-            Some(PyObject::Dict(pairs)) => {
-                let keys: Vec<PyVal> = pairs.into_iter().map(|(k, _)| k).collect();
-                rt.alloc(PyObject::Iterator(PyIter::Seq {
-                    items: keys,
-                    pos: 0,
+            Some(PyObject::DictView { dict_id, kind }) => {
+                let did = *dict_id;
+                let k = *kind;
+                let sv = match rt.get(did) {
+                    Some(PyObject::Dict(d)) => d.size_version,
+                    _ => 0,
+                };
+                IterPlan::DictIter(did, k, sv)
+            }
+            Some(PyObject::Set(s)) => IterPlan::SetIter(oid, s.size_version),
+            Some(PyObject::Str(s)) => IterPlan::Str(s.clone()),
+            Some(PyObject::Bytes(bs)) => IterPlan::Bytes(bs.clone()),
+            Some(PyObject::Range { start, stop, step }) => IterPlan::Range(*start, *stop, *step),
+            _ => IterPlan::Err,
+        };
+        match plan {
+            IterPlan::SelfObj => obj,
+            IterPlan::ListRef(list_id) => {
+                rt.alloc(PyObject::Iterator(PyIter::ListRef { list_id, pos: 0 }))
+            }
+            IterPlan::DictIter(dict_id, kind, expected_size_version) => {
+                rt.alloc(PyObject::Iterator(PyIter::DictIter {
+                    dict_id,
+                    next_idx: 0,
+                    kind,
+                    expected_size_version,
+                    reverse: false,
                 }))
             }
-            Some(PyObject::Str(s)) => {
+            IterPlan::SetIter(set_id, expected_size_version) => {
+                rt.alloc(PyObject::Iterator(PyIter::SetIter {
+                    set_id,
+                    next_idx: 0,
+                    expected_size_version,
+                }))
+            }
+            IterPlan::Tuple(items) => rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 })),
+            IterPlan::Str(s) => {
                 let items: Vec<PyVal> = s
                     .chars()
                     .map(|ch| rt.make_str(ch.to_string()))
                     .collect();
                 rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
             }
-            Some(PyObject::Bytes(bs)) => {
+            IterPlan::Bytes(bs) => {
                 let items: Vec<PyVal> = bs.into_iter().map(|b| rt.make_int(i64::from(b))).collect();
                 rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
             }
-            Some(PyObject::Range { start, stop, step }) => {
-                rt.alloc(PyObject::Iterator(PyIter::Range {
-                    cur: start,
-                    stop,
-                    step,
-                }))
-            }
-            _ => rt.raise_msg("TypeError", "object is not iterable"),
+            IterPlan::Range(start, stop, step) => rt.alloc(PyObject::Iterator(PyIter::Range {
+                cur: start,
+                stop,
+                step,
+            })),
+            IterPlan::Err => rt.raise_msg("TypeError", "object is not iterable"),
         }
     })
 }
@@ -1921,54 +2090,201 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
         Custom(PyVal),
     }
 
-    let step = with_rt_mut(|rt| match rt.get_mut(iid) {
-        Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator => NextStep::Generator,
-        Some(PyObject::Iterator(PyIter::Seq { items, pos })) => {
-            if *pos < items.len() {
-                let v = items[*pos];
+    let step = with_rt_mut(|rt| {
+        // Handle live size-checked DictIter and SetIter before taking a long-lived `get_mut(iid)` borrow.
+        let live_iter = match rt.get(iid) {
+            Some(PyObject::Iterator(PyIter::DictIter {
+                dict_id,
+                next_idx,
+                kind,
+                expected_size_version,
+                reverse,
+            })) => Some((true, *dict_id, *next_idx, *kind, *expected_size_version, *reverse)),
+            Some(PyObject::Iterator(PyIter::SetIter {
+                set_id,
+                next_idx,
+                expected_size_version,
+            })) => Some((
+                false,
+                *set_id,
+                *next_idx,
+                DictViewKind::Keys,
+                *expected_size_version,
+                false,
+            )),
+            _ => None,
+        };
+        if let Some((is_dict, target_id, mut idx, kind, expected_sv, reverse)) = live_iter {
+            if is_dict {
+                enum DictStep {
+                    SizeChanged,
+                    Item(PyVal, PyVal, usize),
+                    Done(usize),
+                }
+                let res = match rt.get(target_id) {
+                    Some(PyObject::Dict(d)) => {
+                        if d.size_version != expected_sv {
+                            DictStep::SizeChanged
+                        } else if !reverse {
+                            let mut found = None;
+                            while idx < d.entries.len() {
+                                let e = &d.entries[idx];
+                                idx += 1;
+                                if let Some(k) = e.key {
+                                    found = Some((k, e.val));
+                                    break;
+                                }
+                            }
+                            match found {
+                                Some((k, v)) => DictStep::Item(k, v, idx),
+                                None => DictStep::Done(idx),
+                            }
+                        } else {
+                            let mut found = None;
+                            while idx > 0 {
+                                idx -= 1;
+                                if let Some(e) = d.entries.get(idx)
+                                    && let Some(k) = e.key
+                                {
+                                    found = Some((k, e.val));
+                                    break;
+                                }
+                            }
+                            match found {
+                                Some((k, v)) => DictStep::Item(k, v, idx),
+                                None => DictStep::Done(idx),
+                            }
+                        }
+                    }
+                    _ => DictStep::Done(idx),
+                };
+                return match res {
+                    DictStep::SizeChanged => NextStep::Ready(
+                        rt.raise_msg("RuntimeError", "dictionary changed size during iteration"),
+                    ),
+                    DictStep::Done(new_idx) => {
+                        if let Some(PyObject::Iterator(PyIter::DictIter { next_idx, .. })) =
+                            rt.get_mut(iid)
+                        {
+                            *next_idx = new_idx;
+                        }
+                        NextStep::Ready(PyVal::STOP_ITER)
+                    }
+                    DictStep::Item(k, v, new_idx) => {
+                        if let Some(PyObject::Iterator(PyIter::DictIter { next_idx, .. })) =
+                            rt.get_mut(iid)
+                        {
+                            *next_idx = new_idx;
+                        }
+                        let out = match kind {
+                            DictViewKind::Keys => k,
+                            DictViewKind::Values => v,
+                            DictViewKind::Items => rt.alloc(PyObject::Tuple(vec![k, v])),
+                        };
+                        NextStep::Ready(out)
+                    }
+                };
+            } else {
+                enum SetStep {
+                    SizeChanged,
+                    Item(PyVal, usize),
+                    Done(usize),
+                }
+                let res = match rt.get(target_id) {
+                    Some(PyObject::Set(s)) => {
+                        if s.size_version != expected_sv {
+                            SetStep::SizeChanged
+                        } else {
+                            let mut found = None;
+                            while idx < s.entries.len() {
+                                let e = &s.entries[idx];
+                                idx += 1;
+                                if let Some(k) = e.key {
+                                    found = Some(k);
+                                    break;
+                                }
+                            }
+                            match found {
+                                Some(k) => SetStep::Item(k, idx),
+                                None => SetStep::Done(idx),
+                            }
+                        }
+                    }
+                    _ => SetStep::Done(idx),
+                };
+                return match res {
+                    SetStep::SizeChanged => NextStep::Ready(
+                        rt.raise_msg("RuntimeError", "Set changed size during iteration"),
+                    ),
+                    SetStep::Done(new_idx) => {
+                        if let Some(PyObject::Iterator(PyIter::SetIter { next_idx, .. })) =
+                            rt.get_mut(iid)
+                        {
+                            *next_idx = new_idx;
+                        }
+                        NextStep::Ready(PyVal::STOP_ITER)
+                    }
+                    SetStep::Item(k, new_idx) => {
+                        if let Some(PyObject::Iterator(PyIter::SetIter { next_idx, .. })) =
+                            rt.get_mut(iid)
+                        {
+                            *next_idx = new_idx;
+                        }
+                        NextStep::Ready(k)
+                    }
+                };
+            }
+        }
+
+        match rt.get_mut(iid) {
+            Some(PyObject::Generator(g)) if g.kind == PyGenKind::Generator => NextStep::Generator,
+            Some(PyObject::Iterator(PyIter::Seq { items, pos })) => {
+                if *pos < items.len() {
+                    let v = items[*pos];
+                    *pos += 1;
+                    NextStep::Ready(v)
+                } else {
+                    NextStep::Ready(PyVal::STOP_ITER)
+                }
+            }
+            Some(PyObject::Iterator(PyIter::ListRef { list_id, pos })) => {
+                let lid = *list_id;
+                let cur = *pos;
                 *pos += 1;
-                NextStep::Ready(v)
-            } else {
-                NextStep::Ready(PyVal::STOP_ITER)
+                let item = rt.list_get(lid, cur);
+                NextStep::Ready(item.unwrap_or(PyVal::STOP_ITER))
             }
-        }
-        Some(PyObject::Iterator(PyIter::ListRef { list_id, pos })) => {
-            let lid = *list_id;
-            let cur = *pos;
-            *pos += 1;
-            let item = rt.list_get(lid, cur);
-            NextStep::Ready(item.unwrap_or(PyVal::STOP_ITER))
-        }
-        Some(PyObject::Iterator(PyIter::Range { cur, stop, step })) => {
-            let c = *cur;
-            let done = if *step > 0 { c >= *stop } else { c <= *stop };
-            if done {
-                NextStep::Ready(PyVal::STOP_ITER)
-            } else {
-                *cur = c.saturating_add(*step);
-                NextStep::Ready(rt.make_int(c))
+            Some(PyObject::Iterator(PyIter::Range { cur, stop, step })) => {
+                let c = *cur;
+                let done = if *step > 0 { c >= *stop } else { c <= *stop };
+                if done {
+                    NextStep::Ready(PyVal::STOP_ITER)
+                } else {
+                    *cur = c.saturating_add(*step);
+                    NextStep::Ready(rt.make_int(c))
+                }
             }
-        }
-        Some(PyObject::Iterator(PyIter::Enumerate { inner, count })) => {
-            let r = NextStep::Enumerate {
+            Some(PyObject::Iterator(PyIter::Enumerate { inner, count })) => {
+                let r = NextStep::Enumerate {
+                    inner: *inner,
+                    count: *count,
+                };
+                *count += 1;
+                r
+            }
+            Some(PyObject::Iterator(PyIter::Zip { inners })) => NextStep::Zip(inners.clone()),
+            Some(PyObject::Iterator(PyIter::Map { func, inners })) => NextStep::Map {
+                func: *func,
+                inners: inners.clone(),
+            },
+            Some(PyObject::Iterator(PyIter::Filter { func, inner })) => NextStep::Filter {
+                func: *func,
                 inner: *inner,
-                count: *count,
-            };
-            *count += 1;
-            r
+            },
+            Some(PyObject::Iterator(PyIter::Custom(obj))) => NextStep::Custom(*obj),
+            Some(PyObject::NativeObj { .. }) | Some(PyObject::Instance(_)) => NextStep::Custom(it),
+            _ => NextStep::Ready(rt.raise_msg("TypeError", "object is not an iterator")),
         }
-        Some(PyObject::Iterator(PyIter::Zip { inners })) => NextStep::Zip(inners.clone()),
-        Some(PyObject::Iterator(PyIter::Map { func, inners })) => NextStep::Map {
-            func: *func,
-            inners: inners.clone(),
-        },
-        Some(PyObject::Iterator(PyIter::Filter { func, inner })) => NextStep::Filter {
-            func: *func,
-            inner: *inner,
-        },
-        Some(PyObject::Iterator(PyIter::Custom(obj))) => NextStep::Custom(*obj),
-        Some(PyObject::NativeObj { .. }) | Some(PyObject::Instance(_)) => NextStep::Custom(it),
-        _ => NextStep::Ready(rt.raise_msg("TypeError", "object is not an iterator")),
     });
 
     match step {
@@ -2290,14 +2606,10 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             },
             Some(PyObject::Module { name: mname, attrs }) => {
                 if name == "__dict__" {
-                    let entries = attrs.clone();
-                    let pairs: Vec<(PyVal, PyVal)> = entries
-                        .into_iter()
-                        .map(|(k, v)| (rt.make_str(k), v))
-                        .collect();
-                    return rt.alloc(PyObject::Dict(pairs));
-                } else if let Some((_, v)) = attrs.iter().find(|(k, _)| k == name) {
-                    AttrRes::Val(*v)
+                    let entries = attrs.to_vec();
+                    return rt.make_str_dict(&entries);
+                } else if let Some(v) = attrs.get(name) {
+                    AttrRes::Val(v)
                 } else {
                     AttrRes::Err(format!("module '{mname}' has no attribute '{name}'"))
                 }
@@ -2405,6 +2717,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     "values" => Some(BuiltinMethodKind::DictValues),
                     "items" => Some(BuiltinMethodKind::DictItems),
                     "pop" => Some(BuiltinMethodKind::DictPop),
+                    "popitem" => Some(BuiltinMethodKind::DictPopItem),
                     "update" => Some(BuiltinMethodKind::DictUpdate),
                     "setdefault" => Some(BuiltinMethodKind::DictSetDefault),
                     "copy" => Some(BuiltinMethodKind::DictCopy),
@@ -2417,6 +2730,19 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                         kind: k,
                     }),
                     None => AttrRes::Err(format!("'dict' object has no attribute '{name}'")),
+                }
+            }
+            Some(PyObject::DictView { kind, .. }) => {
+                if name == "isdisjoint" && matches!(kind, DictViewKind::Keys | DictViewKind::Items) {
+                    AttrRes::Alloc(PyObject::BuiltinMethod {
+                        receiver: obj,
+                        kind: BuiltinMethodKind::DictViewIsDisjoint,
+                    })
+                } else {
+                    AttrRes::Err(format!(
+                        "'{}' object has no attribute '{name}'",
+                        kind.type_name()
+                    ))
                 }
             }
             Some(PyObject::Set(_)) => {
@@ -2432,6 +2758,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     "symmetric_difference" => Some(BuiltinMethodKind::SetSymmetricDifference),
                     "issubset" => Some(BuiltinMethodKind::SetIsSubset),
                     "issuperset" => Some(BuiltinMethodKind::SetIsSuperset),
+                    "isdisjoint" => Some(BuiltinMethodKind::SetIsDisjoint),
                     "copy" => Some(BuiltinMethodKind::SetCopy),
                     "clear" => Some(BuiltinMethodKind::SetClear),
                     _ => None,
@@ -2713,11 +3040,7 @@ pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
                 {
                     cls.qualname = s;
                 }
-                if let Some((_, slot)) = cls.attrs.iter_mut().find(|(k, _)| k == name) {
-                    old_val = Some(std::mem::replace(slot, val));
-                } else {
-                    cls.attrs.push((name.to_owned(), val));
-                }
+                old_val = cls.attrs.set(name.to_owned(), val);
                 stored = true;
                 bumped_class = true;
                 crate::heap::bump_type_epoch();
@@ -2746,11 +3069,7 @@ pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
                 }
             },
             Some(PyObject::Module { attrs, .. }) => {
-                if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == name) {
-                    old_val = Some(std::mem::replace(slot, val));
-                } else {
-                    attrs.push((name.to_owned(), val));
-                }
+                old_val = attrs.set(name.to_owned(), val);
                 stored = true;
                 bumped_class = true;
                 crate::heap::bump_global_fn_epoch();
@@ -2798,9 +3117,9 @@ pub fn py_delattr(obj: PyVal, name: &str) {
         };
         match rt.get_mut(oid) {
             Some(PyObject::Class(cls)) => {
-                if let Some(pos) = cls.attrs.iter().position(|(k, _)| k == name) {
-                    let old = cls.attrs.remove(pos).1;
+                if let Some(old) = cls.attrs.remove(name) {
                     rt.epoch = rt.epoch.saturating_add(1);
+                    crate::heap::bump_type_epoch();
                     return Some(old);
                 }
             }
@@ -2810,8 +3129,7 @@ pub fn py_delattr(obj: PyVal, name: &str) {
                 }
             }
             Some(PyObject::Module { attrs, .. }) => {
-                if let Some(pos) = attrs.iter().position(|(k, _)| k == name) {
-                    let old = attrs.remove(pos).1;
+                if let Some(old) = attrs.remove(name) {
                     rt.epoch = rt.epoch.saturating_add(1);
                     crate::heap::bump_global_fn_epoch();
                     return Some(old);
@@ -3207,13 +3525,7 @@ fn invoke_compiled_func(
         cursor += 1;
     }
     if py_fn.has_kwarg {
-        let dict = with_rt_mut(|rt| {
-            let pairs: Vec<(PyVal, PyVal)> = extra_kw
-                .into_iter()
-                .map(|(k, v)| (rt.make_str(k), v))
-                .collect();
-            rt.alloc(PyObject::Dict(pairs))
-        });
+        let dict = with_rt_mut(|rt| rt.make_str_dict(&extra_kw));
         if cursor < total_slots {
             slots[cursor] = Some(dict);
         }

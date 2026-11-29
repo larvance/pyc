@@ -175,6 +175,9 @@ pub enum BuiltinType {
     Context,
     Token,
     Task,
+    DictKeys,
+    DictValues,
+    DictItems,
 }
 
 /// Built-in method kind attached to strings, lists, dicts, sets, threading primitives, etc.
@@ -226,10 +229,12 @@ pub enum BuiltinMethodKind {
     DictValues,
     DictItems,
     DictPop,
+    DictPopItem,
     DictUpdate,
     DictSetDefault,
     DictCopy,
     DictClear,
+    DictViewIsDisjoint,
     // set
     SetAdd,
     SetRemove,
@@ -242,6 +247,7 @@ pub enum BuiltinMethodKind {
     SetSymmetricDifference,
     SetIsSubset,
     SetIsSuperset,
+    SetIsDisjoint,
     SetCopy,
     SetClear,
     // bytes
@@ -339,7 +345,7 @@ pub struct PyClass {
     pub metaclass: PyVal,
     pub slots: Option<Vec<String>>,
     pub has_dict: bool,
-    pub attrs: Vec<(String, PyVal)>,
+    pub attrs: crate::dict_storage::OrderedAttrMap,
     pub builtin_type: Option<BuiltinType>,
     pub is_exception: bool,
 }
@@ -416,6 +422,18 @@ pub enum PyIter {
         list_id: ObjId,
         pos: usize,
     },
+    DictIter {
+        dict_id: ObjId,
+        next_idx: usize,
+        kind: crate::dict_storage::DictViewKind,
+        expected_size_version: u64,
+        reverse: bool,
+    },
+    SetIter {
+        set_id: ObjId,
+        next_idx: usize,
+        expected_size_version: u64,
+    },
     Range {
         cur: i64,
         stop: i64,
@@ -482,8 +500,12 @@ pub enum PyObject {
     Bytes(Vec<u8>),
     List(crate::list_storage::PyList),
     Tuple(Vec<PyVal>),
-    Dict(Vec<(PyVal, PyVal)>),
-    Set(Vec<PyVal>),
+    Dict(crate::dict_storage::PyDict),
+    Set(crate::dict_storage::PySet),
+    DictView {
+        dict_id: ObjId,
+        kind: crate::dict_storage::DictViewKind,
+    },
     Range {
         start: i64,
         stop: i64,
@@ -511,7 +533,7 @@ pub enum PyObject {
     Exception(PyException),
     Module {
         name: String,
-        attrs: Vec<(String, PyVal)>,
+        attrs: crate::dict_storage::OrderedAttrMap,
     },
     WeakRef {
         target: Option<ObjId>,
@@ -613,17 +635,14 @@ pub struct HeapSlot {
 pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
     match obj {
         PyObject::List(pl) => pl.visit_children(f),
-        PyObject::Tuple(xs) | PyObject::Set(xs) => {
+        PyObject::Tuple(xs) => {
             for &v in xs {
                 f(v);
             }
         }
-        PyObject::Dict(pairs) => {
-            for &(k, v) in pairs {
-                f(k);
-                f(v);
-            }
-        }
+        PyObject::Dict(d) => d.visit_children(f),
+        PyObject::Set(s) => s.visit_children(f),
+        PyObject::DictView { dict_id, .. } => f(PyVal::from_obj(*dict_id)),
         PyObject::Cell(v) => f(*v),
         PyObject::Func(pf) => {
             if let Some(dc) = pf.defining_class {
@@ -658,7 +677,7 @@ pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
             for &m in &c.mro {
                 f(m);
             }
-            for &(_, v) in &c.attrs {
+            for &(_, v) in c.attrs.as_slice() {
                 f(v);
             }
         }
@@ -680,7 +699,7 @@ pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
             }
         }
         PyObject::Module { attrs, .. } => {
-            for &(_, v) in attrs {
+            for &(_, v) in attrs.as_slice() {
                 f(v);
             }
         }
@@ -691,6 +710,8 @@ pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
                 }
             }
             PyIter::ListRef { list_id, .. } => f(PyVal::from_obj(*list_id)),
+            PyIter::DictIter { dict_id, .. } => f(PyVal::from_obj(*dict_id)),
+            PyIter::SetIter { set_id, .. } => f(PyVal::from_obj(*set_id)),
             PyIter::Enumerate { inner, .. } => f(PyVal::from_obj(*inner)),
             PyIter::Zip { inners } => {
                 for &id in inners {
@@ -823,6 +844,7 @@ pub const fn is_gc_tracked(obj: &PyObject) -> bool {
             | PyObject::Tuple(_)
             | PyObject::Dict(_)
             | PyObject::Set(_)
+            | PyObject::DictView { .. }
             | PyObject::Cell(_)
             | PyObject::Func(_)
             | PyObject::BoundMethod { .. }
@@ -1300,6 +1322,11 @@ impl RuntimeState {
                 Some(PyObject::Tuple(_)) => BuiltinType::Tuple,
                 Some(PyObject::Dict(_)) => BuiltinType::Dict,
                 Some(PyObject::Set(_)) => BuiltinType::Set,
+                Some(PyObject::DictView { kind, .. }) => match kind {
+                    crate::dict_storage::DictViewKind::Keys => BuiltinType::DictKeys,
+                    crate::dict_storage::DictViewKind::Values => BuiltinType::DictValues,
+                    crate::dict_storage::DictViewKind::Items => BuiltinType::DictItems,
+                },
                 Some(PyObject::Range { .. }) => BuiltinType::Range,
                 Some(PyObject::Slice { .. }) => BuiltinType::Slice,
                 Some(
@@ -1347,6 +1374,34 @@ impl RuntimeState {
             .get(&bt)
             .copied()
             .unwrap_or(PyVal::NONE)
+    }
+
+    /// Allocates an empty compact `PyDict`.
+    #[inline]
+    pub fn make_dict_empty(&mut self) -> PyVal {
+        self.alloc(PyObject::Dict(crate::dict_storage::PyDict::new()))
+    }
+
+    /// Allocates a compact `PyDict` from fast-hashable `(key, val)` pairs.
+    #[inline]
+    pub fn make_dict_fast(&mut self, pairs: Vec<(PyVal, PyVal)>) -> PyVal {
+        let d = crate::dict_storage::PyDict::from_fast_pairs(self, pairs);
+        self.alloc(PyObject::Dict(d))
+    }
+
+    /// Allocates a compact `PyDict` from `(String, PyVal)` entries.
+    pub fn make_str_dict(&mut self, entries: &[(String, PyVal)]) -> PyVal {
+        let pairs: Vec<(PyVal, PyVal)> = entries
+            .iter()
+            .map(|(k, v)| (self.make_str(k.clone()), *v))
+            .collect();
+        self.make_dict_fast(pairs)
+    }
+
+    /// Allocates an empty compact `PySet`.
+    #[inline]
+    pub fn make_set_empty(&mut self) -> PyVal {
+        self.alloc(PyObject::Set(crate::dict_storage::PySet::new()))
     }
 
     /// Allocates an adaptive homogeneous `PyList` from boxed `PyVal` items.
@@ -1557,19 +1612,18 @@ impl RuntimeState {
         false
     }
 
-    /// Looks up attribute `name` on class `cls` following exact C3 MRO order.
+    /// Looks up attribute `name` on class `cls` following exact C3 MRO order (O(1) per class).
     pub fn class_lookup(&self, cls: PyVal, name: &str) -> Option<PyVal> {
         if let Some(id) = cls.as_obj()
             && let Some(PyObject::Class(c)) = self.get(id)
             && !c.mro.is_empty()
         {
-            let mro = c.mro.clone();
-            for cur in mro {
+            for &cur in &c.mro {
                 if let Some(cid) = cur.as_obj()
                     && let Some(PyObject::Class(mc)) = self.get(cid)
-                    && let Some((_, v)) = mc.attrs.iter().find(|(k, _)| k == name)
+                    && let Some(v) = mc.attrs.get(name)
                 {
-                    return Some(*v);
+                    return Some(v);
                 }
             }
             return None;
@@ -1584,10 +1638,8 @@ impl RuntimeState {
             if let Some(id) = cur.as_obj()
                 && let Some(PyObject::Class(c)) = self.get(id)
             {
-                for (k, v) in &c.attrs {
-                    if k == name {
-                        return Some(*v);
-                    }
+                if let Some(v) = c.attrs.get(name) {
+                    return Some(v);
                 }
                 for &b in c.bases.iter().rev() {
                     stack.push(b);
@@ -1604,9 +1656,9 @@ impl RuntimeState {
         for &cur in &mro[pos + 1..] {
             if let Some(cid) = cur.as_obj()
                 && let Some(PyObject::Class(mc)) = self.get(cid)
-                && let Some((_, v)) = mc.attrs.iter().find(|(k, _)| k == name)
+                && let Some(v) = mc.attrs.get(name)
             {
-                return Some(*v);
+                return Some(v);
             }
         }
         None

@@ -6,6 +6,7 @@ pub mod buffer_ops;
 pub mod native_ffi;
 pub mod builtins;
 pub mod coro;
+pub mod dict_storage;
 pub mod ffi;
 pub mod fmt;
 pub mod gc;
@@ -21,6 +22,7 @@ pub mod threading;
 pub mod val;
 pub mod venv;
 
+pub use dict_storage::{DictViewKind, OrderedAttrMap, PyDict, PySet};
 pub use heap::{init_runtime, reset_runtime};
 pub use list_storage::{ListStorage, PyList};
 pub use val::{ObjId, PyVal};

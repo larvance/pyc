@@ -513,29 +513,20 @@ pub fn current_globals_dict() -> PyVal {
             frame
                 .as_obj()
                 .and_then(|id| match rt.get(id) {
-                    Some(PyObject::Module { attrs, .. }) => Some(attrs.clone()),
+                    Some(PyObject::Module { attrs, .. }) => Some(attrs.to_vec()),
                     _ => None,
                 })
                 .unwrap_or_default()
         });
-        return with_rt_mut(|rt| {
-            let pairs: Vec<(PyVal, PyVal)> = attrs
-                .into_iter()
-                .map(|(k, v)| (rt.make_str(k), v))
-                .collect();
-            rt.alloc(PyObject::Dict(pairs))
-        });
+        return with_rt_mut(|rt| rt.make_str_dict(&attrs));
     }
     with_rt_mut(|rt| {
-        let pairs: Vec<(PyVal, PyVal)> = rt
+        let entries: Vec<(String, PyVal)> = rt
             .globals
             .iter()
             .map(|(k, &v)| (k.clone(), v))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|(k, v)| (rt.make_str(k), v))
             .collect();
-        rt.alloc(PyObject::Dict(pairs))
+        rt.make_str_dict(&entries)
     })
 }
 
@@ -545,7 +536,7 @@ pub fn sync_dict_into_main_globals(src_dict: PyVal) {
         src_dict
             .as_obj()
             .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(p)) => Some(p.clone()),
+                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -568,20 +559,8 @@ fn lookup_in_namespace(ns: PyVal, name: &str) -> Option<PyVal> {
     with_rt(|rt| {
         let id = ns.as_obj()?;
         match rt.get(id) {
-            Some(PyObject::Module { attrs, .. }) => {
-                attrs.iter().find(|(k, _)| k == name).map(|(_, v)| *v)
-            }
-            Some(PyObject::Dict(pairs)) => {
-                for &(k, v) in pairs {
-                    if let Some(kid) = k.as_obj()
-                        && let Some(PyObject::Str(ks)) = rt.get(kid)
-                        && ks == name
-                    {
-                        return Some(v);
-                    }
-                }
-                None
-            }
+            Some(PyObject::Module { attrs, .. }) => attrs.get(name),
+            Some(PyObject::Dict(d)) => d.get_str(rt, name),
             _ => None,
         }
     })
@@ -613,12 +592,7 @@ fn store_in_namespace(ns: PyVal, name: &str, val: PyVal) {
         let prev = if let Some(id) = ns.as_obj()
             && let Some(PyObject::Module { attrs, .. }) = rt.get_mut(id)
         {
-            if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == name) {
-                Some(std::mem::replace(slot, val))
-            } else {
-                attrs.push((name.to_owned(), val));
-                None
-            }
+            attrs.set(name.to_owned(), val)
         } else {
             None
         };
@@ -635,43 +609,31 @@ fn store_in_namespace(ns: PyVal, name: &str, val: PyVal) {
 }
 
 fn del_in_namespace(ns: PyVal, name: &str) -> bool {
+    let is_dict = with_rt(|rt| {
+        ns.as_obj()
+            .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Dict(_))))
+    });
+    if is_dict {
+        let Some(did) = ns.as_obj() else {
+            return false;
+        };
+        let k = with_rt_mut(|rt| rt.make_str(name));
+        return match crate::dict_storage::dict_remove(did, k) {
+            Ok(Some(old)) => {
+                with_rt_mut(|rt| {
+                    rt.epoch = rt.epoch.wrapping_add(1);
+                });
+                dec_ref(old);
+                true
+            }
+            _ => false,
+        };
+    }
     let old = with_rt_mut(|rt| {
         let id = ns.as_obj()?;
-        enum DelTarget {
-            Module(usize),
-            Dict(usize),
-            None,
-        }
-        let target = match rt.get(id) {
-            Some(PyObject::Module { attrs, .. }) => attrs
-                .iter()
-                .position(|(k, _)| k == name)
-                .map_or(DelTarget::None, DelTarget::Module),
-            Some(PyObject::Dict(pairs)) => {
-                let mut found = None;
-                for (i, &(k, _)) in pairs.iter().enumerate() {
-                    if let Some(kid) = k.as_obj()
-                        && let Some(PyObject::Str(ks)) = rt.get(kid)
-                        && ks == name
-                    {
-                        found = Some(i);
-                        break;
-                    }
-                }
-                found.map_or(DelTarget::None, DelTarget::Dict)
-            }
-            _ => DelTarget::None,
-        };
-        let removed = match target {
-            DelTarget::Module(pos) => match rt.get_mut(id) {
-                Some(PyObject::Module { attrs, .. }) => Some(attrs.remove(pos).1),
-                _ => None,
-            },
-            DelTarget::Dict(pos) => match rt.get_mut(id) {
-                Some(PyObject::Dict(pairs)) => Some(pairs.remove(pos).1),
-                _ => None,
-            },
-            DelTarget::None => None,
+        let removed = match rt.get_mut(id) {
+            Some(PyObject::Module { attrs, .. }) => attrs.remove(name),
+            _ => None,
         };
         if removed.is_some() {
             rt.epoch = rt.epoch.wrapping_add(1);
@@ -798,7 +760,7 @@ fn import_single_absolute(name: &str) -> PyVal {
             }
             let m = rt.alloc(PyObject::Module {
                 name: rec.name.clone(),
-                attrs,
+                attrs: crate::dict_storage::OrderedAttrMap::from_vec(attrs),
             });
             rt.inc_ref_val(m);
             rt.modules.insert(rec.name.clone(), m);
@@ -930,7 +892,7 @@ pub fn import_star(mod_val: PyVal) {
         mod_val
             .as_obj()
             .and_then(|id| match rt.get(id) {
-                Some(PyObject::Module { attrs, .. }) => Some(attrs.clone()),
+                Some(PyObject::Module { attrs, .. }) => Some(attrs.to_vec()),
                 _ => None,
             })
             .unwrap_or_default()

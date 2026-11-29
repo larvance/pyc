@@ -127,7 +127,7 @@ pub fn prepare_class(name: &str, bases: &[PyVal], keywords: &[(String, PyVal)]) 
         return ns;
     }
 
-    with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new())))
+    with_rt_mut(|rt| rt.make_dict_empty())
 }
 
 /// Builds a class from a `class` statement (`MakeClass`), dispatching to custom metaclasses
@@ -291,7 +291,7 @@ pub fn create_class_from_type(
             metaclass,
             slots: eff_slots,
             has_dict,
-            attrs: attrs.clone(),
+            attrs: crate::dict_storage::OrderedAttrMap::from_vec(attrs.clone()),
             builtin_type: None,
             is_exception,
         }))
@@ -401,7 +401,7 @@ pub fn create_class_from_type(
 fn extract_namespace_attrs(namespace: PyVal) -> Vec<(String, PyVal)> {
     let direct_dict = with_rt(|rt| {
         namespace.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Dict(pairs)) => Some(pairs.clone()),
+            Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
             _ => None,
         })
     });
@@ -576,13 +576,7 @@ pub fn instance_getattr(obj: PyVal, oid: ObjId, name: &str) -> PyVal {
                 rt.raise_msg("AttributeError", "object has no attribute '__dict__'")
             });
         }
-        return with_rt_mut(|rt| {
-            let dict_pairs: Vec<(PyVal, PyVal)> = pairs
-                .into_iter()
-                .map(|(k, v)| (rt.make_str(k), v))
-                .collect();
-            rt.alloc(PyObject::Dict(dict_pairs))
-        });
+        return with_rt_mut(|rt| rt.make_str_dict(&pairs));
     }
 
     // 0. Check custom `__getattribute__` hook (guarded against re-entrant recursion!).
@@ -909,16 +903,10 @@ pub fn class_getattr(cls_val: PyVal, cid: ObjId, name: &str) -> PyVal {
         "__class__" => return with_rt(|rt| rt.type_of(cls_val)),
         "__dict__" => {
             let attrs = with_rt(|rt| match rt.get(cid) {
-                Some(PyObject::Class(c)) => c.attrs.clone(),
+                Some(PyObject::Class(c)) => c.attrs.to_vec(),
                 _ => Vec::new(),
             });
-            return with_rt_mut(|rt| {
-                let pairs: Vec<(PyVal, PyVal)> = attrs
-                    .into_iter()
-                    .map(|(k, v)| (rt.make_str(k), v))
-                    .collect();
-                rt.alloc(PyObject::Dict(pairs))
-            });
+            return with_rt_mut(|rt| rt.make_str_dict(&attrs));
         }
         _ => {}
     }

@@ -141,6 +141,7 @@ pub fn py_repr(val: PyVal) -> String {
         Tuple(Vec<PyVal>),
         Dict(Vec<(PyVal, PyVal)>),
         Set(Vec<PyVal>),
+        DictView(&'static str, Vec<PyVal>, Vec<(PyVal, PyVal)>),
         Range(i64, i64, i64),
         Slice(Option<i64>, Option<i64>, Option<i64>),
         Func(String),
@@ -166,8 +167,23 @@ pub fn py_repr(val: PyVal) -> String {
                 Err(raw) => Snapshot::RawIntList(raw),
             },
             Some(PyObject::Tuple(xs)) => Snapshot::Tuple(xs.clone()),
-            Some(PyObject::Dict(pairs)) => Snapshot::Dict(pairs.clone()),
-            Some(PyObject::Set(xs)) => Snapshot::Set(xs.clone()),
+            Some(PyObject::Dict(d)) => Snapshot::Dict(d.pairs_vec()),
+            Some(PyObject::Set(s)) => Snapshot::Set(s.items_vec()),
+            Some(PyObject::DictView { dict_id, kind }) => {
+                let kname = kind.type_name();
+                match (kind, rt.get(*dict_id)) {
+                    (crate::dict_storage::DictViewKind::Keys, Some(PyObject::Dict(d))) => {
+                        Snapshot::DictView(kname, d.keys_vec(), Vec::new())
+                    }
+                    (crate::dict_storage::DictViewKind::Values, Some(PyObject::Dict(d))) => {
+                        Snapshot::DictView(kname, d.values_vec(), Vec::new())
+                    }
+                    (crate::dict_storage::DictViewKind::Items, Some(PyObject::Dict(d))) => {
+                        Snapshot::DictView(kname, Vec::new(), d.pairs_vec())
+                    }
+                    _ => Snapshot::DictView(kname, Vec::new(), Vec::new()),
+                }
+            }
             Some(PyObject::Range { start, stop, step }) => Snapshot::Range(*start, *stop, *step),
             Some(PyObject::Slice { start, stop, step }) => Snapshot::Slice(*start, *stop, *step),
             Some(PyObject::Func(f)) => Snapshot::Func(f.name.clone()),
@@ -258,6 +274,30 @@ pub fn py_repr(val: PyVal) -> String {
                 out.push_str(&py_repr(*x));
             }
             out.push('}');
+            out
+        }
+        Snapshot::DictView(name, items, pairs) => {
+            let mut out = format!("{name}([");
+            if !pairs.is_empty() {
+                for (idx, (k, v)) in pairs.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push('(');
+                    out.push_str(&py_repr(*k));
+                    out.push_str(", ");
+                    out.push_str(&py_repr(*v));
+                    out.push(')');
+                }
+            } else {
+                for (idx, x) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&py_repr(*x));
+                }
+            }
+            out.push_str("])");
             out
         }
         Snapshot::Range(start, stop, step) => {

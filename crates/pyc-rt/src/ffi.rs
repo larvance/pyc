@@ -511,7 +511,7 @@ pub unsafe extern "C" fn pyc_rt_make_func(
         let kw_defaults: Vec<(String, PyVal)> = PyVal::from_bits(kw_defaults_dict)
             .as_obj()
             .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(pairs)) => Some(pairs.clone()),
+                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -569,7 +569,7 @@ pub extern "C" fn pyc_rt_call_dyn_ex(callee: u64, args_list: u64, kwargs_dict: u
         let kw: Vec<(String, PyVal)> = PyVal::from_bits(kwargs_dict)
             .as_obj()
             .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(pairs)) => Some(pairs.clone()),
+                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -609,7 +609,7 @@ pub unsafe extern "C" fn pyc_rt_make_tuple(ptr: *const u64, len: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_rt_make_set(ptr: *const u64, len: u32) -> u64 {
     let vals = unsafe { read_vals(ptr, len) };
-    let set = with_rt_mut(|rt| rt.alloc(PyObject::Set(Vec::new())));
+    let set = with_rt_mut(|rt| rt.make_set_empty());
     for v in vals {
         ops::py_set_add(set, v);
     }
@@ -618,7 +618,7 @@ pub unsafe extern "C" fn pyc_rt_make_set(ptr: *const u64, len: u32) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_make_dict() -> u64 {
-    with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new()))).to_bits()
+    with_rt_mut(|rt| rt.make_dict_empty()).to_bits()
 }
 
 #[unsafe(no_mangle)]
@@ -761,7 +761,7 @@ fn extract_bases_and_kw(bases_list: u64, kw_dict: u64) -> (Vec<PyVal>, Vec<(Stri
         let raw_kw = PyVal::from_bits(kw_dict)
             .as_obj()
             .and_then(|id| match rt.get(id) {
-                Some(PyObject::Dict(pairs)) => Some(pairs.clone()),
+                Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                 _ => None,
             })
             .unwrap_or_default();

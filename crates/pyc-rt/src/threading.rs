@@ -45,7 +45,7 @@ pub fn make_thread(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal {
             let raw_pairs = with_rt(|rt| {
                 v.as_obj()
                     .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Dict(pairs)) => Some(pairs.clone()),
+                        Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                         _ => None,
                     })
                     .unwrap_or_default()

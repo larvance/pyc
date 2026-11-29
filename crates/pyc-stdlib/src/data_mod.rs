@@ -295,7 +295,7 @@ fn json_dump_val(
             Some(PyObject::BigInt(bi)) => Some((0u8, Some(bi.to_string()), Vec::new(), Vec::new())),
             Some(PyObject::Str(s)) => Some((1u8, Some(s.clone()), Vec::new(), Vec::new())),
             Some(PyObject::Tuple(xs)) => Some((2u8, None, xs.clone(), Vec::new())),
-            Some(PyObject::Dict(ps)) => Some((3u8, None, Vec::new(), ps.clone())),
+            Some(PyObject::Dict(d)) => Some((3u8, None, Vec::new(), d.pairs_vec())),
             _ => None,
         }
     });
@@ -1366,8 +1366,8 @@ fn deep_clone_val(v: PyVal) -> PyVal {
         }
         match rt.get(id) {
             Some(PyObject::Tuple(xs)) => Kind::Tuple(xs.clone()),
-            Some(PyObject::Dict(ps)) => Kind::Dict(ps.clone()),
-            Some(PyObject::Set(xs)) => Kind::Set(xs.clone()),
+            Some(PyObject::Dict(d)) => Kind::Dict(d.pairs_vec()),
+            Some(PyObject::Set(s)) => Kind::Set(s.items_vec()),
             _ => Kind::Leaf,
         }
     });
@@ -1380,10 +1380,10 @@ fn deep_clone_val(v: PyVal) -> PyVal {
                 .map(|(dk, dv)| (deep_clone_val(dk), deep_clone_val(dv)))
                 .collect(),
         ),
-        Kind::Set(xs) => with_rt_mut(|rt| {
+        Kind::Set(xs) => {
             let cloned: Vec<PyVal> = xs.into_iter().map(deep_clone_val).collect();
-            rt.alloc(PyObject::Set(cloned))
-        }),
+            pyc_rt::dict_storage::alloc_set_from_items(cloned)
+        }
     }
 }
 
@@ -1396,8 +1396,8 @@ pub(crate) fn build_copy_module() -> PyVal {
             let Some(id) = v.as_obj() else { return v };
             match rt.get(id).cloned() {
                 Some(PyObject::List(xs)) => rt.alloc(PyObject::List(xs)),
-                Some(PyObject::Dict(ps)) => rt.alloc(PyObject::Dict(ps)),
-                Some(PyObject::Set(xs)) => rt.alloc(PyObject::Set(xs)),
+                Some(PyObject::Dict(d)) => rt.alloc(PyObject::Dict(d)),
+                Some(PyObject::Set(s)) => rt.alloc(PyObject::Set(s)),
                 _ => v,
             }
         })
@@ -1629,12 +1629,20 @@ pub(crate) fn build_enum_module() -> PyVal {
         }
         PyVal::from_bool(args[0] == args[1])
     });
+    let enum_hash = make_fn("__hash__", |args, _| {
+        let Some(&self_v) = args.first() else {
+            return py_int_val(0);
+        };
+        let h = pyc_rt::dict_storage::mix64(self_v.to_bits());
+        py_int_val(h as i64)
+    });
 
     let enum_dict = py_dict_val(vec![
         (py_str_val("__init_subclass__"), init_subclass),
         (py_str_val("__repr__"), enum_repr),
         (py_str_val("__str__"), enum_str),
         (py_str_val("__eq__"), enum_eq),
+        (py_str_val("__hash__"), enum_hash),
     ]);
     let enum_cls = pyc_rt::object_model::build_class("Enum", &[obj_cls], enum_dict, &[]);
 
@@ -1658,12 +1666,21 @@ pub(crate) fn build_enum_module() -> PyVal {
         };
         PyVal::from_bool(ops::py_eq(lv, rv))
     });
+    let int_enum_hash = make_fn("__hash__", |args, _| {
+        let Some(&self_v) = args.first() else {
+            return py_int_val(0);
+        };
+        let lv = ops::py_getattr(self_v, "value");
+        let h = pyc_rt::dict_storage::py_hash_u64(lv).unwrap_or(0);
+        py_int_val(h as i64)
+    });
     let int_enum_int = make_fn("__int__", |args, _| {
         args.first()
             .map_or(py_int_val(0), |&s| ops::py_getattr(s, "value"))
     });
     let int_enum_dict = py_dict_val(vec![
         (py_str_val("__eq__"), int_enum_eq),
+        (py_str_val("__hash__"), int_enum_hash),
         (py_str_val("__int__"), int_enum_int),
     ]);
     let int_enum_cls = pyc_rt::object_model::build_class("IntEnum", &[enum_cls], int_enum_dict, &[]);
@@ -1693,15 +1710,15 @@ pub(crate) fn build_dataclasses_module() -> PyVal {
                 let Some(PyObject::Class(c)) = rt.get(cid) else {
                     return (String::new(), Vec::new(), Vec::new(), true, true, true);
                 };
-                let has_init = c.attrs.iter().any(|(k, _)| k == "__init__");
-                let has_repr = c.attrs.iter().any(|(k, _)| k == "__repr__");
-                let has_eq = c.attrs.iter().any(|(k, _)| k == "__eq__");
+                let has_init = c.attrs.contains_key("__init__");
+                let has_repr = c.attrs.contains_key("__repr__");
+                let has_eq = c.attrs.contains_key("__eq__");
                 let mut fnames = Vec::new();
-                if let Some((_, ann)) = c.attrs.iter().find(|(k, _)| k == "__annotations__")
+                if let Some(ann) = c.attrs.get("__annotations__")
                     && let Some(aid) = ann.as_obj()
-                    && let Some(PyObject::Dict(pairs)) = rt.get(aid)
+                    && let Some(PyObject::Dict(d)) = rt.get(aid)
                 {
-                    for &(k, _) in pairs {
+                    for k in d.iter_keys() {
                         if let Some(kid) = k.as_obj()
                             && let Some(PyObject::Str(s)) = rt.get(kid)
                         {
@@ -1711,12 +1728,7 @@ pub(crate) fn build_dataclasses_module() -> PyVal {
                 }
                 let defs: Vec<(String, PyVal)> = fnames
                     .iter()
-                    .filter_map(|fn_name| {
-                        c.attrs
-                            .iter()
-                            .find(|(k, _)| k == fn_name)
-                            .map(|(_, v)| (fn_name.clone(), *v))
-                    })
+                    .filter_map(|fn_name| c.attrs.get(fn_name).map(|v| (fn_name.clone(), v)))
                     .collect();
                 (c.name.clone(), fnames, defs, has_init, has_repr, has_eq)
             });

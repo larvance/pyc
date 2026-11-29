@@ -341,7 +341,7 @@ fn make_counter_obj(pairs: Vec<(PyVal, i64)>) -> PyVal {
         if let Some(&src) = args.first() {
             let as_dict = with_rt(|rt| {
                 src.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(ps)) => Some(ps.clone()),
+                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                     _ => None,
                 })
             });
@@ -705,7 +705,7 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
         if let Some(&src) = args.first() {
             let as_dict = with_rt(|rt| {
                 src.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(ps)) => Some(ps.clone()),
+                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                     _ => None,
                 })
             });
@@ -739,7 +739,7 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
         if let Some(&src) = args.first() {
             let as_dict = with_rt(|rt| {
                 src.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(ps)) => Some(ps.clone()),
+                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                     _ => None,
                 })
             });

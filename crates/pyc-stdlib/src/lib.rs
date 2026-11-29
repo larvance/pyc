@@ -86,7 +86,7 @@ pub(crate) fn make_module(name: &str, mut attrs: Vec<(String, PyVal)>) -> PyVal 
         }
         rt.alloc(PyObject::Module {
             name: name.to_owned(),
-            attrs,
+            attrs: pyc_rt::OrderedAttrMap::from_vec(attrs),
         })
     })
 }
@@ -148,7 +148,7 @@ pub(crate) fn py_tuple_val(xs: Vec<PyVal>) -> PyVal {
 }
 
 pub(crate) fn py_dict_val(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
-    with_rt_mut(|rt| rt.alloc(PyObject::Dict(pairs)))
+    pyc_rt::dict_storage::alloc_dict_from_pairs(pairs)
 }
 
 pub(crate) fn raise_exc(kind: &str, msg: impl Into<String>) -> PyVal {

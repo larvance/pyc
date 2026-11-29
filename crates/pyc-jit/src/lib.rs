@@ -364,7 +364,7 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
     // copy newly written keys back into `locals` so both globals and locals are visible.
     let separate_locals = !locals.is_none() && locals != eff_globals;
     let exec_ns = if separate_locals {
-        let merged = with_rt_mut(|rt| rt.alloc(PyObject::Dict(Vec::new())));
+        let merged = with_rt_mut(|rt| rt.make_dict_empty());
         ops::py_dict_update(merged, eff_globals);
         ops::py_dict_update(merged, locals);
         merged
@@ -386,7 +386,7 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
             exec_ns
                 .as_obj()
                 .and_then(|id| match rt.get(id) {
-                    Some(PyObject::Dict(ps)) => Some(ps.clone()),
+                    Some(PyObject::Dict(d)) => Some(d.pairs_vec()),
                     _ => None,
                 })
                 .unwrap_or_default()
@@ -400,31 +400,18 @@ fn jit_eval_hook(source: &str, mode: EvalMode, globals: PyVal, locals: PyVal) ->
     }
 
     if mode == EvalMode::Eval {
-        let res = with_rt_mut(|rt| {
-            let Some(id) = exec_ns.as_obj() else {
-                return PyVal::NONE;
-            };
-            let mut found_idx = None;
-            if let Some(PyObject::Dict(ps)) = rt.get(id) {
-                for (i, &(k, _)) in ps.iter().enumerate() {
-                    if let Some(kid) = k.as_obj()
-                        && let Some(PyObject::Str(s)) = rt.get(kid)
-                        && s == eval_key
-                    {
-                        found_idx = Some(i);
-                        break;
-                    }
+        if let Some(id) = exec_ns.as_obj() {
+            let key_v = with_rt_mut(|rt| rt.make_str(eval_key));
+            if let Ok(Some(v)) = pyc_rt::dict_storage::dict_remove(id, key_v) {
+                if let Some(vid) = v.as_obj()
+                    && pyc_rt::heap::has_active_temp_frame()
+                {
+                    pyc_rt::heap::push_temp_root(vid);
                 }
-            }
-            if let Some(idx) = found_idx
-                && let Some(PyObject::Dict(ps)) = rt.get_mut(id)
-            {
-                let (_, v) = ps.remove(idx);
                 return v;
             }
-            PyVal::NONE
-        });
-        return res;
+        }
+        return PyVal::NONE;
     }
 
     if implicit_globals && !separate_locals {
@@ -441,9 +428,7 @@ fn jit_import_hook(mod_name: &str) -> Option<PyVal> {
         let sys_mod = rt.modules.get("sys").copied()?;
         let sid = sys_mod.as_obj()?;
         let path_val = match rt.get(sid) {
-            Some(PyObject::Module { attrs, .. }) => {
-                attrs.iter().find(|(k, _)| k == "path").map(|(_, v)| *v)?
-            }
+            Some(PyObject::Module { attrs, .. }) => attrs.get("path")?,
             _ => return None,
         };
         let pid = path_val.as_obj()?;
@@ -529,7 +514,7 @@ fn jit_import_hook(mod_name: &str) -> Option<PyVal> {
         }
         let m = rt.alloc(PyObject::Module {
             name: mod_name.to_owned(),
-            attrs,
+            attrs: pyc_rt::OrderedAttrMap::from_vec(attrs),
         });
         rt.inc_ref_val(m);
         rt.modules.insert(mod_name.to_owned(), m);
