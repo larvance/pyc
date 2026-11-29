@@ -303,7 +303,7 @@ pub fn py_len(v: PyVal) -> Option<i64> {
     with_rt(|rt| {
         let id = v.as_obj()?;
         match rt.get(id)? {
-            PyObject::Str(s) => Some(s.chars().count() as i64),
+            PyObject::Str(s) => Some(s.char_len() as i64),
             PyObject::Bytes(b) => Some(b.len() as i64),
             PyObject::List(xs) => Some(xs.len() as i64),
             PyObject::Tuple(xs) => Some(xs.len() as i64),
@@ -641,15 +641,19 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
 
         match (op, lhs_obj, rhs_obj) {
             (BINOP_ADD, Some(PyObject::Str(a)), Some(PyObject::Str(b))) => {
-                rt.make_str(format!("{a}{b}"))
+                rt.make_pystr(a.concat(&b))
             }
             (BINOP_MUL, Some(PyObject::Str(s)), _) if rt.as_i64(rhs).is_some() => {
                 let n = rt.as_i64(rhs).unwrap_or(0).max(0) as usize;
-                rt.make_str(s.repeat(n))
+                rt.make_pystr(s.repeat(n))
             }
             (BINOP_MUL, _, Some(PyObject::Str(s))) if rt.as_i64(lhs).is_some() => {
                 let n = rt.as_i64(lhs).unwrap_or(0).max(0) as usize;
-                rt.make_str(s.repeat(n))
+                rt.make_pystr(s.repeat(n))
+            }
+            (BINOP_MOD, Some(PyObject::Str(_)), _) => {
+                // Handled below via re-entrancy-safe `fmt::py_printf_format`.
+                PyVal::STOP_ITER
             }
             (BINOP_ADD, Some(PyObject::Bytes(mut a)), Some(PyObject::Bytes(b))) => {
                 a.extend_from_slice(&b);
@@ -724,9 +728,13 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
         }
     });
 
-    // Finish Dict `|`, Set `|`, `&`, `-`, `^`, and DictView set algebra without holding lock.
+    // Finish Str `%`, Dict `|`, Set `|`, `&`, `-`, `^`, and DictView set algebra without holding lock.
     if !res.is_stop_iter() {
         return res;
+    }
+
+    if op == BINOP_MOD {
+        return fmt::py_printf_format(lhs, rhs);
     }
 
     enum SetOrDict {
@@ -1227,11 +1235,11 @@ pub fn py_contains(needle: PyVal, container: PyVal) -> bool {
             }
             Some(PyObject::Str(hay)) => {
                 let sub = needle.as_obj().and_then(|nid| match rt.get(nid) {
-                    Some(PyObject::Str(s)) => Some(s.as_str()),
+                    Some(PyObject::Str(s)) => Some(s),
                     _ => None,
                 });
                 match sub {
-                    Some(s) => Check::Result(hay.contains(s)),
+                    Some(s) => Check::Result(hay.contains_sub(s)),
                     None => Check::Result(false),
                 }
             }
@@ -1593,21 +1601,25 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
                 }
             }
             Some(PyObject::Str(s)) => {
-                let chars: Vec<char> = s.chars().collect();
                 if let Some((lo, hi, st)) = slice_spec {
-                    match compute_slice_indices(chars.len(), lo, hi, st) {
-                        Ok(idxs) => {
-                            let sliced: String = idxs.into_iter().map(|i| chars[i]).collect();
-                            GetRes::Alloc(PyObject::Str(sliced))
-                        }
+                    match s.slice_range(lo, hi, st) {
+                        Ok(sliced) => GetRes::Alloc(PyObject::Str(sliced)),
                         Err(msg) => GetRes::Err("ValueError", msg),
                     }
                 } else if let Some(mut i) = int_idx {
+                    let len = s.char_len() as i64;
                     if i < 0 {
-                        i += chars.len() as i64;
+                        i += len;
                     }
-                    if i >= 0 && (i as usize) < chars.len() {
-                        GetRes::Alloc(PyObject::Str(chars[i as usize].to_string()))
+                    if i >= 0 && (i as usize) < (len as usize) {
+                        let idx = i as usize;
+                        if let Some(b) = s.ascii_byte_at(idx) {
+                            GetRes::Val(rt.ascii_char_val(b))
+                        } else if let Some(ch_s) = s.index_str(idx) {
+                            GetRes::Alloc(PyObject::Str(ch_s))
+                        } else {
+                            GetRes::Err("IndexError", "string index out of range")
+                        }
                     } else {
                         GetRes::Err("IndexError", "string index out of range")
                     }
@@ -1657,6 +1669,7 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
 
         let val = match res {
             GetRes::Val(v) => v,
+            GetRes::Alloc(PyObject::Str(ps)) => rt.make_pystr(ps),
             GetRes::Alloc(o) => rt.alloc(o),
             GetRes::Int(n) => rt.make_int(n),
             GetRes::Err(kind, msg) => rt.raise_msg(kind, msg),
@@ -2003,7 +2016,7 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
             DictIter(ObjId, DictViewKind, u64),
             SetIter(ObjId, u64),
             Tuple(Vec<PyVal>),
-            Str(String),
+            Str(crate::str_storage::PyStr),
             Bytes(Vec<u8>),
             Range(i64, i64, i64),
             Err,
@@ -2054,10 +2067,31 @@ pub fn py_get_iter(obj: PyVal) -> PyVal {
             }
             IterPlan::Tuple(items) => rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 })),
             IterPlan::Str(s) => {
-                let items: Vec<PyVal> = s
-                    .chars()
-                    .map(|ch| rt.make_str(ch.to_string()))
-                    .collect();
+                let items: Vec<PyVal> = match &s.buf {
+                    crate::str_storage::StrBuf::Ascii(a) => {
+                        a.bytes().map(|b| rt.ascii_char_val(b)).collect()
+                    }
+                    crate::str_storage::StrBuf::Utf8 { data, .. } => data
+                        .chars()
+                        .map(|ch| {
+                            if ch.is_ascii() {
+                                rt.ascii_char_val(ch as u8)
+                            } else {
+                                rt.make_pystr(crate::str_storage::PyStr::from_char(ch))
+                            }
+                        })
+                        .collect(),
+                    crate::str_storage::StrBuf::Wtf8 { units, .. } => units
+                        .iter()
+                        .map(|&cp| {
+                            if cp < 128 {
+                                rt.ascii_char_val(cp as u8)
+                            } else {
+                                rt.make_pystr(crate::str_storage::PyStr::from_codepoint(cp))
+                            }
+                        })
+                        .collect(),
+                };
                 rt.alloc(PyObject::Iterator(PyIter::Seq { items, pos: 0 }))
             }
             IterPlan::Bytes(bs) => {
@@ -2544,16 +2578,17 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
         #[allow(clippy::large_enum_variant)]
         enum AttrRes {
             Val(PyVal),
+            Str(String),
             Alloc(PyObject),
             Err(String),
         }
 
         let res = match rt.get(oid) {
             Some(PyObject::Func(pf)) => match name {
-                "__name__" => AttrRes::Alloc(PyObject::Str(pf.name.clone())),
-                "__qualname__" => AttrRes::Alloc(PyObject::Str(pf.qualname.clone())),
+                "__name__" => AttrRes::Str(pf.name.clone()),
+                "__qualname__" => AttrRes::Str(pf.qualname.clone()),
                 "__doc__" => match &pf.doc {
-                    Some(d) => AttrRes::Alloc(PyObject::Str(d.clone())),
+                    Some(d) => AttrRes::Str(d.clone()),
                     None => AttrRes::Val(PyVal::NONE),
                 },
                 "__defaults__" => {
@@ -2591,8 +2626,8 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 argcount,
                 varnames,
             }) => match name {
-                "co_name" => AttrRes::Alloc(PyObject::Str(cname.clone())),
-                "co_qualname" => AttrRes::Alloc(PyObject::Str(qualname.clone())),
+                "co_name" => AttrRes::Str(cname.clone()),
+                "co_qualname" => AttrRes::Str(qualname.clone()),
                 "co_argcount" => {
                     let n = *argcount;
                     return rt.make_int(n);
@@ -2654,14 +2689,36 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     "find" => Some(BuiltinMethodKind::StrFind),
                     "rfind" => Some(BuiltinMethodKind::StrRFind),
                     "index" => Some(BuiltinMethodKind::StrIndex),
+                    "rindex" => Some(BuiltinMethodKind::StrRIndex),
                     "count" => Some(BuiltinMethodKind::StrCount),
                     "isdigit" => Some(BuiltinMethodKind::StrIsDigit),
                     "isalpha" => Some(BuiltinMethodKind::StrIsAlpha),
                     "isalnum" => Some(BuiltinMethodKind::StrIsAlnum),
                     "isspace" => Some(BuiltinMethodKind::StrIsSpace),
+                    "isascii" => Some(BuiltinMethodKind::StrIsAscii),
+                    "isdecimal" => Some(BuiltinMethodKind::StrIsDecimal),
+                    "isnumeric" => Some(BuiltinMethodKind::StrIsNumeric),
+                    "isidentifier" => Some(BuiltinMethodKind::StrIsIdentifier),
+                    "islower" => Some(BuiltinMethodKind::StrIsLower),
+                    "isupper" => Some(BuiltinMethodKind::StrIsUpper),
+                    "istitle" => Some(BuiltinMethodKind::StrIsTitle),
+                    "isprintable" => Some(BuiltinMethodKind::StrIsPrintable),
                     "title" => Some(BuiltinMethodKind::StrTitle),
                     "capitalize" => Some(BuiltinMethodKind::StrCapitalize),
+                    "swapcase" => Some(BuiltinMethodKind::StrSwapCase),
+                    "casefold" => Some(BuiltinMethodKind::StrCaseFold),
+                    "removeprefix" => Some(BuiltinMethodKind::StrRemovePrefix),
+                    "removesuffix" => Some(BuiltinMethodKind::StrRemoveSuffix),
+                    "partition" => Some(BuiltinMethodKind::StrPartition),
+                    "rpartition" => Some(BuiltinMethodKind::StrRPartition),
+                    "center" => Some(BuiltinMethodKind::StrCenter),
+                    "ljust" => Some(BuiltinMethodKind::StrLJust),
+                    "rjust" => Some(BuiltinMethodKind::StrRJust),
+                    "zfill" => Some(BuiltinMethodKind::StrZFill),
+                    "expandtabs" => Some(BuiltinMethodKind::StrExpandTabs),
+                    "translate" => Some(BuiltinMethodKind::StrTranslate),
                     "format" => Some(BuiltinMethodKind::StrFormat),
+                    "format_map" => Some(BuiltinMethodKind::StrFormatMap),
                     "encode" => Some(BuiltinMethodKind::StrEncode),
                     _ => None,
                 };
@@ -2772,13 +2829,36 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 }
             }
             Some(PyObject::Bytes(_)) => {
-                if name == "decode" {
-                    AttrRes::Alloc(PyObject::BuiltinMethod {
+                let kind = match name {
+                    "decode" => Some(BuiltinMethodKind::BytesDecode),
+                    "hex" => Some(BuiltinMethodKind::BytesHex),
+                    "upper" => Some(BuiltinMethodKind::BytesUpper),
+                    "lower" => Some(BuiltinMethodKind::BytesLower),
+                    "strip" => Some(BuiltinMethodKind::BytesStrip),
+                    "lstrip" => Some(BuiltinMethodKind::BytesLStrip),
+                    "rstrip" => Some(BuiltinMethodKind::BytesRStrip),
+                    "split" => Some(BuiltinMethodKind::BytesSplit),
+                    "rsplit" => Some(BuiltinMethodKind::BytesRSplit),
+                    "join" => Some(BuiltinMethodKind::BytesJoin),
+                    "replace" => Some(BuiltinMethodKind::BytesReplace),
+                    "startswith" => Some(BuiltinMethodKind::BytesStartsWith),
+                    "endswith" => Some(BuiltinMethodKind::BytesEndsWith),
+                    "find" => Some(BuiltinMethodKind::BytesFind),
+                    "rfind" => Some(BuiltinMethodKind::BytesRFind),
+                    "index" => Some(BuiltinMethodKind::BytesIndex),
+                    "count" => Some(BuiltinMethodKind::BytesCount),
+                    "removeprefix" => Some(BuiltinMethodKind::BytesRemovePrefix),
+                    "removesuffix" => Some(BuiltinMethodKind::BytesRemoveSuffix),
+                    "partition" => Some(BuiltinMethodKind::BytesPartition),
+                    "rpartition" => Some(BuiltinMethodKind::BytesRPartition),
+                    _ => None,
+                };
+                match kind {
+                    Some(k) => AttrRes::Alloc(PyObject::BuiltinMethod {
                         receiver: obj,
-                        kind: BuiltinMethodKind::BytesDecode,
-                    })
-                } else {
-                    AttrRes::Err(format!("'bytes' object has no attribute '{name}'"))
+                        kind: k,
+                    }),
+                    None => AttrRes::Err(format!("'bytes' object has no attribute '{name}'")),
                 }
             }
             Some(PyObject::Complex(r, i)) => match name {
@@ -2799,7 +2879,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     receiver: obj,
                     kind: BuiltinMethodKind::ThreadIsAlive,
                 }),
-                "name" => AttrRes::Alloc(PyObject::Str(th.name.clone())),
+                "name" => AttrRes::Str(th.name.clone()),
                 _ => AttrRes::Err(format!("'Thread' object has no attribute '{name}'")),
             },
             Some(PyObject::Lock(_)) => match name {
@@ -2894,7 +2974,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     receiver: obj,
                     kind: BuiltinMethodKind::AsyncGenAnext,
                 }),
-                (_, "__name__") => AttrRes::Alloc(PyObject::Str(g.name.clone())),
+                (_, "__name__") => AttrRes::Str(g.name.clone()),
                 (PyGenKind::Generator, "gi_running")
                 | (PyGenKind::Coroutine, "cr_running")
                 | (PyGenKind::AsyncGen, "ag_running") => {
@@ -2914,7 +2994,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 _ => AttrRes::Err(format!("'Task' object has no attribute '{name}'")),
             },
             Some(PyObject::ContextVar { name: cname, .. }) => match name {
-                "name" => AttrRes::Alloc(PyObject::Str(cname.clone())),
+                "name" => AttrRes::Str(cname.clone()),
                 "get" => AttrRes::Alloc(PyObject::BuiltinMethod {
                     receiver: obj,
                     kind: BuiltinMethodKind::ContextVarGet,
@@ -2949,7 +3029,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                 _ => AttrRes::Err(format!("'Token' object has no attribute '{name}'")),
             },
             Some(PyObject::NativeFn { name: fname, .. }) => match name {
-                "__name__" | "__qualname__" => AttrRes::Alloc(PyObject::Str(fname.clone())),
+                "__name__" | "__qualname__" => AttrRes::Str(fname.clone()),
                 _ => AttrRes::Err(format!(
                     "'builtin_function_or_method' object has no attribute '{name}'"
                 )),
@@ -2957,12 +3037,12 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             Some(PyObject::CompiledCode {
                 filename, mode, ..
             }) => match name {
-                "co_filename" => AttrRes::Alloc(PyObject::Str(filename.clone())),
-                "co_name" => AttrRes::Alloc(PyObject::Str(match mode.as_str() {
+                "co_filename" => AttrRes::Str(filename.clone()),
+                "co_name" => AttrRes::Str(match mode.as_str() {
                     "eval" => "<eval>".to_owned(),
                     "single" => "<single>".to_owned(),
                     _ => "<module>".to_owned(),
-                })),
+                }),
                 _ => AttrRes::Err(format!("'code' object has no attribute '{name}'")),
             },
             Some(PyObject::NativeObj {
@@ -2979,6 +3059,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
 
         match res {
             AttrRes::Val(v) => v,
+            AttrRes::Str(s) => rt.make_str(s),
             AttrRes::Alloc(o) => rt.alloc(o),
             AttrRes::Err(msg) => rt.raise_msg("AttributeError", msg),
         }

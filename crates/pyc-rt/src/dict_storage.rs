@@ -214,7 +214,7 @@ impl PyDict {
         if self.len == 0 || self.indices.is_empty() {
             return None;
         }
-        let hash = hash_bytes(key.as_bytes());
+        let hash = crate::str_storage::hash_str_bytes(key.as_bytes());
         let mask = (self.indices.len() - 1) as u64;
         let mut i = hash & mask;
         let mut perturb = hash;
@@ -1270,7 +1270,7 @@ pub fn fast_hash(rt: &RuntimeState, v: PyVal) -> FastHash {
                 FastHash::Hash(mix64(hash_f64(*re) ^ hash_f64(*im).wrapping_mul(1_000_003)))
             }
         }
-        Some(PyObject::Str(s)) => FastHash::Hash(hash_bytes(s.as_bytes())),
+        Some(PyObject::Str(s)) => FastHash::Hash(s.cached_hash()),
         Some(PyObject::Bytes(b)) => FastHash::Hash(hash_bytes(b)),
         Some(PyObject::Tuple(elts)) => {
             let mut acc: u64 = 0x3456_789a_bcde_f012 ^ (elts.len() as u64);

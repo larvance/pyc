@@ -768,7 +768,8 @@ pub(crate) fn build_collections_module(name: &str) -> PyVal {
         let field_names: Vec<String> = with_rt(|rt| {
             args[1].as_obj().and_then(|id| match rt.get(id) {
                 Some(PyObject::Str(s)) => Some(
-                    s.replace(',', " ")
+                    s.as_str()
+                        .replace(',', " ")
                         .split_whitespace()
                         .map(str::to_owned)
                         .collect(),

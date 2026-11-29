@@ -597,7 +597,7 @@ unsafe fn pyval_to_cpy(api: &CPyApi, v: PyVal) -> *mut CPythonObject {
         }
         match rt.get(id) {
             Some(PycObj::BigInt(bi)) => Snap::BigInt(bi.to_string()),
-            Some(PycObj::Str(s)) => Snap::Str(s.clone()),
+            Some(PycObj::Str(s)) => Snap::Str(s.to_owned_string()),
             Some(PycObj::Bytes(b)) => Snap::Bytes(b.clone()),
             Some(PycObj::Tuple(xs)) => Snap::Tuple(xs.clone()),
             Some(PycObj::Dict(d)) => Snap::Dict(d.pairs_vec()),
@@ -1378,7 +1378,7 @@ fn sync_pyc_sys_path_to_cpython(api: &CPyApi) {
                 .iter()
                 .filter_map(|&v| {
                     v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PycObj::Str(s)) => Some(s.clone()),
+                        Some(PycObj::Str(s)) => Some(s.to_owned_string()),
                         _ => None,
                     })
                 })

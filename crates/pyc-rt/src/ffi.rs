@@ -502,7 +502,7 @@ pub unsafe extern "C" fn pyc_rt_make_func(
             .map(|v| {
                 v.as_obj()
                     .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.clone()),
+                        Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                         _ => None,
                     })
                     .unwrap_or_default()
@@ -520,7 +520,7 @@ pub unsafe extern "C" fn pyc_rt_make_func(
                 let ks = k
                     .as_obj()
                     .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.clone()),
+                        Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                         _ => None,
                     })
                     .unwrap_or_default();
@@ -578,7 +578,7 @@ pub extern "C" fn pyc_rt_call_dyn_ex(callee: u64, args_list: u64, kwargs_dict: u
                 let ks = k
                     .as_obj()
                     .and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.clone()),
+                        Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                         _ => None,
                     })
                     .unwrap_or_default();

@@ -724,7 +724,7 @@ fn current_package_name() -> String {
             .filter(|v| !v.is_none())
             .and_then(|v| {
                 v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                     _ => None,
                 })
             })

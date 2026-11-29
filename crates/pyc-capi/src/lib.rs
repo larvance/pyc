@@ -1169,7 +1169,7 @@ pub unsafe extern "C" fn pyc_PyUnicode_AsUTF8AndSize(
         let pv = PyVal::from_bits(bx.val_bits);
         let maybe_s = with_rt(|rt| {
             pv.as_obj().and_then(|id| match rt.get(id) {
-                Some(PycObj::Str(s)) => Some(s.clone()),
+                Some(PycObj::Str(s)) => Some(s.to_owned_string()),
                 _ => None,
             })
         });
@@ -1486,7 +1486,7 @@ pub unsafe extern "C" fn pyc_PyObject_Call(
                         dict.iter_pairs()
                             .filter_map(|(k, v)| {
                                 k.as_obj().and_then(|kid| match rt.get(kid) {
-                                    Some(PycObj::Str(s)) => Some((s.clone(), v)),
+                                    Some(PycObj::Str(s)) => Some((s.to_owned_string(), v)),
                                     _ => None,
                                 })
                             })
@@ -1846,7 +1846,7 @@ unsafe extern "C" fn hpy_unicode_as_utf8(
 ) -> *const c_char {
     let maybe = with_rt(|rt| {
         h.to_val().as_obj().and_then(|id| match rt.get(id) {
-            Some(PycObj::Str(s)) => Some(s.clone()),
+            Some(PycObj::Str(s)) => Some(s.to_owned_string()),
             _ => None,
         })
     });
@@ -2037,7 +2037,7 @@ unsafe extern "C" fn hpy_call_tuple_dict(
                         dict.iter_pairs()
                             .filter_map(|(k, v)| {
                                 k.as_obj().and_then(|kid| match rt.get(kid) {
-                                    Some(PycObj::Str(s)) => Some((s.clone(), v)),
+                                    Some(PycObj::Str(s)) => Some((s.to_owned_string(), v)),
                                     _ => None,
                                 })
                             })
@@ -2248,7 +2248,7 @@ fn collect_search_dirs() -> Vec<PathBuf> {
                 .iter()
                 .filter_map(|&v| {
                     v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PycObj::Str(s)) => Some(s.clone()),
+                        Some(PycObj::Str(s)) => Some(s.to_owned_string()),
                         _ => None,
                     })
                 })

@@ -117,8 +117,8 @@ pub fn init_builtins() {
         let _ = reg_type("bool", BuiltinType::Bool, int_cls);
         let _ = reg_type("float", BuiltinType::Float, obj_cls);
         let _ = reg_type("complex", BuiltinType::Complex, obj_cls);
-        let _ = reg_type("str", BuiltinType::Str, obj_cls);
-        let _ = reg_type("bytes", BuiltinType::Bytes, obj_cls);
+        let str_cls = reg_type("str", BuiltinType::Str, obj_cls);
+        let bytes_cls = reg_type("bytes", BuiltinType::Bytes, obj_cls);
         let _ = reg_type("list", BuiltinType::List, obj_cls);
         let _ = reg_type("tuple", BuiltinType::Tuple, obj_cls);
         let dict_cls = reg_type("dict", BuiltinType::Dict, obj_cls);
@@ -160,6 +160,158 @@ pub fn init_builtins() {
             && let Some(PyObject::Class(dc)) = rt.get_mut(dcid)
         {
             dc.attrs.set("fromkeys".to_owned(), fromkeys_cm);
+        }
+
+        let maketrans_fn = rt.alloc(PyObject::NativeFn {
+            name: "maketrans".to_owned(),
+            func: NativeFnWrapper(Arc::new(|args, _| {
+                let d = with_rt_mut(|rt| rt.make_dict_empty());
+                let Some(did) = d.as_obj() else {
+                    return d;
+                };
+                match args.len() {
+                    1 => {
+                        let pairs = with_rt(|rt| {
+                            args[0].as_obj().and_then(|id| match rt.get(id) {
+                                Some(PyObject::Dict(src)) => Some(src.pairs_vec()),
+                                _ => None,
+                            })
+                        });
+                        let Some(pairs) = pairs else {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg("TypeError", "if you give only one argument to maketrans it must be a dict")
+                            });
+                        };
+                        for (k, v) in pairs {
+                            let code = with_rt(|rt| {
+                                if let Some(n) = rt.as_i64(k) {
+                                    Some(n)
+                                } else if let Some(kid) = k.as_obj()
+                                    && let Some(PyObject::Str(ps)) = rt.get(kid)
+                                    && ps.char_len() == 1
+                                {
+                                    ps.codepoint_at(0).map(i64::from)
+                                } else {
+                                    None
+                                }
+                            });
+                            let Some(cp) = code else {
+                                return with_rt_mut(|rt| {
+                                    rt.raise_msg("ValueError", "string keys in translate table must be of length 1")
+                                });
+                            };
+                            let kv = with_rt_mut(|rt| rt.make_int(cp));
+                            let _ = dict_storage::dict_set(did, kv, v);
+                        }
+                        d
+                    }
+                    2 | 3 => {
+                        let x_cps = with_rt(|rt| {
+                            args[0].as_obj().and_then(|id| match rt.get(id) {
+                                Some(PyObject::Str(ps)) => Some(ps.to_codepoints()),
+                                _ => None,
+                            })
+                        });
+                        let y_cps = with_rt(|rt| {
+                            args[1].as_obj().and_then(|id| match rt.get(id) {
+                                Some(PyObject::Str(ps)) => Some(ps.to_codepoints()),
+                                _ => None,
+                            })
+                        });
+                        let (Some(xc), Some(yc)) = (x_cps, y_cps) else {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg("TypeError", "maketrans arguments must be strings")
+                            });
+                        };
+                        if xc.len() != yc.len() {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg("ValueError", "the first two maketrans arguments must have equal length")
+                            });
+                        }
+                        for (a, b) in xc.into_iter().zip(yc) {
+                            let (kv, vv) = with_rt_mut(|rt| (rt.make_int(i64::from(a)), rt.make_int(i64::from(b))));
+                            let _ = dict_storage::dict_set(did, kv, vv);
+                        }
+                        if let Some(&z) = args.get(2) {
+                            let z_cps = with_rt(|rt| {
+                                z.as_obj().and_then(|id| match rt.get(id) {
+                                    Some(PyObject::Str(ps)) => Some(ps.to_codepoints()),
+                                    _ => None,
+                                })
+                            });
+                            if let Some(zc) = z_cps {
+                                for c in zc {
+                                    let kv = with_rt_mut(|rt| rt.make_int(i64::from(c)));
+                                    let _ = dict_storage::dict_set(did, kv, PyVal::NONE);
+                                }
+                            }
+                        }
+                        d
+                    }
+                    _ => with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "maketrans expected 1 to 3 arguments")
+                    }),
+                }
+            })),
+        });
+        let maketrans_sm = rt.alloc(PyObject::StaticMethod(maketrans_fn));
+        if let Some(scid) = str_cls.as_obj()
+            && let Some(PyObject::Class(sc)) = rt.get_mut(scid)
+        {
+            sc.attrs.set("maketrans".to_owned(), maketrans_sm);
+        }
+
+        let fromhex_fn = rt.alloc(PyObject::NativeFn {
+            name: "fromhex".to_owned(),
+            func: NativeFnWrapper(Arc::new(|args, _| {
+                // ClassMethod passes `(cls, string)`.
+                let Some(&sval) = args.get(1) else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "fromhex() takes exactly one argument")
+                    });
+                };
+                let s = fmt::py_str(sval);
+                let mut out = Vec::new();
+                let mut hi: Option<u8> = None;
+                for (pos, ch) in s.chars().enumerate() {
+                    if ch.is_ascii_whitespace() {
+                        if hi.is_some() {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg(
+                                    "ValueError",
+                                    format!("non-hexadecimal number found in fromhex() arg at position {pos}"),
+                                )
+                            });
+                        }
+                        continue;
+                    }
+                    let Some(dig) = ch.to_digit(16).map(|d| d as u8) else {
+                        return with_rt_mut(|rt| {
+                            rt.raise_msg(
+                                "ValueError",
+                                format!("non-hexadecimal number found in fromhex() arg at position {pos}"),
+                            )
+                        });
+                    };
+                    if let Some(h) = hi.take() {
+                        out.push((h << 4) | dig);
+                    } else {
+                        hi = Some(dig);
+                    }
+                }
+                if hi.is_some() {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("ValueError", "non-hexadecimal number found in fromhex() arg")
+                    });
+                }
+                with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+            })),
+        });
+        let fromhex_cm = rt.alloc(PyObject::ClassMethod(fromhex_fn));
+        if let Some(bcid) = bytes_cls.as_obj()
+            && let Some(PyObject::Class(bc)) = rt.get_mut(bcid)
+        {
+            bc.attrs.set("fromhex".to_owned(), fromhex_cm);
         }
 
         let mut reg_internal_type = |name: &str, bt: BuiltinType| {
@@ -575,6 +727,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     ("stdout".to_owned(), stdout_obj),
                     ("stderr".to_owned(), stderr_obj),
                     ("modules".to_owned(), modules_dict),
+                    ("intern".to_owned(), rt.alloc(PyObject::BuiltinFn(BuiltinId::SysIntern))),
                 ];
                 if rt.frozen {
                     attrs.push(("frozen".to_owned(), PyVal::TRUE));
@@ -1084,7 +1237,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             }
             with_rt_mut(|rt| {
                 if let Some(s) = v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                     _ => None,
                 }) {
                     let trimmed = s.trim().replace('_', "");
@@ -1139,7 +1292,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                     return PyVal::from_float(f);
                 }
                 if let Some(s) = v.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                     _ => None,
                 }) {
                     let clean = s.trim().replace('_', "");
@@ -1152,11 +1305,48 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             })
         }
         BuiltinId::Str => {
-            let s = match args.first() {
-                Some(&v) => fmt::py_str(v),
-                None => String::new(),
-            };
-            with_rt_mut(|rt| rt.make_str(s))
+            let enc_arg = args
+                .get(1)
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "encoding").map(|(_, v)| *v));
+            let err_arg = args
+                .get(2)
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v));
+            if enc_arg.is_some() || err_arg.is_some() {
+                let Some(&obj) = args.first() else {
+                    return with_rt_mut(|rt| rt.make_str(""));
+                };
+                let enc = enc_arg.map_or_else(|| "utf-8".to_owned(), fmt::py_str);
+                let err = err_arg.map_or_else(|| "strict".to_owned(), fmt::py_str);
+                let bytes = with_rt(|rt| {
+                    obj.as_obj().and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                });
+                let Some(bs) = bytes else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "decoding to str: need a bytes-like object")
+                    });
+                };
+                return match crate::codecs::decode_bytes(&bs, &enc, &err) {
+                    Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+                    None => PyVal::NONE,
+                };
+            }
+            if let Some(&v) = args.first() {
+                let is_str = with_rt(|rt| {
+                    v.as_obj()
+                        .is_some_and(|id| matches!(rt.get(id), Some(PyObject::Str(_))))
+                });
+                if is_str {
+                    return v;
+                }
+                let s = fmt::py_str(v);
+                return with_rt_mut(|rt| rt.make_str(s));
+            }
+            with_rt_mut(|rt| rt.make_str(""))
         }
         BuiltinId::Bool => PyVal::from_bool(args.first().copied().is_some_and(ops::py_truthy)),
         BuiltinId::List => {
@@ -1225,14 +1415,64 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             if args.is_empty() {
                 return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(Vec::new())));
             }
+            if let Some(ps) = with_rt(|rt| {
+                args[0].as_obj().and_then(|id| match rt.get(id) {
+                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+            }) {
+                let enc_arg = args
+                    .get(1)
+                    .copied()
+                    .or_else(|| kw.iter().find(|(k, _)| k == "encoding").map(|(_, v)| *v));
+                let Some(ev) = enc_arg else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "string argument without an encoding")
+                    });
+                };
+                let enc = fmt::py_str(ev);
+                let err = args
+                    .get(2)
+                    .copied()
+                    .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v))
+                    .map_or_else(|| "strict".to_owned(), fmt::py_str);
+                return match crate::codecs::encode_pystr(&ps, &enc, &err) {
+                    Some(bs) => with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs))),
+                    None => PyVal::NONE,
+                };
+            }
+            if let Some(bs) = with_rt(|rt| {
+                args[0].as_obj().and_then(|id| match rt.get(id) {
+                    Some(PyObject::Bytes(b)) => Some(b.clone()),
+                    _ => None,
+                })
+            }) {
+                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)));
+            }
             if let Some(n) = with_rt(|rt| rt.as_i64(args[0])) {
-                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0u8; n.max(0) as usize])));
+                if n < 0 {
+                    return with_rt_mut(|rt| rt.raise_msg("ValueError", "negative count"));
+                }
+                return with_rt_mut(|rt| rt.alloc(PyObject::Bytes(vec![0u8; n as usize])));
             }
             let items = ops::collect_iterable(args[0]);
-            let bs: Vec<u8> = items
-                .into_iter()
-                .map(|v| with_rt(|rt| rt.as_i64(v).unwrap_or(0) as u8))
-                .collect();
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let mut bs = Vec::with_capacity(items.len());
+            for v in items {
+                let Some(n) = with_rt(|rt| rt.as_i64(v)) else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "bytes iterable elements must be integers")
+                    });
+                };
+                if !(0..=255).contains(&n) {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("ValueError", "bytes must be in range(0, 256)")
+                    });
+                }
+                bs.push(n as u8);
+            }
             with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
         }
         BuiltinId::Complex => {
@@ -1244,26 +1484,33 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(cp) = args.first().and_then(|&v| with_rt(|rt| rt.as_i64(v))) else {
                 return with_rt_mut(|rt| rt.raise_msg("TypeError", "chr() requires an integer"));
             };
-            match u32::try_from(cp).ok().and_then(char::from_u32) {
-                Some(ch) => with_rt_mut(|rt| rt.make_str(ch.to_string())),
-                None => with_rt_mut(|rt| rt.raise_msg("ValueError", "chr() arg not in range")),
+            if !(0..=0x10_FFFF).contains(&cp) {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("ValueError", "chr() arg not in range(0x110000)")
+                });
+            }
+            let cp = cp as u32;
+            if cp < 128 {
+                with_rt(|rt| rt.ascii_char_val(cp as u8))
+            } else {
+                with_rt_mut(|rt| rt.make_pystr(crate::str_storage::PyStr::from_codepoint(cp)))
             }
         }
         BuiltinId::Ord => {
-            let s = args.first().and_then(|&v| {
+            let code = args.first().and_then(|&v| {
                 with_rt(|rt| {
                     v.as_obj().and_then(|id| match rt.get(id) {
-                        Some(PyObject::Str(s)) => Some(s.clone()),
+                        Some(PyObject::Str(s)) if s.char_len() == 1 => {
+                            s.codepoint_at(0).map(i64::from)
+                        }
+                        Some(PyObject::Bytes(b)) if b.len() == 1 => Some(i64::from(b[0])),
                         _ => None,
                     })
                 })
             });
-            match s {
-                Some(st) if st.chars().count() == 1 => {
-                    let cp = st.chars().next().map_or(0, |c| c as i64);
-                    with_rt_mut(|rt| rt.make_int(cp))
-                }
-                _ => with_rt_mut(|rt| rt.raise_msg("TypeError", "ord() expected a character")),
+            match code {
+                Some(cp) => with_rt_mut(|rt| rt.make_int(cp)),
+                None => with_rt_mut(|rt| rt.raise_msg("TypeError", "ord() expected a character")),
             }
         }
         BuiltinId::Repr => {
@@ -2059,6 +2306,17 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             crate::hooks::import_module_full(&name)
         }
         BuiltinId::MemoryView => crate::hooks::call_memoryview(args, kw),
+        BuiltinId::SysIntern => {
+            let Some(&val) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "sys.intern() takes exactly 1 argument")
+                });
+            };
+            with_rt_mut(|rt| match rt.intern_str(val) {
+                Some(interned) => interned,
+                None => rt.raise_msg("TypeError", "intern() argument must be str"),
+            })
+        }
     }
 }
 
@@ -2066,7 +2324,7 @@ fn extract_eval_source(val: PyVal) -> String {
     let compiled = with_rt(|rt| {
         val.as_obj().and_then(|id| match rt.get(id) {
             Some(PyObject::CompiledCode { source, .. }) => Some(source.clone()),
-            Some(PyObject::Str(s)) => Some(s.clone()),
+            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
             _ => None,
         })
     });
@@ -2123,12 +2381,26 @@ pub fn call_builtin_method(
         return PyVal::NONE;
     };
 
-    // Helper for extracting string receiver.
-    let get_str = || -> String {
+    let get_pystr = || -> crate::str_storage::PyStr {
         with_rt(|rt| match rt.get(rid) {
             Some(PyObject::Str(s)) => s.clone(),
+            _ => crate::str_storage::PyStr::empty(),
+        })
+    };
+    let get_str = || -> String {
+        with_rt(|rt| match rt.get(rid) {
+            Some(PyObject::Str(s)) => s.to_owned_string(),
             _ => String::new(),
         })
+    };
+    let arg_pystr = |v: PyVal| -> crate::str_storage::PyStr {
+        with_rt(|rt| {
+            v.as_obj().and_then(|id| match rt.get(id) {
+                Some(PyObject::Str(s)) => Some(s.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| crate::str_storage::PyStr::from_string(fmt::py_str(v)))
     };
 
     match kind {
@@ -2140,6 +2412,39 @@ pub fn call_builtin_method(
         BuiltinMethodKind::StrLower => {
             let s = get_str().to_lowercase();
             with_rt_mut(|rt| rt.make_str(s))
+        }
+        BuiltinMethodKind::StrSwapCase => {
+            let s = get_str();
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if ch.is_uppercase() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                } else if ch.is_lowercase() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            with_rt_mut(|rt| rt.make_str(out))
+        }
+        BuiltinMethodKind::StrCaseFold => {
+            let s = get_str();
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
+                    _ => {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                }
+            }
+            with_rt_mut(|rt| rt.make_str(out))
         }
         BuiltinMethodKind::StrStrip => {
             let s = get_str();
@@ -2176,13 +2481,23 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::StrSplit => {
             let s = get_str();
+            let sep_arg = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "sep").map(|(_, v)| *v))
+                .filter(|v| !v.is_none());
             let maxsplit = args
                 .get(1)
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "maxsplit").map(|(_, v)| *v))
+                .and_then(|v| with_rt(|rt| rt.as_i64(v)))
                 .unwrap_or(-1);
-            let parts: Vec<String> = match args.first().filter(|v| !v.is_none()) {
-                Some(&sep_v) => {
+            let parts: Vec<String> = match sep_arg {
+                Some(sep_v) => {
                     let sep = fmt::py_str(sep_v);
+                    if sep.is_empty() {
+                        return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                    }
                     if maxsplit >= 0 {
                         s.splitn(maxsplit as usize + 1, &sep).map(str::to_owned).collect()
                     } else {
@@ -2217,20 +2532,50 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::StrRSplit => {
             let s = get_str();
+            let sep_arg = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "sep").map(|(_, v)| *v))
+                .filter(|v| !v.is_none());
             let maxsplit = args
                 .get(1)
-                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "maxsplit").map(|(_, v)| *v))
+                .and_then(|v| with_rt(|rt| rt.as_i64(v)))
                 .unwrap_or(-1);
-            let mut parts: Vec<String> = match args.first().filter(|v| !v.is_none()) {
-                Some(&sep_v) => {
+            let mut parts: Vec<String> = match sep_arg {
+                Some(sep_v) => {
                     let sep = fmt::py_str(sep_v);
+                    if sep.is_empty() {
+                        return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                    }
                     if maxsplit >= 0 {
                         s.rsplitn(maxsplit as usize + 1, &sep).map(str::to_owned).collect()
                     } else {
                         s.rsplit(&sep).map(str::to_owned).collect()
                     }
                 }
-                None => s.split_whitespace().rev().map(str::to_owned).collect(),
+                None => {
+                    if maxsplit < 0 {
+                        s.split_whitespace().rev().map(str::to_owned).collect()
+                    } else {
+                        let mut out = Vec::new();
+                        let mut rest = s.trim_end();
+                        for _ in 0..maxsplit {
+                            if let Some(pos) = rest.rfind(char::is_whitespace) {
+                                let ws_len = rest[pos..].chars().next().map_or(1, char::len_utf8);
+                                out.push(rest[pos + ws_len..].to_owned());
+                                rest = rest[..pos].trim_end();
+                            } else {
+                                break;
+                            }
+                        }
+                        if !rest.is_empty() {
+                            out.push(rest.to_owned());
+                        }
+                        out
+                    }
+                }
             };
             parts.reverse();
             with_rt_mut(|rt| {
@@ -2240,14 +2585,51 @@ pub fn call_builtin_method(
         }
         BuiltinMethodKind::StrSplitLines => {
             let s = get_str();
-            let lines: Vec<String> = s.lines().map(str::to_owned).collect();
+            let keepends = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "keepends").map(|(_, v)| *v))
+                .is_some_and(ops::py_truthy);
+            let mut lines: Vec<String> = Vec::new();
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            let mut start = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' {
+                    let end = i;
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    lines.push(if keepends {
+                        s[start..i].to_owned()
+                    } else {
+                        s[start..end].to_owned()
+                    });
+                    start = i;
+                } else if bytes[i] == b'\n' {
+                    let end = i;
+                    i += 1;
+                    lines.push(if keepends {
+                        s[start..i].to_owned()
+                    } else {
+                        s[start..end].to_owned()
+                    });
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            if start < bytes.len() {
+                lines.push(s[start..].to_owned());
+            }
             with_rt_mut(|rt| {
                 let vals: Vec<PyVal> = lines.into_iter().map(|l| rt.make_str(l)).collect();
                 rt.make_list(vals)
             })
         }
         BuiltinMethodKind::StrJoin => {
-            let sep = get_str();
+            let sep = get_pystr();
             let Some(&iter_v) = args.first() else {
                 return with_rt_mut(|rt| rt.raise_msg("TypeError", "join() requires an iterable"));
             };
@@ -2255,8 +2637,50 @@ pub fn call_builtin_method(
             if ops::has_exc() {
                 return PyVal::NONE;
             }
-            let strs: Vec<String> = items.into_iter().map(fmt::py_str).collect();
-            with_rt_mut(|rt| rt.make_str(strs.join(&sep)))
+            let mut any_wtf8 = sep.is_wtf8();
+            let mut parts: Vec<crate::str_storage::PyStr> = Vec::with_capacity(items.len());
+            for item in items {
+                let ps = with_rt(|rt| {
+                    item.as_obj().and_then(|id| match rt.get(id) {
+                        Some(PyObject::Str(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                });
+                match ps {
+                    Some(p) => {
+                        any_wtf8 |= p.is_wtf8();
+                        parts.push(p);
+                    }
+                    None => {
+                        return with_rt_mut(|rt| {
+                            rt.raise_msg("TypeError", "sequence item: expected str instance")
+                        });
+                    }
+                }
+            }
+            if any_wtf8 {
+                let sep_u = sep.to_codepoints();
+                let mut units = Vec::new();
+                for (idx, p) in parts.iter().enumerate() {
+                    if idx > 0 {
+                        units.extend_from_slice(&sep_u);
+                    }
+                    units.extend(p.to_codepoints());
+                }
+                return with_rt_mut(|rt| {
+                    rt.make_pystr(crate::str_storage::PyStr::from_codepoints(units))
+                });
+            }
+            let total_len: usize = parts.iter().map(|p| p.as_str().len()).sum::<usize>()
+                + sep.as_str().len().saturating_mul(parts.len().saturating_sub(1));
+            let mut out = String::with_capacity(total_len);
+            for (idx, p) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(sep.as_str());
+                }
+                out.push_str(p.as_str());
+            }
+            with_rt_mut(|rt| rt.make_str(out))
         }
         BuiltinMethodKind::StrReplace => {
             if args.len() < 2 {
@@ -2271,46 +2695,91 @@ pub fn call_builtin_method(
             };
             with_rt_mut(|rt| rt.make_str(res))
         }
-        BuiltinMethodKind::StrStartsWith => {
-            let s = get_str();
-            let pfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
-            PyVal::from_bool(s.starts_with(&pfx))
-        }
-        BuiltinMethodKind::StrEndsWith => {
-            let s = get_str();
-            let sfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
-            PyVal::from_bool(s.ends_with(&sfx))
+        BuiltinMethodKind::StrStartsWith | BuiltinMethodKind::StrEndsWith => {
+            let ps = get_pystr();
+            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let (lo, hi) = ps.clamp_search_bounds(start, end);
+            if lo > hi {
+                return PyVal::FALSE;
+            }
+            let slice = ps.slice_range(Some(lo as i64), Some(hi as i64), Some(1)).unwrap_or_default();
+            let Some(&target) = args.first() else {
+                return PyVal::FALSE;
+            };
+            let candidates: Vec<String> = with_rt(|rt| {
+                if let Some(tid) = target.as_obj() {
+                    match rt.get(tid) {
+                        Some(PyObject::Tuple(elts)) => elts
+                            .iter()
+                            .filter_map(|&e| {
+                                e.as_obj().and_then(|id| match rt.get(id) {
+                                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+                                    _ => None,
+                                })
+                            })
+                            .collect(),
+                        Some(PyObject::Str(s)) => vec![s.to_owned_string()],
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                }
+            });
+            let hay = slice.as_str();
+            let matched = if kind == BuiltinMethodKind::StrStartsWith {
+                candidates.iter().any(|p| hay.starts_with(p.as_str()))
+            } else {
+                candidates.iter().any(|p| hay.ends_with(p.as_str()))
+            };
+            PyVal::from_bool(matched)
         }
         BuiltinMethodKind::StrFind | BuiltinMethodKind::StrIndex => {
-            let s = get_str();
-            let sub = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
-            if let Some(byte_pos) = s.find(&sub) {
-                let char_pos = s[..byte_pos].chars().count() as i64;
-                with_rt_mut(|rt| rt.make_int(char_pos))
+            let ps = get_pystr();
+            let sub = args
+                .first()
+                .map_or_else(crate::str_storage::PyStr::empty, |&v| arg_pystr(v));
+            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            if let Some(char_pos) = ps.find_sub(&sub, start, end) {
+                with_rt_mut(|rt| rt.make_int(char_pos as i64))
             } else if kind == BuiltinMethodKind::StrIndex {
                 with_rt_mut(|rt| rt.raise_msg("ValueError", "substring not found"))
             } else {
                 with_rt_mut(|rt| rt.make_int(-1))
             }
         }
-        BuiltinMethodKind::StrRFind => {
-            let s = get_str();
-            let sub = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
-            if let Some(byte_pos) = s.rfind(&sub) {
-                let char_pos = s[..byte_pos].chars().count() as i64;
-                with_rt_mut(|rt| rt.make_int(char_pos))
+        BuiltinMethodKind::StrRFind | BuiltinMethodKind::StrRIndex => {
+            let ps = get_pystr();
+            let sub = args
+                .first()
+                .map_or_else(crate::str_storage::PyStr::empty, |&v| arg_pystr(v));
+            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            if let Some(char_pos) = ps.rfind_sub(&sub, start, end) {
+                with_rt_mut(|rt| rt.make_int(char_pos as i64))
+            } else if kind == BuiltinMethodKind::StrRIndex {
+                with_rt_mut(|rt| rt.raise_msg("ValueError", "substring not found"))
             } else {
                 with_rt_mut(|rt| rt.make_int(-1))
             }
         }
         BuiltinMethodKind::StrCount => {
-            let s = get_str();
-            let sub = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
-            with_rt_mut(|rt| rt.make_int(s.matches(&sub).count() as i64))
+            let ps = get_pystr();
+            let sub = args
+                .first()
+                .map_or_else(crate::str_storage::PyStr::empty, |&v| arg_pystr(v));
+            let start = args.get(1).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            let end = args.get(2).and_then(|&v| with_rt(|rt| rt.as_i64(v)));
+            with_rt_mut(|rt| rt.make_int(ps.count_sub(&sub, start, end) as i64))
         }
-        BuiltinMethodKind::StrIsDigit => {
+        BuiltinMethodKind::StrIsDigit | BuiltinMethodKind::StrIsDecimal => {
             let s = get_str();
             PyVal::from_bool(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        }
+        BuiltinMethodKind::StrIsNumeric => {
+            let s = get_str();
+            PyVal::from_bool(!s.is_empty() && s.chars().all(char::is_numeric))
         }
         BuiltinMethodKind::StrIsAlpha => {
             let s = get_str();
@@ -2323,6 +2792,88 @@ pub fn call_builtin_method(
         BuiltinMethodKind::StrIsSpace => {
             let s = get_str();
             PyVal::from_bool(!s.is_empty() && s.chars().all(char::is_whitespace))
+        }
+        BuiltinMethodKind::StrIsAscii => {
+            let ps = get_pystr();
+            PyVal::from_bool(ps.is_ascii())
+        }
+        BuiltinMethodKind::StrIsIdentifier => {
+            let s = get_str();
+            let mut chars = s.chars();
+            let ok = match chars.next() {
+                Some(first) => {
+                    (first == '_' || first.is_alphabetic())
+                        && chars.all(|c| c == '_' || c.is_alphanumeric())
+                }
+                None => false,
+            };
+            PyVal::from_bool(ok)
+        }
+        BuiltinMethodKind::StrIsLower => {
+            let s = get_str();
+            let mut has_cased = false;
+            let mut ok = true;
+            for c in s.chars() {
+                if c.is_uppercase() {
+                    ok = false;
+                    break;
+                }
+                if c.is_lowercase() {
+                    has_cased = true;
+                }
+            }
+            PyVal::from_bool(ok && has_cased)
+        }
+        BuiltinMethodKind::StrIsUpper => {
+            let s = get_str();
+            let mut has_cased = false;
+            let mut ok = true;
+            for c in s.chars() {
+                if c.is_lowercase() {
+                    ok = false;
+                    break;
+                }
+                if c.is_uppercase() {
+                    has_cased = true;
+                }
+            }
+            PyVal::from_bool(ok && has_cased)
+        }
+        BuiltinMethodKind::StrIsTitle => {
+            let s = get_str();
+            let mut prev_cased = false;
+            let mut has_cased = false;
+            let mut ok = true;
+            for c in s.chars() {
+                if c.is_uppercase() {
+                    if prev_cased {
+                        ok = false;
+                        break;
+                    }
+                    prev_cased = true;
+                    has_cased = true;
+                } else if c.is_lowercase() {
+                    if !prev_cased {
+                        ok = false;
+                        break;
+                    }
+                    has_cased = true;
+                } else {
+                    prev_cased = false;
+                }
+            }
+            PyVal::from_bool(ok && has_cased)
+        }
+        BuiltinMethodKind::StrIsPrintable => {
+            let ps = get_pystr();
+            if ps.is_wtf8() {
+                return PyVal::FALSE;
+            }
+            let ok = ps
+                .as_str()
+                .chars()
+                .all(|c| c == ' ' || (!c.is_control() && !c.is_whitespace()));
+            PyVal::from_bool(ok)
         }
         BuiltinMethodKind::StrTitle => {
             let s = get_str();
@@ -2363,14 +2914,257 @@ pub fn call_builtin_method(
             }
             with_rt_mut(|rt| rt.make_str(out))
         }
+        BuiltinMethodKind::StrRemovePrefix => {
+            let s = get_str();
+            let pfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            let res = s.strip_prefix(&pfx).unwrap_or(&s).to_owned();
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrRemoveSuffix => {
+            let s = get_str();
+            let sfx = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            let res = s.strip_suffix(&sfx).unwrap_or(&s).to_owned();
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrPartition => {
+            let s = get_str();
+            let sep = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            if sep.is_empty() {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+            }
+            let (a, b, c) = match s.find(&sep) {
+                Some(pos) => (
+                    s[..pos].to_owned(),
+                    sep.clone(),
+                    s[pos + sep.len()..].to_owned(),
+                ),
+                None => (s, String::new(), String::new()),
+            };
+            with_rt_mut(|rt| {
+                let va = rt.make_str(a);
+                let vb = rt.make_str(b);
+                let vc = rt.make_str(c);
+                rt.alloc(PyObject::Tuple(vec![va, vb, vc]))
+            })
+        }
+        BuiltinMethodKind::StrRPartition => {
+            let s = get_str();
+            let sep = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            if sep.is_empty() {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+            }
+            let (a, b, c) = match s.rfind(&sep) {
+                Some(pos) => (
+                    s[..pos].to_owned(),
+                    sep.clone(),
+                    s[pos + sep.len()..].to_owned(),
+                ),
+                None => (String::new(), String::new(), s),
+            };
+            with_rt_mut(|rt| {
+                let va = rt.make_str(a);
+                let vb = rt.make_str(b);
+                let vc = rt.make_str(c);
+                rt.alloc(PyObject::Tuple(vec![va, vb, vc]))
+            })
+        }
+        BuiltinMethodKind::StrCenter | BuiltinMethodKind::StrLJust | BuiltinMethodKind::StrRJust => {
+            let ps = get_pystr();
+            let width = args
+                .first()
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(0)
+                .max(0) as usize;
+            let fill = match args.get(1) {
+                Some(&fv) => {
+                    let fs = fmt::py_str(fv);
+                    let mut fc = fs.chars();
+                    match (fc.next(), fc.next()) {
+                        (Some(ch), None) => ch,
+                        _ => {
+                            return with_rt_mut(|rt| {
+                                rt.raise_msg("TypeError", "The fill character must be exactly one character long")
+                            });
+                        }
+                    }
+                }
+                None => ' ',
+            };
+            let len = ps.char_len();
+            if width <= len {
+                return recv;
+            }
+            let pad = width - len;
+            let s = ps.as_str();
+            let res = match kind {
+                BuiltinMethodKind::StrLJust => {
+                    let mut out = String::with_capacity(s.len() + pad * fill.len_utf8());
+                    out.push_str(s);
+                    for _ in 0..pad {
+                        out.push(fill);
+                    }
+                    out
+                }
+                BuiltinMethodKind::StrRJust => {
+                    let mut out = String::with_capacity(s.len() + pad * fill.len_utf8());
+                    for _ in 0..pad {
+                        out.push(fill);
+                    }
+                    out.push_str(s);
+                    out
+                }
+                _ => {
+                    // CPython center: extra pad char goes on left when width is odd and len is even.
+                    let left = pad / 2 + usize::from(pad % 2 == 1 && width % 2 == 1);
+                    let right = pad - left;
+                    let mut out = String::with_capacity(s.len() + pad * fill.len_utf8());
+                    for _ in 0..left {
+                        out.push(fill);
+                    }
+                    out.push_str(s);
+                    for _ in 0..right {
+                        out.push(fill);
+                    }
+                    out
+                }
+            };
+            with_rt_mut(|rt| rt.make_str(res))
+        }
+        BuiltinMethodKind::StrZFill => {
+            let ps = get_pystr();
+            let width = args
+                .first()
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(0)
+                .max(0) as usize;
+            let len = ps.char_len();
+            if width <= len {
+                return recv;
+            }
+            let pad = width - len;
+            let s = ps.as_str();
+            let mut out = String::with_capacity(s.len() + pad);
+            if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
+                out.push(s.as_bytes()[0] as char);
+                for _ in 0..pad {
+                    out.push('0');
+                }
+                out.push_str(rest);
+            } else {
+                for _ in 0..pad {
+                    out.push('0');
+                }
+                out.push_str(s);
+            }
+            with_rt_mut(|rt| rt.make_str(out))
+        }
+        BuiltinMethodKind::StrExpandTabs => {
+            let s = get_str();
+            let tabsize = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "tabsize").map(|(_, v)| *v))
+                .and_then(|v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(8);
+            let mut out = String::with_capacity(s.len());
+            let mut col = 0usize;
+            for ch in s.chars() {
+                if ch == '\t' {
+                    if tabsize > 0 {
+                        let ts = tabsize as usize;
+                        let spaces = ts - (col % ts);
+                        for _ in 0..spaces {
+                            out.push(' ');
+                        }
+                        col += spaces;
+                    }
+                } else {
+                    out.push(ch);
+                    if ch == '\n' || ch == '\r' {
+                        col = 0;
+                    } else {
+                        col += 1;
+                    }
+                }
+            }
+            with_rt_mut(|rt| rt.make_str(out))
+        }
+        BuiltinMethodKind::StrTranslate => {
+            let Some(&table) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "translate() takes exactly 1 argument"));
+            };
+            let cps = get_pystr().to_codepoints();
+            let mut out_units: Vec<u32> = Vec::with_capacity(cps.len());
+            for cp in cps {
+                let kv = with_rt_mut(|rt| rt.make_int(i64::from(cp)));
+                let mapped = ops::py_getitem(table, kv);
+                if ops::has_exc() {
+                    ops::clear_exc();
+                    out_units.push(cp);
+                    continue;
+                }
+                if mapped.is_none() {
+                    continue; // Delete character
+                }
+                let replacement = with_rt(|rt| {
+                    if let Some(n) = rt.as_i64(mapped) {
+                        Some(vec![n as u32])
+                    } else if let Some(mid) = mapped.as_obj()
+                        && let Some(PyObject::Str(ms)) = rt.get(mid)
+                    {
+                        Some(ms.to_codepoints())
+                    } else {
+                        None
+                    }
+                });
+                match replacement {
+                    Some(us) => out_units.extend(us),
+                    None => {
+                        return with_rt_mut(|rt| {
+                            rt.raise_msg("TypeError", "character mapping must return integer, None or str")
+                        });
+                    }
+                }
+            }
+            with_rt_mut(|rt| rt.make_pystr(crate::str_storage::PyStr::from_codepoints(out_units)))
+        }
         BuiltinMethodKind::StrFormat => {
             let tmpl = get_str();
-            let formatted = simple_str_format(&tmpl, args, kw);
+            let formatted = simple_str_format(&tmpl, args, kw, None);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            with_rt_mut(|rt| rt.make_str(formatted))
+        }
+        BuiltinMethodKind::StrFormatMap => {
+            let tmpl = get_str();
+            let Some(&mapping) = args.first() else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "format_map() takes exactly 1 argument")
+                });
+            };
+            let formatted = simple_str_format(&tmpl, &[], &[], Some(mapping));
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
             with_rt_mut(|rt| rt.make_str(formatted))
         }
         BuiltinMethodKind::StrEncode => {
-            let s = get_str();
-            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(s.into_bytes())))
+            let ps = get_pystr();
+            let enc = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "encoding").map(|(_, v)| *v))
+                .map_or_else(|| "utf-8".to_owned(), fmt::py_str);
+            let err = args
+                .get(1)
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v))
+                .map_or_else(|| "strict".to_owned(), fmt::py_str);
+            match crate::codecs::encode_pystr(&ps, &enc, &err) {
+                Some(bs) => with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs))),
+                None => PyVal::NONE,
+            }
         }
 
         // ---------------- list methods ----------------
@@ -2875,8 +3669,421 @@ pub fn call_builtin_method(
                 Some(PyObject::Bytes(b)) => b.clone(),
                 _ => Vec::new(),
             });
-            let s = String::from_utf8_lossy(&bs).into_owned();
-            with_rt_mut(|rt| rt.make_str(s))
+            let enc = args
+                .first()
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "encoding").map(|(_, v)| *v))
+                .map_or_else(|| "utf-8".to_owned(), fmt::py_str);
+            let err = args
+                .get(1)
+                .copied()
+                .or_else(|| kw.iter().find(|(k, _)| k == "errors").map(|(_, v)| *v))
+                .map_or_else(|| "strict".to_owned(), fmt::py_str);
+            match crate::codecs::decode_bytes(&bs, &enc, &err) {
+                Some(ps) => with_rt_mut(|rt| rt.make_pystr(ps)),
+                None => PyVal::NONE,
+            }
+        }
+        BuiltinMethodKind::BytesHex => {
+            let bs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            let sep = args.first().map(|&v| fmt::py_str(v));
+            let bps = args
+                .get(1)
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(1);
+            let mut out = String::with_capacity(bs.len() * 2 + bs.len());
+            let step = bps.unsigned_abs().max(1) as usize;
+            let len = bs.len();
+            for (idx, &b) in bs.iter().enumerate() {
+                if let Some(ref sp) = sep
+                    && idx > 0
+                {
+                    let insert_sep = if bps > 0 {
+                        (len - idx).is_multiple_of(step)
+                    } else {
+                        idx.is_multiple_of(step)
+                    };
+                    if insert_sep {
+                        out.push_str(sp);
+                    }
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            with_rt_mut(|rt| rt.make_str(out))
+        }
+        BuiltinMethodKind::BytesUpper => {
+            let mut bs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            bs.make_ascii_uppercase();
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
+        }
+        BuiltinMethodKind::BytesLower => {
+            let mut bs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            bs.make_ascii_lowercase();
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs)))
+        }
+        BuiltinMethodKind::BytesStrip
+        | BuiltinMethodKind::BytesLStrip
+        | BuiltinMethodKind::BytesRStrip => {
+            let bs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            let chars: Option<Vec<u8>> = args.first().filter(|v| !v.is_none()).and_then(|&v| {
+                with_rt(|rt| {
+                    v.as_obj().and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                })
+            });
+            let is_match = |b: u8| match &chars {
+                Some(cs) => cs.contains(&b),
+                None => b.is_ascii_whitespace(),
+            };
+            let mut lo = 0usize;
+            let mut hi = bs.len();
+            if matches!(
+                kind,
+                BuiltinMethodKind::BytesStrip | BuiltinMethodKind::BytesLStrip
+            ) {
+                while lo < hi && is_match(bs[lo]) {
+                    lo += 1;
+                }
+            }
+            if matches!(
+                kind,
+                BuiltinMethodKind::BytesStrip | BuiltinMethodKind::BytesRStrip
+            ) {
+                while hi > lo && is_match(bs[hi - 1]) {
+                    hi -= 1;
+                }
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(bs[lo..hi].to_vec())))
+        }
+        BuiltinMethodKind::BytesSplit | BuiltinMethodKind::BytesRSplit => {
+            let bs = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            let maxsplit = args
+                .get(1)
+                .and_then(|&v| with_rt(|rt| rt.as_i64(v)))
+                .unwrap_or(-1);
+            let sep: Option<Vec<u8>> = args.first().filter(|v| !v.is_none()).and_then(|&v| {
+                with_rt(|rt| {
+                    v.as_obj().and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                })
+            });
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            match sep {
+                Some(sp) => {
+                    if sp.is_empty() {
+                        return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+                    }
+                    if kind == BuiltinMethodKind::BytesSplit {
+                        let mut cur = bs.as_slice();
+                        let mut splits = 0i64;
+                        while maxsplit < 0 || splits < maxsplit {
+                            if let Some(pos) = cur.windows(sp.len()).position(|w| w == sp.as_slice())
+                            {
+                                parts.push(cur[..pos].to_vec());
+                                cur = &cur[pos + sp.len()..];
+                                splits += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        parts.push(cur.to_vec());
+                    } else {
+                        let mut cur = bs.as_slice();
+                        let mut splits = 0i64;
+                        while maxsplit < 0 || splits < maxsplit {
+                            if let Some(pos) =
+                                cur.windows(sp.len()).rposition(|w| w == sp.as_slice())
+                            {
+                                parts.push(cur[pos + sp.len()..].to_vec());
+                                cur = &cur[..pos];
+                                splits += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        parts.push(cur.to_vec());
+                        parts.reverse();
+                    }
+                }
+                None => {
+                    let mut i = 0;
+                    while i < bs.len() {
+                        while i < bs.len() && bs[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i >= bs.len() {
+                            break;
+                        }
+                        let start = i;
+                        while i < bs.len() && !bs[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        parts.push(bs[start..i].to_vec());
+                    }
+                }
+            }
+            with_rt_mut(|rt| {
+                let vals: Vec<PyVal> = parts
+                    .into_iter()
+                    .map(|p| rt.alloc(PyObject::Bytes(p)))
+                    .collect();
+                rt.make_list(vals)
+            })
+        }
+        BuiltinMethodKind::BytesJoin => {
+            let sep = with_rt(|rt| match rt.get(rid) {
+                Some(PyObject::Bytes(b)) => b.clone(),
+                _ => Vec::new(),
+            });
+            let Some(&iter_v) = args.first() else {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "join() requires an iterable"));
+            };
+            let items = ops::collect_iterable(iter_v);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            let mut out = Vec::new();
+            for (idx, item) in items.into_iter().enumerate() {
+                if idx > 0 {
+                    out.extend_from_slice(&sep);
+                }
+                let maybe_b = with_rt(|rt| {
+                    item.as_obj().and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                });
+                match maybe_b {
+                    Some(b) => out.extend_from_slice(&b),
+                    None => {
+                        return with_rt_mut(|rt| {
+                            rt.raise_msg("TypeError", "sequence item: expected a bytes-like object")
+                        });
+                    }
+                }
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+        }
+        BuiltinMethodKind::BytesReplace => {
+            if args.len() < 2 {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "replace() requires 2 args"));
+            }
+            let (bs, old, new, count) = with_rt(|rt| {
+                let bs = match rt.get(rid) {
+                    Some(PyObject::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                let old = args[0]
+                    .as_obj()
+                    .and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let new = args[1]
+                    .as_obj()
+                    .and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let cnt = args.get(2).and_then(|&v| rt.as_i64(v)).unwrap_or(-1);
+                (bs, old, new, cnt)
+            });
+            let mut out = Vec::with_capacity(bs.len());
+            if old.is_empty() {
+                let mut done = 0i64;
+                for &b in &bs {
+                    if count < 0 || done < count {
+                        out.extend_from_slice(&new);
+                        done += 1;
+                    }
+                    out.push(b);
+                }
+                if count < 0 || done < count {
+                    out.extend_from_slice(&new);
+                }
+            } else {
+                let mut cur = bs.as_slice();
+                let mut done = 0i64;
+                while count < 0 || done < count {
+                    if let Some(pos) = cur.windows(old.len()).position(|w| w == old.as_slice()) {
+                        out.extend_from_slice(&cur[..pos]);
+                        out.extend_from_slice(&new);
+                        cur = &cur[pos + old.len()..];
+                        done += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.extend_from_slice(cur);
+            }
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+        }
+        BuiltinMethodKind::BytesStartsWith | BuiltinMethodKind::BytesEndsWith => {
+            let (bs, pat) = with_rt(|rt| {
+                let bs = match rt.get(rid) {
+                    Some(PyObject::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                let pat = args
+                    .first()
+                    .and_then(|&v| v.as_obj())
+                    .and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (bs, pat)
+            });
+            let ok = if kind == BuiltinMethodKind::BytesStartsWith {
+                bs.starts_with(&pat)
+            } else {
+                bs.ends_with(&pat)
+            };
+            PyVal::from_bool(ok)
+        }
+        BuiltinMethodKind::BytesFind
+        | BuiltinMethodKind::BytesRFind
+        | BuiltinMethodKind::BytesIndex
+        | BuiltinMethodKind::BytesCount => {
+            let (bs, sub) = with_rt(|rt| {
+                let bs = match rt.get(rid) {
+                    Some(PyObject::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                let sub = args
+                    .first()
+                    .and_then(|&v| {
+                        if let Some(n) = rt.as_i64(v)
+                            && (0..=255).contains(&n)
+                        {
+                            return Some(vec![n as u8]);
+                        }
+                        v.as_obj().and_then(|id| match rt.get(id) {
+                            Some(PyObject::Bytes(b)) => Some(b.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                (bs, sub)
+            });
+            if kind == BuiltinMethodKind::BytesCount {
+                let cnt = if sub.is_empty() {
+                    bs.len() + 1
+                } else {
+                    let mut i = 0;
+                    let mut c = 0;
+                    while i + sub.len() <= bs.len() {
+                        if &bs[i..i + sub.len()] == sub.as_slice() {
+                            c += 1;
+                            i += sub.len();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    c
+                };
+                return with_rt_mut(|rt| rt.make_int(cnt as i64));
+            }
+            let found = if sub.is_empty() {
+                Some(if kind == BuiltinMethodKind::BytesRFind {
+                    bs.len()
+                } else {
+                    0
+                })
+            } else if kind == BuiltinMethodKind::BytesRFind {
+                bs.windows(sub.len()).rposition(|w| w == sub.as_slice())
+            } else {
+                bs.windows(sub.len()).position(|w| w == sub.as_slice())
+            };
+            match found {
+                Some(pos) => with_rt_mut(|rt| rt.make_int(pos as i64)),
+                None if kind == BuiltinMethodKind::BytesIndex => {
+                    with_rt_mut(|rt| rt.raise_msg("ValueError", "subsection not found"))
+                }
+                None => with_rt_mut(|rt| rt.make_int(-1)),
+            }
+        }
+        BuiltinMethodKind::BytesRemovePrefix | BuiltinMethodKind::BytesRemoveSuffix => {
+            let (bs, pat) = with_rt(|rt| {
+                let bs = match rt.get(rid) {
+                    Some(PyObject::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                let pat = args
+                    .first()
+                    .and_then(|&v| v.as_obj())
+                    .and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (bs, pat)
+            });
+            let out = if kind == BuiltinMethodKind::BytesRemovePrefix {
+                bs.strip_prefix(pat.as_slice()).unwrap_or(&bs).to_vec()
+            } else {
+                bs.strip_suffix(pat.as_slice()).unwrap_or(&bs).to_vec()
+            };
+            with_rt_mut(|rt| rt.alloc(PyObject::Bytes(out)))
+        }
+        BuiltinMethodKind::BytesPartition | BuiltinMethodKind::BytesRPartition => {
+            let (bs, sep) = with_rt(|rt| {
+                let bs = match rt.get(rid) {
+                    Some(PyObject::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                let sep = args
+                    .first()
+                    .and_then(|&v| v.as_obj())
+                    .and_then(|id| match rt.get(id) {
+                        Some(PyObject::Bytes(b)) => Some(b.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (bs, sep)
+            });
+            if sep.is_empty() {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "empty separator"));
+            }
+            let pos = if kind == BuiltinMethodKind::BytesPartition {
+                bs.windows(sep.len()).position(|w| w == sep.as_slice())
+            } else {
+                bs.windows(sep.len()).rposition(|w| w == sep.as_slice())
+            };
+            let (a, b, c) = match pos {
+                Some(p) => (bs[..p].to_vec(), sep.clone(), bs[p + sep.len()..].to_vec()),
+                None if kind == BuiltinMethodKind::BytesPartition => (bs, Vec::new(), Vec::new()),
+                None => (Vec::new(), Vec::new(), bs),
+            };
+            with_rt_mut(|rt| {
+                let va = rt.alloc(PyObject::Bytes(a));
+                let vb = rt.alloc(PyObject::Bytes(b));
+                let vc = rt.alloc(PyObject::Bytes(c));
+                rt.alloc(PyObject::Tuple(vec![va, vb, vc]))
+            })
         }
 
         // ---------------- Phase 6: threading & queue methods ----------------
@@ -2979,7 +4186,12 @@ pub fn call_builtin_method(
     }
 }
 
-fn simple_str_format(tmpl: &str, args: &[PyVal], kw: &[(String, PyVal)]) -> String {
+fn simple_str_format(
+    tmpl: &str,
+    args: &[PyVal],
+    kw: &[(String, PyVal)],
+    mapping: Option<PyVal>,
+) -> String {
     let mut out = String::with_capacity(tmpl.len());
     let chars: Vec<char> = tmpl.chars().collect();
     let mut i = 0usize;
@@ -2991,27 +4203,118 @@ fn simple_str_format(tmpl: &str, args: &[PyVal], kw: &[(String, PyVal)]) -> Stri
                 i += 2;
                 continue;
             }
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                let field: String = chars[i + 1..i + 1 + end].iter().collect();
-                let (name_part, spec_part) = match field.split_once(':') {
-                    Some((n, s)) => (n, s),
-                    None => (field.as_str(), ""),
-                };
-                let val = if name_part.is_empty() {
-                    let v = args.get(auto_idx).copied().unwrap_or(PyVal::NONE);
-                    auto_idx += 1;
-                    v
-                } else if let Ok(idx) = name_part.parse::<usize>() {
-                    args.get(idx).copied().unwrap_or(PyVal::NONE)
-                } else {
-                    kw.iter()
-                        .find(|(k, _)| k == name_part)
-                        .map_or(PyVal::NONE, |(_, v)| *v)
-                };
-                out.push_str(&fmt::apply_format_spec(val, spec_part));
-                i = i + 2 + end;
-                continue;
+            // Scan balanced `{...}` supporting nested `{}` inside format_spec (e.g. `{x:>{w}}`).
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '{' {
+                    depth += 1;
+                } else if chars[j] == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
             }
+            if depth != 0 {
+                with_rt_mut(|rt| rt.raise_msg("ValueError", "Single '{' encountered in format string"));
+                return String::new();
+            }
+            let field: String = chars[i + 1..j].iter().collect();
+            let (before_spec, raw_spec) = match field.split_once(':') {
+                Some((n, s)) => (n, s),
+                None => (field.as_str(), ""),
+            };
+            let (name_part, conv) = match before_spec.rsplit_once('!') {
+                Some((n, c)) if matches!(c, "r" | "s" | "a") => (n, Some(c)),
+                _ => (before_spec, None),
+            };
+            // Parse base field name plus optional `.attr` / `[index]` chain.
+            let mut base_end = name_part.len();
+            for (pos, ch) in name_part.char_indices() {
+                if ch == '.' || ch == '[' {
+                    base_end = pos;
+                    break;
+                }
+            }
+            let base_name = &name_part[..base_end];
+            let mut val = if base_name.is_empty() {
+                let v = args.get(auto_idx).copied().unwrap_or(PyVal::NONE);
+                auto_idx += 1;
+                v
+            } else if let Ok(idx) = base_name.parse::<usize>() {
+                args.get(idx).copied().unwrap_or(PyVal::NONE)
+            } else if let Some(map_v) = mapping {
+                let kv = with_rt_mut(|rt| rt.make_str(base_name));
+                let fetched = ops::py_getitem(map_v, kv);
+                if ops::has_exc() {
+                    return String::new();
+                }
+                fetched
+            } else if let Some((_, v)) = kw.iter().find(|(k, _)| k == base_name) {
+                *v
+            } else {
+                with_rt_mut(|rt| rt.raise_msg("KeyError", format!("'{base_name}'")));
+                return String::new();
+            };
+
+            // Follow `.attr` / `[key]` suffix operations.
+            let mut rest = &name_part[base_end..];
+            while !rest.is_empty() {
+                if let Some(after_dot) = rest.strip_prefix('.') {
+                    let end = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
+                    let attr = &after_dot[..end];
+                    val = ops::py_getattr(val, attr);
+                    if ops::has_exc() {
+                        return String::new();
+                    }
+                    rest = &after_dot[end..];
+                } else if let Some(after_lb) = rest.strip_prefix('[') {
+                    let Some(rb) = after_lb.find(']') else {
+                        break;
+                    };
+                    let key_s = &after_lb[..rb];
+                    let kv = if let Ok(n) = key_s.parse::<i64>() {
+                        with_rt_mut(|rt| rt.make_int(n))
+                    } else {
+                        with_rt_mut(|rt| rt.make_str(key_s))
+                    };
+                    val = ops::py_getitem(val, kv);
+                    if ops::has_exc() {
+                        return String::new();
+                    }
+                    rest = &after_lb[rb + 1..];
+                } else {
+                    break;
+                }
+            }
+
+            // Apply `!s` / `!r` / `!a` conversion before format_spec.
+            if let Some(c) = conv {
+                let converted = match c {
+                    "r" => fmt::py_repr(val),
+                    "a" => fmt::py_ascii(val),
+                    _ => fmt::py_str(val),
+                };
+                if ops::has_exc() {
+                    return String::new();
+                }
+                val = with_rt_mut(|rt| rt.make_str(converted));
+            }
+
+            // Recursively resolve nested `{...}` inside `raw_spec` if present.
+            let spec_resolved = if raw_spec.contains('{') {
+                simple_str_format(raw_spec, args, kw, mapping)
+            } else {
+                raw_spec.to_owned()
+            };
+            if ops::has_exc() {
+                return String::new();
+            }
+            out.push_str(&fmt::apply_format_spec(val, &spec_resolved));
+            i = j + 1;
+            continue;
         } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
             out.push('}');
             i += 2;

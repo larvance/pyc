@@ -293,7 +293,7 @@ fn json_dump_val(
         }
         match rt.get(id) {
             Some(PyObject::BigInt(bi)) => Some((0u8, Some(bi.to_string()), Vec::new(), Vec::new())),
-            Some(PyObject::Str(s)) => Some((1u8, Some(s.clone()), Vec::new(), Vec::new())),
+            Some(PyObject::Str(s)) => Some((1u8, Some(s.to_owned_string()), Vec::new(), Vec::new())),
             Some(PyObject::Tuple(xs)) => Some((2u8, None, xs.clone(), Vec::new())),
             Some(PyObject::Dict(d)) => Some((3u8, None, Vec::new(), d.pairs_vec())),
             _ => None,
@@ -1722,7 +1722,7 @@ pub(crate) fn build_dataclasses_module() -> PyVal {
                         if let Some(kid) = k.as_obj()
                             && let Some(PyObject::Str(s)) = rt.get(kid)
                         {
-                            fnames.push(s.clone());
+                            fnames.push(s.to_owned_string());
                         }
                     }
                 }

@@ -37,7 +37,7 @@ pub fn py_str(val: PyVal) -> String {
         if !ops::has_exc()
             && let Some(s) = with_rt(|rt| {
                 res.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                     _ => None,
                 })
             })
@@ -49,7 +49,7 @@ pub fn py_str(val: PyVal) -> String {
     // Fast path for Str: return unquoted contents directly.
     if let Some(s) = with_rt(|rt| {
         val.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Str(s)) => Some(s.clone()),
+            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
             _ => None,
         })
     }) {
@@ -108,7 +108,7 @@ pub fn py_repr(val: PyVal) -> String {
         if !ops::has_exc()
             && let Some(s) = with_rt(|rt| {
                 res.as_obj().and_then(|id| match rt.get(id) {
-                    Some(PyObject::Str(s)) => Some(s.clone()),
+                    Some(PyObject::Str(s)) => Some(s.to_owned_string()),
                     _ => None,
                 })
             })
@@ -134,7 +134,7 @@ pub fn py_repr(val: PyVal) -> String {
     enum Snapshot {
         BigInt(String),
         Complex(f64, f64),
-        Str(String),
+        Str(crate::str_storage::PyStr),
         Bytes(Vec<u8>),
         List(Vec<PyVal>),
         RawIntList(Vec<i64>),
@@ -211,7 +211,7 @@ pub fn py_repr(val: PyVal) -> String {
     match snap {
         Snapshot::BigInt(s) => s,
         Snapshot::Complex(r, i) => format_py_complex(r, i),
-        Snapshot::Str(s) => format_py_str_repr(&s),
+        Snapshot::Str(s) => s.repr_py(),
         Snapshot::Bytes(b) => format_py_bytes_repr(&b),
         Snapshot::List(xs) => {
             let mut out = String::from("[");
@@ -844,4 +844,307 @@ pub fn format_py_bytes_repr(bytes: &[u8]) -> String {
     }
     out.push(quote as char);
     out
+}
+
+/// CPython-compatible printf `%` string formatting (`fmt % arg` / `fmt % (a, b)` / `fmt % {'k': v}`).
+pub fn py_printf_format(fmt_val: PyVal, rhs: PyVal) -> PyVal {
+    let tmpl = with_rt(|rt| {
+        fmt_val.as_obj().and_then(|id| match rt.get(id) {
+            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
+            _ => None,
+        })
+    })
+    .unwrap_or_default();
+
+    let (is_tuple, tuple_args, is_mapping) = with_rt(|rt| {
+        if let Some(id) = rhs.as_obj() {
+            match rt.get(id) {
+                Some(PyObject::Tuple(xs)) => (true, xs.clone(), false),
+                Some(PyObject::Dict(_)) => (false, Vec::new(), true),
+                _ => (false, vec![rhs], false),
+            }
+        } else {
+            (false, vec![rhs], false)
+        }
+    });
+
+    let bytes = tmpl.as_bytes();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    let mut used_mapping = false;
+    let mut out = String::with_capacity(tmpl.len() + 16);
+
+    let next_pos_arg = |idx: &mut usize| -> Option<PyVal> {
+        let v = tuple_args.get(*idx).copied()?;
+        *idx += 1;
+        Some(v)
+    };
+
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let ch = tmpl[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return with_rt_mut(|rt| rt.raise_msg("ValueError", "incomplete format"));
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+
+        // Optional mapping key `%(key)...`
+        let map_key: Option<String> = if bytes[i] == b'(' {
+            let start = i + 1;
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                if bytes[j] == b'(' {
+                    depth += 1;
+                } else if bytes[j] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return with_rt_mut(|rt| rt.raise_msg("ValueError", "incomplete format key"));
+            }
+            let key = tmpl[start..j].to_owned();
+            i = j + 1;
+            used_mapping = true;
+            Some(key)
+        } else {
+            None
+        };
+
+        // Flags: `#`, `0`, `-`, ` `, `+`
+        let mut alt = false;
+        let mut zero_pad = false;
+        let mut left_align = false;
+        let mut space_sign = false;
+        let mut plus_sign = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => alt = true,
+                b'0' => zero_pad = true,
+                b'-' => left_align = true,
+                b' ' => space_sign = true,
+                b'+' => plus_sign = true,
+                _ => break,
+            }
+            i += 1;
+        }
+
+        // Width
+        let mut width: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+            let Some(wv) = next_pos_arg(&mut arg_idx) else {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg("TypeError", "not enough arguments for format string")
+                });
+            };
+            let w = with_rt(|rt| rt.as_i64(wv)).unwrap_or(0);
+            if w < 0 {
+                left_align = true;
+                width = Some((-w) as usize);
+            } else {
+                width = Some(w as usize);
+            }
+        } else {
+            let wstart = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > wstart {
+                width = tmpl[wstart..i].parse::<usize>().ok();
+            }
+        }
+
+        // Precision
+        let mut prec: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+                let Some(pv) = next_pos_arg(&mut arg_idx) else {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "not enough arguments for format string")
+                    });
+                };
+                let p = with_rt(|rt| rt.as_i64(pv)).unwrap_or(0);
+                prec = Some(p.max(0) as usize);
+            } else {
+                let pstart = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                prec = Some(if i > pstart {
+                    tmpl[pstart..i].parse::<usize>().unwrap_or(0)
+                } else {
+                    0
+                });
+            }
+        }
+
+        // Optional length modifier (`h`, `l`, `L`) — ignored in Python.
+        if i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'L') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return with_rt_mut(|rt| rt.raise_msg("ValueError", "incomplete format"));
+        }
+        let conv = bytes[i] as char;
+        i += 1;
+
+        let val = if let Some(ref k) = map_key {
+            if !is_mapping {
+                return with_rt_mut(|rt| rt.raise_msg("TypeError", "format requires a mapping"));
+            }
+            let kv = with_rt_mut(|rt| rt.make_str(k.clone()));
+            let fetched = ops::py_getitem(rhs, kv);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            fetched
+        } else {
+            match next_pos_arg(&mut arg_idx) {
+                Some(v) => v,
+                None => {
+                    return with_rt_mut(|rt| {
+                        rt.raise_msg("TypeError", "not enough arguments for format string")
+                    });
+                }
+            }
+        };
+
+        // Translate to PEP 3101 format spec where appropriate for exact CPython alignment/sign/precision.
+        let piece = match conv {
+            's' | 'r' | 'a' => {
+                let mut text = match conv {
+                    's' => py_str(val),
+                    'r' => py_repr(val),
+                    _ => py_ascii(val),
+                };
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if let Some(p) = prec {
+                    text = text.chars().take(p).collect();
+                }
+                if let Some(w) = width {
+                    let clen = text.chars().count();
+                    if w > clen {
+                        let pad = " ".repeat(w - clen);
+                        if left_align {
+                            format!("{text}{pad}")
+                        } else {
+                            format!("{pad}{text}")
+                        }
+                    } else {
+                        text
+                    }
+                } else {
+                    text
+                }
+            }
+            'c' => {
+                let ch = if let Some(n) = with_rt(|rt| rt.as_i64(val)) {
+                    char::from_u32(n as u32).unwrap_or('\u{FFFD}').to_string()
+                } else {
+                    let s = py_str(val);
+                    if s.chars().count() != 1 {
+                        return with_rt_mut(|rt| {
+                            rt.raise_msg("TypeError", "%c requires int or char")
+                        });
+                    }
+                    s
+                };
+                if let Some(w) = width
+                    && w > 1
+                {
+                    let pad = " ".repeat(w - 1);
+                    if left_align {
+                        format!("{ch}{pad}")
+                    } else {
+                        format!("{pad}{ch}")
+                    }
+                } else {
+                    ch
+                }
+            }
+            'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let mut spec = String::new();
+                if left_align {
+                    spec.push('<');
+                }
+                if plus_sign {
+                    spec.push('+');
+                } else if space_sign {
+                    spec.push(' ');
+                }
+                if alt {
+                    spec.push('#');
+                }
+                if zero_pad && !left_align {
+                    spec.push('0');
+                }
+                if let Some(w) = width {
+                    let _ = write!(spec, "{w}");
+                }
+                let is_int_conv = matches!(conv, 'd' | 'i' | 'u' | 'o' | 'x' | 'X');
+                if !is_int_conv && let Some(p) = prec {
+                    let _ = write!(spec, ".{p}");
+                }
+                let mapped_ty = match conv {
+                    'i' | 'u' => 'd',
+                    other => other,
+                };
+                spec.push(mapped_ty);
+                let target = if is_int_conv {
+                    // CPython `%d` truncates floats to int.
+                    with_rt_mut(|rt| {
+                        if let Some(f) = val.as_float() {
+                            rt.make_int(f.trunc() as i64)
+                        } else {
+                            val
+                        }
+                    })
+                } else {
+                    val
+                };
+                let formatted = apply_format_spec(target, &spec);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                formatted
+            }
+            other => {
+                return with_rt_mut(|rt| {
+                    rt.raise_msg(
+                        "ValueError",
+                        format!("unsupported format character '{other}'"),
+                    )
+                });
+            }
+        };
+        out.push_str(&piece);
+    }
+
+    if !used_mapping && is_tuple && arg_idx < tuple_args.len() {
+        return with_rt_mut(|rt| {
+            rt.raise_msg(
+                "TypeError",
+                "not all arguments converted during string formatting",
+            )
+        });
+    }
+    with_rt_mut(|rt| rt.make_str(out))
 }

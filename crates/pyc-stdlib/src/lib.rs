@@ -1,6 +1,7 @@
 //! Phase 9 Core Standard Library (`pyc-stdlib`): pure-safe Rust implementations of essential
 //! Python standard library modules plus isolated FFI shims for `zlib` (`libz`) and `ctypes` (`libffi`).
 
+mod codecs_mod;
 mod collections_mod;
 mod ctypes_ffi;
 mod data_mod;
@@ -26,6 +27,7 @@ pub fn init_stdlib() {
 
 fn stdlib_import_hook(name: &str) -> Option<PyVal> {
     match name {
+        "codecs" | "_codecs" => Some(codecs_mod::build_codecs_module(name)),
         "io" | "_io" => Some(io_mod::build_io_module(name)),
         "os" | "posix" => Some(os_mod::build_os_module(name)),
         "os.path" | "posixpath" => Some(os_mod::build_os_path_module(name)),
@@ -158,7 +160,7 @@ pub(crate) fn raise_exc(kind: &str, msg: impl Into<String>) -> PyVal {
 pub(crate) fn as_str_exact(v: PyVal) -> Option<String> {
     with_rt(|rt| {
         v.as_obj().and_then(|id| match rt.get(id) {
-            Some(PyObject::Str(s)) => Some(s.clone()),
+            Some(PyObject::Str(s)) => Some(s.to_owned_string()),
             _ => None,
         })
     })

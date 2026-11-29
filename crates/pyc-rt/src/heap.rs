@@ -134,6 +134,7 @@ pub enum BuiltinId {
     Open,
     BuiltinImport,
     MemoryView,
+    SysIntern,
 }
 
 /// Built-in type kind for `isinstance`, `type()`, and class construction.
@@ -199,14 +200,36 @@ pub enum BuiltinMethodKind {
     StrFind,
     StrRFind,
     StrIndex,
+    StrRIndex,
     StrCount,
     StrIsDigit,
     StrIsAlpha,
     StrIsAlnum,
     StrIsSpace,
+    StrIsAscii,
+    StrIsDecimal,
+    StrIsNumeric,
+    StrIsIdentifier,
+    StrIsLower,
+    StrIsUpper,
+    StrIsTitle,
+    StrIsPrintable,
     StrTitle,
     StrCapitalize,
+    StrSwapCase,
+    StrCaseFold,
+    StrRemovePrefix,
+    StrRemoveSuffix,
+    StrPartition,
+    StrRPartition,
+    StrCenter,
+    StrLJust,
+    StrRJust,
+    StrZFill,
+    StrExpandTabs,
+    StrTranslate,
     StrFormat,
+    StrFormatMap,
     StrEncode,
     // list
     ListAppend,
@@ -252,6 +275,26 @@ pub enum BuiltinMethodKind {
     SetClear,
     // bytes
     BytesDecode,
+    BytesHex,
+    BytesUpper,
+    BytesLower,
+    BytesStrip,
+    BytesLStrip,
+    BytesRStrip,
+    BytesSplit,
+    BytesRSplit,
+    BytesJoin,
+    BytesReplace,
+    BytesStartsWith,
+    BytesEndsWith,
+    BytesFind,
+    BytesRFind,
+    BytesIndex,
+    BytesCount,
+    BytesRemovePrefix,
+    BytesRemoveSuffix,
+    BytesPartition,
+    BytesRPartition,
     // threading.Thread (Phase 6)
     ThreadStart,
     ThreadJoin,
@@ -496,7 +539,7 @@ pub struct PyQueueState {
 pub enum PyObject {
     BigInt(BigInt),
     Complex(f64, f64),
-    Str(String),
+    Str(crate::str_storage::PyStr),
     Bytes(Vec<u8>),
     List(crate::list_storage::PyList),
     Tuple(Vec<PyVal>),
@@ -903,6 +946,16 @@ pub struct RuntimeState {
     pub base_prefix: String,
     /// Static embedded assets registered by `pyc bundle` (`pyc_bundle` module).
     pub bundled_assets: FxHashMap<String, Vec<u8>>,
+    /// Phase 23 immortal cached empty string `""`.
+    pub empty_str: PyVal,
+    /// Phase 23 immortal cached single-byte ASCII strings `"\x00"`..`"\x7f"` for O(1) zero-alloc indexing.
+    pub ascii_chars: [PyVal; 128],
+    /// Phase 23 `sys.intern()` canonical string interning table.
+    pub interned_strs: FxHashMap<String, ObjId>,
+    /// Phase 23 custom codec search functions registered via `codecs.register()`.
+    pub custom_codec_search: Vec<PyVal>,
+    /// Phase 23 custom codec error handlers registered via `codecs.register_error()`.
+    pub custom_error_handlers: FxHashMap<String, PyVal>,
 }
 
 impl std::fmt::Debug for RuntimeState {
@@ -981,7 +1034,7 @@ impl RuntimeState {
         };
         let sys_argv: Vec<String> = std::env::args().collect();
 
-        Self {
+        let mut rt = Self {
             slots: Vec::with_capacity(1024),
             free_list: Vec::new(),
             globals: FxHashMap::default(),
@@ -1012,7 +1065,32 @@ impl RuntimeState {
             prefix,
             base_prefix,
             bundled_assets: FxHashMap::default(),
+            empty_str: PyVal::NONE,
+            ascii_chars: [PyVal::NONE; 128],
+            interned_strs: FxHashMap::default(),
+            custom_codec_search: Vec::new(),
+            custom_error_handlers: FxHashMap::default(),
+        };
+        let mut empty_ps = crate::str_storage::PyStr::empty();
+        empty_ps.interned = true;
+        let _ = empty_ps.cached_hash();
+        let empty_val = rt.alloc(PyObject::Str(empty_ps));
+        rt.empty_str = empty_val;
+        if let Some(eid) = empty_val.as_obj() {
+            rt.interned_strs.insert(String::new(), eid);
         }
+        for b in 0u8..128u8 {
+            let s = (b as char).to_string();
+            let mut ps = crate::str_storage::PyStr::from_str_slice(&s);
+            ps.interned = true;
+            let _ = ps.cached_hash();
+            let val = rt.alloc(PyObject::Str(ps));
+            rt.ascii_chars[b as usize] = val;
+            if let Some(cid) = val.as_obj() {
+                rt.interned_strs.insert(s, cid);
+            }
+        }
+        rt
     }
 
     /// Allocates a [`PyObject`] into a pinned slab slot (reusing freed slots via `free_list`),
@@ -1221,9 +1299,67 @@ impl RuntimeState {
         self.alloc(PyObject::BigInt(n))
     }
 
+    /// Allocates or returns a cached immortal `PyStr` from a Rust `String` / `&str`.
     #[inline]
     pub fn make_str(&mut self, s: impl Into<String>) -> PyVal {
-        self.alloc(PyObject::Str(s.into()))
+        let s = s.into();
+        if s.is_empty() && !self.empty_str.is_none() {
+            return self.empty_str;
+        }
+        if s.len() == 1 && s.is_ascii() {
+            let cached = self.ascii_chars[s.as_bytes()[0] as usize];
+            if !cached.is_none() {
+                return cached;
+            }
+        }
+        self.alloc(PyObject::Str(crate::str_storage::PyStr::from_string(s)))
+    }
+
+    /// Allocates or returns a cached immortal `PyStr` from an existing `PyStr`.
+    #[inline]
+    pub fn make_pystr(&mut self, s: crate::str_storage::PyStr) -> PyVal {
+        if s.is_empty() && !self.empty_str.is_none() {
+            return self.empty_str;
+        }
+        if s.char_len() == 1
+            && let Some(b) = s.ascii_byte_at(0)
+        {
+            let cached = self.ascii_chars[b as usize];
+            if !cached.is_none() {
+                return cached;
+            }
+        }
+        self.alloc(PyObject::Str(s))
+    }
+
+    /// Returns the immortal cached single-byte ASCII string for `b < 128` (zero heap allocation).
+    #[inline]
+    pub fn ascii_char_val(&self, b: u8) -> PyVal {
+        self.ascii_chars[(b & 0x7f) as usize]
+    }
+
+    /// Interns a Python `str` (`sys.intern(s)`), pinning and returning the canonical `PyVal`.
+    pub fn intern_str(&mut self, val: PyVal) -> Option<PyVal> {
+        let id = val.as_obj()?;
+        let (key, is_wtf8) = match self.get(id) {
+            Some(PyObject::Str(ps)) => (ps.to_owned_string(), ps.is_wtf8()),
+            _ => return None,
+        };
+        if is_wtf8 {
+            return Some(val);
+        }
+        if let Some(&existing_id) = self.interned_strs.get(&key) {
+            return Some(PyVal::from_obj(existing_id));
+        }
+        if let Some(slot) = self.slots.get_mut(id.index()) {
+            slot.header.immortal = true;
+            if let Some(PyObject::Str(ref mut ps)) = slot.obj {
+                ps.interned = true;
+                let _ = ps.cached_hash();
+            }
+        }
+        self.interned_strs.insert(key, id);
+        Some(val)
     }
 
     /// Sets the calling thread's pending exception of type `exc_name` with message `msg`.
