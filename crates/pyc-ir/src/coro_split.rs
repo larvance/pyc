@@ -426,247 +426,7 @@ pub fn split_coroutine(
 }
 
 fn visit_op_vals(op: &IrOp, f: &mut impl FnMut(ValueId)) {
-    match op {
-        IrOp::ConstInt(_)
-        | IrOp::ConstFloat(_)
-        | IrOp::ConstBool(_)
-        | IrOp::ConstNone
-        | IrOp::ConstBigInt(_)
-        | IrOp::ConstStr(_)
-        | IrOp::ConstBytes(_)
-        | IrOp::ConstComplex(_)
-        | IrOp::Param(_)
-        | IrOp::LoadLocal(_)
-        | IrOp::LoadGlobal(_)
-        | IrOp::DelGlobal(_)
-        | IrOp::ImportModule(_)
-        | IrOp::LoadClosureEnv(_)
-        | IrOp::CheckExc
-        | IrOp::GetExc
-        | IrOp::ClearExc
-        | IrOp::PopHandledExc
-        | IrOp::LastStopValue
-        | IrOp::SetLine(_)
-        | IrOp::SumInit
-        | IrOp::CheckGlobalEpoch
-        | IrOp::CheckTypeEpoch
-        | IrOp::PgoInit(_) => {}
-
-        IrOp::PinBuffer { container, .. }
-        | IrOp::BufAllocF64(container)
-        | IrOp::IsInt(container)
-        | IrOp::IsFloat(container)
-        | IrOp::IsBool(container)
-        | IrOp::PgoRecordParam { val: container, .. }
-        | IrOp::PgoRecordBranch {
-            taken: container, ..
-        }
-        | IrOp::PgoRecordCall {
-            callee: container, ..
-        } => f(*container),
-        IrOp::ValEqBits(a, b)
-        | IrOp::FusedDotF64(a, b)
-        | IrOp::BufLoadBool(a, b)
-        | IrOp::BufLoadI64(a, b)
-        | IrOp::BufLoadF64(a, b)
-        | IrOp::BufLoadU8(a, b) => {
-            f(*a);
-            f(*b);
-        }
-        IrOp::FusedBufEval { a, b, c, .. }
-        | IrOp::BufStoreBool(a, b, c)
-        | IrOp::BufStoreI64(a, b, c)
-        | IrOp::BufStoreF64(a, b, c)
-        | IrOp::BufStoreU8(a, b, c) => {
-            f(*a);
-            f(*b);
-            f(*c);
-        }
-
-        IrOp::Copy(a)
-        | IrOp::BoxInt(a)
-        | IrOp::UnboxInt(a)
-        | IrOp::BoxFloat(a)
-        | IrOp::UnboxFloat(a)
-        | IrOp::BoxBool(a)
-        | IrOp::UnboxBool(a)
-        | IrOp::IntToFloat(a)
-        | IrOp::IntNeg(a)
-        | IrOp::IntInvert(a)
-        | IrOp::FloatNeg(a)
-        | IrOp::FloatSqrt(a)
-        | IrOp::BoolNot(a)
-        | IrOp::DynUnaryOp(_, a)
-        | IrOp::DynTruthy(a)
-        | IrOp::StoreLocal(_, a)
-        | IrOp::StoreGlobal(_, a)
-        | IrOp::MakeCell(a)
-        | IrOp::LoadCell(a)
-        | IrOp::SeqLen(a)
-        | IrOp::UnpackGet(a, _)
-        | IrOp::UnpackSlice(a, _, _)
-        | IrOp::IsSequence(a)
-        | IrOp::IsMapping(a)
-        | IrOp::GetIter(a)
-        | IrOp::IterNext(a)
-        | IrOp::IsStopIter(a)
-        | IrOp::GetAttr(a, _)
-        | IrOp::DelAttr(a, _)
-        | IrOp::ImportFromAttr(a, _)
-        | IrOp::ImportStar(a)
-        | IrOp::PushHandledExc(a)
-        | IrOp::FrameSetLocal(_, a)
-        | IrOp::GenGetState(a)
-        | IrOp::GenSetState(a, _)
-        | IrOp::GenLoadSlot(a, _)
-        | IrOp::GetAwaitable(a)
-        | IrOp::SumFinish(a)
-        | IrOp::GenSuspend { value: a, .. } => f(*a),
-
-        IrOp::IntAdd(a, b)
-        | IrOp::IntSub(a, b)
-        | IrOp::IntMul(a, b)
-        | IrOp::CheckedIntAdd(a, b)
-        | IrOp::CheckedIntSub(a, b)
-        | IrOp::CheckedIntMul(a, b)
-        | IrOp::SumAddI64(a, b)
-        | IrOp::SumAddDyn(a, b)
-        | IrOp::IntFloorDiv(a, b)
-        | IrOp::IntMod(a, b)
-        | IrOp::IntBitAnd(a, b)
-        | IrOp::IntBitOr(a, b)
-        | IrOp::IntBitXor(a, b)
-        | IrOp::IntShl(a, b)
-        | IrOp::IntShr(a, b)
-        | IrOp::IntCmp(_, a, b)
-        | IrOp::FloatAdd(a, b)
-        | IrOp::FloatSub(a, b)
-        | IrOp::FloatMul(a, b)
-        | IrOp::FloatDiv(a, b)
-        | IrOp::FloatCmp(_, a, b)
-        | IrOp::DynBinOp(_, a, b)
-        | IrOp::DynInplaceBinOp(_, a, b)
-        | IrOp::DynCmp(_, a, b)
-        | IrOp::StoreCell(a, b)
-        | IrOp::ListAppend(a, b)
-        | IrOp::ListExtend(a, b)
-        | IrOp::SetAdd(a, b)
-        | IrOp::SetUpdate(a, b)
-        | IrOp::DictUpdate(a, b)
-        | IrOp::GetItem(a, b)
-        | IrOp::DelItem(a, b)
-        | IrOp::SetAttr(a, _, b)
-        | IrOp::RaiseFrom(a, b)
-        | IrOp::ExcMatches(a, b)
-        | IrOp::ExcGroupSplit(a, b)
-        | IrOp::GenStoreSlot(a, _, b)
-        | IrOp::GenFinish(a, b)
-        | IrOp::SubIterSend(a, b) => {
-            f(*a);
-            f(*b);
-        }
-
-        IrOp::DictSet(a, b, c)
-        | IrOp::SetItem(a, b, c)
-        | IrOp::MakeSlice(a, b, c)
-        | IrOp::CallDynEx {
-            callee: a,
-            args_list: b,
-            kwargs_dict: c,
-        } => {
-            f(*a);
-            f(*b);
-            f(*c);
-        }
-
-        IrOp::FormatValue { value, spec, .. } => {
-            f(*value);
-            f(*spec);
-        }
-
-        IrOp::Raise(opt) | IrOp::AssertFail(opt) => {
-            if let Some(v) = opt {
-                f(*v);
-            }
-        }
-
-        IrOp::MakeList(vs)
-        | IrOp::MakeTuple(vs)
-        | IrOp::MakeSet(vs)
-        | IrOp::StrConcat(vs)
-        | IrOp::CallDirect { args: vs, .. }
-        | IrOp::CallNative { args: vs, .. }
-        | IrOp::MakeGenerator { init_args: vs, .. } => {
-            for &v in vs {
-                f(v);
-            }
-        }
-
-        IrOp::MakeDict(pairs) => {
-            for &(k, v) in pairs {
-                f(k);
-                f(v);
-            }
-        }
-
-        IrOp::MakeFunc {
-            captures,
-            defaults,
-            kw_defaults,
-            ..
-        } => {
-            for &v in captures {
-                f(v);
-            }
-            for &v in defaults {
-                f(v);
-            }
-            for &(_, v) in kw_defaults {
-                f(v);
-            }
-        }
-
-        IrOp::CallDyn {
-            callee,
-            args,
-            kw_vals,
-            ..
-        } => {
-            f(*callee);
-            for &v in args {
-                f(v);
-            }
-            for &v in kw_vals {
-                f(v);
-            }
-        }
-
-        IrOp::PrepareClass {
-            bases, keywords, ..
-        } => {
-            for &b in bases {
-                f(b);
-            }
-            for &(_, kv) in keywords {
-                f(kv);
-            }
-        }
-
-        IrOp::MakeClass {
-            bases,
-            dict,
-            keywords,
-            ..
-        } => {
-            for &b in bases {
-                f(b);
-            }
-            f(*dict);
-            for &(_, kv) in keywords {
-                f(kv);
-            }
-        }
-    }
+    op.for_each_use(f);
 }
 
 fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
@@ -694,6 +454,7 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::SumInit
         | IrOp::CheckGlobalEpoch
         | IrOp::CheckTypeEpoch
+        | IrOp::PicPreload(_)
         | IrOp::PgoInit(_) => {}
 
         IrOp::PinBuffer { container, .. }
@@ -721,7 +482,8 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::BufStoreBool(a, b, c)
         | IrOp::BufStoreI64(a, b, c)
         | IrOp::BufStoreF64(a, b, c)
-        | IrOp::BufStoreU8(a, b, c) => {
+        | IrOp::BufStoreU8(a, b, c)
+        | IrOp::FloatFma(a, b, c) => {
             f(a);
             f(b);
             f(c);
@@ -735,10 +497,12 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::BoxBool(a)
         | IrOp::UnboxBool(a)
         | IrOp::IntToFloat(a)
+        | IrOp::FloatToInt(a)
         | IrOp::IntNeg(a)
         | IrOp::IntInvert(a)
         | IrOp::FloatNeg(a)
         | IrOp::FloatSqrt(a)
+        | IrOp::FloatUnaryMath(_, a)
         | IrOp::BoolNot(a)
         | IrOp::DynUnaryOp(_, a)
         | IrOp::DynTruthy(a)
@@ -747,6 +511,10 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::MakeCell(a)
         | IrOp::LoadCell(a)
         | IrOp::SeqLen(a)
+        | IrOp::FastLen(a)
+        | IrOp::FastOrd(a)
+        | IrOp::FastChr(a)
+        | IrOp::IsInstanceBuiltin(a, _)
         | IrOp::UnpackGet(a, _)
         | IrOp::UnpackSlice(a, _, _)
         | IrOp::IsSequence(a)
@@ -787,12 +555,14 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::FloatSub(a, b)
         | IrOp::FloatMul(a, b)
         | IrOp::FloatDiv(a, b)
+        | IrOp::FloatBinaryMath(_, a, b)
         | IrOp::FloatCmp(_, a, b)
         | IrOp::DynBinOp(_, a, b)
         | IrOp::DynInplaceBinOp(_, a, b)
         | IrOp::DynCmp(_, a, b)
         | IrOp::StoreCell(a, b)
         | IrOp::ListAppend(a, b)
+        | IrOp::TryListAppend(a, b)
         | IrOp::ListExtend(a, b)
         | IrOp::SetAdd(a, b)
         | IrOp::SetUpdate(a, b)
@@ -805,7 +575,8 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::ExcGroupSplit(a, b)
         | IrOp::GenStoreSlot(a, _, b)
         | IrOp::GenFinish(a, b)
-        | IrOp::SubIterSend(a, b) => {
+        | IrOp::SubIterSend(a, b)
+        | IrOp::ListIterNext(a, b) => {
             f(a);
             f(b);
         }
@@ -845,6 +616,14 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
                 f(v);
             }
         }
+
+        IrOp::CallMethod { obj, args, .. } => {
+            f(obj);
+            for v in args {
+                f(v);
+            }
+        }
+        IrOp::PicMethodId { obj, .. } => f(obj),
 
         IrOp::MakeDict(pairs) => {
             for (k, v) in pairs {

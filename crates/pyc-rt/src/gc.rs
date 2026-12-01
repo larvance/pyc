@@ -1,7 +1,6 @@
 //! Phase 6 & Phase 24 Free-Threaded Stop-The-World Trial-Deletion Cycle Collector (`gc` module)
 //! and `weakref` support across sharded slab arenas.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -70,10 +69,12 @@ fn gc_collect_pass() -> (i64, Vec<(PyVal, PyVal)>) {
 
     // 1. Identify all alive tracked non-immortal objects across all 256 shards.
     let live_slots = arena::snapshot_all_live_slots();
-    let mut tracked_map: FxHashMap<ObjId, Arc<ArenaSlot>> = FxHashMap::default();
+    let mut tracked_map: FxHashMap<ObjId, &'static ArenaSlot> = FxHashMap::default();
     let mut tracked_list: Vec<ObjId> = Vec::new();
     for slot in live_slots {
-        if slot.header.gc_tracked && !slot.header.immortal.load(Ordering::Acquire) {
+        if slot.header.gc_tracked.load(Ordering::Relaxed)
+            && !slot.header.immortal.load(Ordering::Acquire)
+        {
             slot.header
                 .gc_refs
                 .store(slot.header.total_rc(), Ordering::Relaxed);
@@ -93,7 +94,7 @@ fn gc_collect_pass() -> (i64, Vec<(PyVal, PyVal)>) {
     let mut internal_edges: Vec<ObjId> = Vec::new();
     for &id in &tracked_list {
         if let Some(slot) = tracked_map.get(&id) {
-            slot.read_with(|obj| {
+            let _ = slot.read_with(|obj| {
                 visit_object_children(obj, |child| {
                     if let Some(cid) = child.as_obj()
                         && tracked_map.contains_key(&cid)
@@ -148,7 +149,7 @@ fn gc_collect_pass() -> (i64, Vec<(PyVal, PyVal)>) {
     while let Some(id) = worklist.pop() {
         let mut next_children = Vec::new();
         if let Some(slot) = tracked_map.get(&id) {
-            slot.read_with(|obj| {
+            let _ = slot.read_with(|obj| {
                 visit_object_children(obj, |child| {
                     if let Some(cid) = child.as_obj() {
                         next_children.push(cid);
@@ -182,14 +183,20 @@ fn gc_collect_pass() -> (i64, Vec<(PyVal, PyVal)>) {
         if let Some(slot) = tracked_map.get(&id)
             && !slot.header.finalizing.load(Ordering::Acquire)
         {
-            let maybe_cls = slot.read_with(|obj| match obj {
-                PyObject::Instance(inst) => Some(inst.class),
-                _ => None,
-            });
+            let maybe_cls = slot
+                .read_with(|obj| match obj {
+                    PyObject::Instance(inst) => Some(inst.class),
+                    _ => None,
+                })
+                .flatten();
             if let Some(cls) = maybe_cls
                 && let Some(del_fn) = class_lookup_arena(cls, "__del__")
             {
-                finalizing_entries.push((slot.header.alloc_seq, id, del_fn));
+                finalizing_entries.push((
+                    slot.header.alloc_seq.load(Ordering::Relaxed),
+                    id,
+                    del_fn,
+                ));
             }
         }
     }

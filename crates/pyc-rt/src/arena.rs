@@ -9,10 +9,8 @@
 //! - Rank 3: Per-object `ArenaData::Mutable(RwLock<PyObject>)` (ordered by ascending `ObjId` for 2-obj ops)
 //! - Rank 4 (Leaf): `SlabShard::{slots, alloc_state}` (released immediately after `Arc<ArenaSlot>` lookup)
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::heap::{
@@ -20,6 +18,20 @@ use crate::heap::{
     snapshot_current_thread_roots, visit_object_children,
 };
 use crate::val::{MAX_SHARDS, ObjId, PyVal, SLOT_MASK};
+
+/// Flipped to `true` before the first worker Python thread spawns. While `false`, owner-thread
+/// biased refcount decrements require zero `lock xadd` instructions.
+static MULTI_THREADED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn mark_multi_threaded() {
+    MULTI_THREADED.store(true, Ordering::Release);
+}
+
+#[inline]
+pub fn is_multi_threaded() -> bool {
+    MULTI_THREADED.load(Ordering::Relaxed)
+}
 
 // =========================================================================
 // Poison-Recovering Lock Helpers (Zero `.unwrap()` / `.expect()`)
@@ -72,40 +84,70 @@ impl<T> CriticalSection<T> {
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
         write_rw(&self.inner)
     }
+
+    #[inline]
+    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
+        match self.inner.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    #[inline]
+    pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
+        match self.inner.try_write() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 // =========================================================================
-// Atomic Biased Object Header & Immutable/Mutable Payload Split
+// Atomic Biased Object Header & Lock-Free Chunked Arena Slots
 // =========================================================================
 
 /// Lock-free biased/atomic reference-counting header embedded in every [`ArenaSlot`].
 #[derive(Debug)]
 pub struct AtomicObjHeader {
-    pub owner_tid: u32,
+    pub owner_tid: AtomicU32,
     pub ref_local: AtomicI32,
     pub ref_shared: AtomicI32,
     pub immortal: AtomicBool,
-    pub gc_tracked: bool,
+    pub gc_tracked: AtomicBool,
     pub finalizing: AtomicBool,
-    pub alloc_seq: u64,
+    pub alloc_seq: AtomicU64,
     pub gc_refs: AtomicI32,
     pub weakrefs: Mutex<Vec<ObjId>>,
 }
 
 impl AtomicObjHeader {
     #[inline]
-    fn new(owner_tid: u32, gc_tracked: bool, alloc_seq: u64, immortal: bool) -> Self {
+    fn new_empty() -> Self {
         Self {
-            owner_tid,
-            ref_local: AtomicI32::new(1),
+            owner_tid: AtomicU32::new(0),
+            ref_local: AtomicI32::new(0),
             ref_shared: AtomicI32::new(0),
-            immortal: AtomicBool::new(immortal),
-            gc_tracked,
+            immortal: AtomicBool::new(false),
+            gc_tracked: AtomicBool::new(false),
             finalizing: AtomicBool::new(false),
-            alloc_seq,
+            alloc_seq: AtomicU64::new(0),
             gc_refs: AtomicI32::new(0),
             weakrefs: Mutex::new(Vec::new()),
         }
+    }
+
+    #[inline]
+    fn init_for_alloc(&self, owner_tid: u32, gc_tracked: bool, alloc_seq: u64, immortal: bool) {
+        self.owner_tid.store(owner_tid, Ordering::Relaxed);
+        self.ref_local.store(1, Ordering::Relaxed);
+        self.ref_shared.store(0, Ordering::Relaxed);
+        self.immortal.store(immortal, Ordering::Relaxed);
+        self.gc_tracked.store(gc_tracked, Ordering::Relaxed);
+        self.finalizing.store(false, Ordering::Relaxed);
+        self.alloc_seq.store(alloc_seq, Ordering::Relaxed);
+        self.gc_refs.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -125,8 +167,10 @@ impl AtomicObjHeader {
         if self.is_immortal() {
             return;
         }
-        if self.owner_tid == tid {
-            self.ref_local.fetch_add(1, Ordering::Relaxed);
+        if self.owner_tid.load(Ordering::Relaxed) == tid {
+            // Single-writer biased increment: only the owning thread ever mutates `ref_local`.
+            let cur = self.ref_local.load(Ordering::Relaxed);
+            self.ref_local.store(cur.wrapping_add(1), Ordering::Relaxed);
         } else {
             self.ref_shared.fetch_add(1, Ordering::AcqRel);
         }
@@ -138,12 +182,17 @@ impl AtomicObjHeader {
         if self.is_immortal() {
             return false;
         }
-        if self.owner_tid == tid {
+        if self.owner_tid.load(Ordering::Relaxed) == tid {
             let prev = self.ref_local.load(Ordering::Relaxed);
+            if !is_multi_threaded() {
+                let new_local = prev - 1;
+                self.ref_local.store(new_local, Ordering::Relaxed);
+                return new_local + self.ref_shared.load(Ordering::Relaxed) <= 0;
+            }
             if prev > 0 {
                 let old_local = self.ref_local.fetch_sub(1, Ordering::AcqRel);
                 let new_local = old_local - 1;
-                if new_local > 0 {
+                if new_local > 0 && self.ref_shared.load(Ordering::Acquire) >= 0 {
                     return false;
                 }
                 return new_local + self.ref_shared.load(Ordering::Acquire) <= 0;
@@ -153,10 +202,38 @@ impl AtomicObjHeader {
         let new_shared = old_shared - 1;
         self.ref_local.load(Ordering::Acquire) + new_shared <= 0
     }
+
+    /// Fast-path decrement when the object is immortal or safely stays at RC > 0.
+    /// Returns `true` iff handled without needing reclamation; returns `false` without mutating
+    /// RC when reclamation or slow-path shared handling is needed.
+    #[inline]
+    pub fn dec_ref_if_above_one(&self, tid: u32) -> bool {
+        if self.is_immortal() {
+            return true;
+        }
+        if self.owner_tid.load(Ordering::Relaxed) == tid {
+            let prev = self.ref_local.load(Ordering::Relaxed);
+            if !is_multi_threaded() {
+                if prev > 1 {
+                    self.ref_local.store(prev - 1, Ordering::Relaxed);
+                    return true;
+                }
+            } else if prev > 1 && self.ref_shared.load(Ordering::Acquire) >= 0 {
+                let old_local = self.ref_local.fetch_sub(1, Ordering::AcqRel);
+                if old_local - 1 + self.ref_shared.load(Ordering::Acquire) > 0 {
+                    return true;
+                }
+                // Concurrent cross-thread drop brought total RC to 0; restore and take slow path.
+                self.ref_local.fetch_add(1, Ordering::AcqRel);
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// Returns `true` for strictly immutable Python objects whose payload never mutates after
-/// allocation — enabling **zero-lock concurrent reads** across all CPU cores!
+/// allocation.
 #[inline]
 pub fn is_immutable_object(obj: &PyObject) -> bool {
     matches!(
@@ -187,65 +264,191 @@ pub fn is_immutable_object(obj: &PyObject) -> bool {
     )
 }
 
-/// Object payload inside an [`ArenaSlot`]: lock-free for immutable objects, per-object
-/// [`CriticalSection`] for mutable containers and instances.
+/// Lock-free pure-safe seqlock shadow of a `PyObject::Instance`'s shape, class, and first 4
+/// attribute slots, allowing `getattr_ic` / `pic_method_attrs` / `call_method_ic` to read fields
+/// with ZERO `RwLock` acquisitions and ZERO `lock` bus-lock instructions on x86_64!
 #[derive(Debug)]
-pub enum ArenaData {
-    Immutable(PyObject),
-    Mutable(CriticalSection<PyObject>),
+pub struct FastInstanceView {
+    /// `0` = non-instance / disabled; odd = writer active; even `>= 2` = consistent snapshot.
+    pub seq: AtomicU32,
+    pub shape_id: AtomicU32,
+    pub slot_len: AtomicU32,
+    pub class_bits: AtomicU64,
+    pub slots: [AtomicU64; 4],
 }
 
-/// A single pinned heap object entry stored inside a [`SlabShard`].
+/// Consistent lock-free snapshot of a `PyInstance`'s header and first 4 slots.
+#[derive(Copy, Clone, Debug)]
+pub struct FastInstanceSnap {
+    pub shape_id: u32,
+    pub slot_len: u32,
+    pub class_bits: u64,
+    pub slots: [u64; 4],
+}
+
+impl FastInstanceView {
+    #[inline]
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            shape_id: AtomicU32::new(0),
+            slot_len: AtomicU32::new(0),
+            class_bits: AtomicU64::new(0),
+            slots: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+
+    /// Publishes an updated snapshot (MUST be called while holding `slot.data.write()`).
+    #[inline]
+    fn publish(&self, obj: Option<&PyObject>) {
+        match obj {
+            Some(PyObject::Instance(inst)) => {
+                let cur = self.seq.load(Ordering::Relaxed);
+                let odd = if cur < 2 {
+                    3
+                } else {
+                    (cur & !1).wrapping_add(1)
+                };
+                self.seq.store(odd, Ordering::Release);
+                self.shape_id.store(inst.shape_id, Ordering::Relaxed);
+                let n = inst.slots.len().min(4);
+                self.slot_len.store(n as u32, Ordering::Relaxed);
+                self.class_bits
+                    .store(inst.class.to_bits(), Ordering::Relaxed);
+                for (dst, &val) in self.slots.iter().zip(inst.slots.iter().take(4)) {
+                    dst.store(val.to_bits(), Ordering::Relaxed);
+                }
+                let next_even = odd.wrapping_add(1);
+                self.seq
+                    .store(if next_even < 2 { 2 } else { next_even }, Ordering::Release);
+            }
+            _ => {
+                if self.seq.load(Ordering::Relaxed) != 0 {
+                    self.seq.store(0, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Reads a consistent lock-free snapshot (zero locks, zero `lock cmpxchg` instructions!).
+    /// Returns `None` if non-instance or if a concurrent writer modified the object mid-read.
+    #[inline(always)]
+    pub fn try_read_snap(&self) -> Option<FastInstanceSnap> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 < 2 || (s1 & 1) != 0 {
+            return None;
+        }
+        let shape_id = self.shape_id.load(Ordering::Relaxed);
+        let slot_len = self.slot_len.load(Ordering::Relaxed);
+        let class_bits = self.class_bits.load(Ordering::Relaxed);
+        let slots = [
+            self.slots[0].load(Ordering::Relaxed),
+            self.slots[1].load(Ordering::Relaxed),
+            self.slots[2].load(Ordering::Relaxed),
+            self.slots[3].load(Ordering::Relaxed),
+        ];
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) == s1 {
+            Some(FastInstanceSnap {
+                shape_id,
+                slot_len,
+                class_bits,
+                slots,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// A single pinned heap object entry stored directly inside a lock-free [`SlabShard`] chunk.
 #[derive(Debug)]
 pub struct ArenaSlot {
     pub id: ObjId,
     pub alive: AtomicBool,
     pub header: AtomicObjHeader,
-    pub data: ArenaData,
+    pub fast_inst: FastInstanceView,
+    pub data: CriticalSection<Option<PyObject>>,
 }
 
 impl ArenaSlot {
     #[inline]
-    pub fn read_with<R>(&self, f: impl FnOnce(&PyObject) -> R) -> R {
-        match &self.data {
-            ArenaData::Immutable(obj) => f(obj),
-            ArenaData::Mutable(cs) => {
-                let _depth = LockDepthGuard::enter();
-                let guard = cs.read();
-                f(&guard)
-            }
+    fn new_empty(id: ObjId) -> Self {
+        Self {
+            id,
+            alive: AtomicBool::new(false),
+            header: AtomicObjHeader::new_empty(),
+            fast_inst: FastInstanceView::new_empty(),
+            data: CriticalSection::new(None),
         }
     }
 
     #[inline]
+    pub fn read_with<R>(&self, f: impl FnOnce(&PyObject) -> R) -> Option<R> {
+        let _depth = LockDepthGuard::enter();
+        let guard = self.data.read();
+        guard.as_ref().map(f)
+    }
+
+    #[inline]
     pub fn write_with<R>(&self, f: impl FnOnce(&mut PyObject) -> R) -> Option<R> {
-        match &self.data {
-            ArenaData::Immutable(_) => None,
-            ArenaData::Mutable(cs) => {
-                let _depth = LockDepthGuard::enter();
-                let mut guard = cs.write();
-                Some(f(&mut guard))
+        let _depth = LockDepthGuard::enter();
+        let mut guard = self.data.write();
+        let res = guard.as_mut().map(f);
+        if matches!(guard.as_ref(), Some(PyObject::Instance(_))) {
+            self.fast_inst.publish(guard.as_ref());
+        }
+        res
+    }
+
+    /// Non-blocking read for leaf non-allocating closures (returns `Err(f)` only under contention).
+    #[inline]
+    pub fn try_read_with<R, F: FnOnce(&PyObject) -> R>(&self, f: F) -> Result<Option<R>, F> {
+        match self.data.try_read() {
+            Some(guard) => Ok(guard.as_ref().map(f)),
+            None => Err(f),
+        }
+    }
+
+    /// Non-blocking write for leaf non-allocating closures (returns `Err(f)` only under contention).
+    #[inline]
+    pub fn try_write_with<R, F: FnOnce(&mut PyObject) -> R>(&self, f: F) -> Result<Option<R>, F> {
+        match self.data.try_write() {
+            Some(mut guard) => {
+                let res = guard.as_mut().map(f);
+                if matches!(guard.as_ref(), Some(PyObject::Instance(_))) {
+                    self.fast_inst.publish(guard.as_ref());
+                }
+                Ok(res)
             }
+            None => Err(f),
         }
     }
 }
 
 // =========================================================================
-// Per-Thread Slab Shards & Lock-Free 256-Shard Directory
+// Per-Thread Lock-Free Chunked Slab Shards & 256-Shard Directory
 // =========================================================================
+
+const CHUNK_SHIFT: usize = 9;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT; // 512 slots per chunk
+const CHUNK_MASK: usize = CHUNK_SIZE - 1;
+const MAX_CHUNKS: usize = 8192; // 4,194,304 slots/shard * 256 shards > 1B objects
 
 #[derive(Default, Debug)]
 struct ShardAllocState {
+    next_slot: u32,
     free_list: Vec<u32>,
     delayed_free: Vec<u32>,
 }
 
-/// Thread-local home shard in the 256-shard pure-safe slab directory.
+/// Thread-local home shard in the 256-shard pure-safe lock-free slab directory.
 #[derive(Debug)]
 pub struct SlabShard {
     pub shard_idx: u8,
-    slots: RwLock<Vec<Option<Arc<ArenaSlot>>>>,
+    chunks: Box<[OnceLock<Box<[ArenaSlot]>>]>,
     alloc_state: Mutex<ShardAllocState>,
+    pub allocated_slots: AtomicUsize,
     pub live_objects: AtomicU64,
     pub total_allocs: AtomicU64,
     pub total_freed: AtomicU64,
@@ -253,10 +456,15 @@ pub struct SlabShard {
 
 impl SlabShard {
     fn new(shard_idx: u8) -> Self {
+        let mut chunks = Vec::with_capacity(MAX_CHUNKS);
+        for _ in 0..MAX_CHUNKS {
+            chunks.push(OnceLock::new());
+        }
         Self {
             shard_idx,
-            slots: RwLock::new(Vec::with_capacity(256)),
+            chunks: chunks.into_boxed_slice(),
             alloc_state: Mutex::new(ShardAllocState::default()),
+            allocated_slots: AtomicUsize::new(0),
             live_objects: AtomicU64::new(0),
             total_allocs: AtomicU64::new(0),
             total_freed: AtomicU64::new(0),
@@ -264,11 +472,27 @@ impl SlabShard {
     }
 
     #[inline]
-    fn get_slot(&self, slot_idx: usize) -> Option<Arc<ArenaSlot>> {
-        let guard = read_rw(&self.slots);
-        let slot = guard.get(slot_idx)?.as_ref()?;
+    fn get_or_init_chunk(&self, chunk_idx: usize) -> &[ArenaSlot] {
+        self.chunks[chunk_idx].get_or_init(|| {
+            let base = (chunk_idx << CHUNK_SHIFT) as u32;
+            let mut v = Vec::with_capacity(CHUNK_SIZE);
+            for offset in 0..(CHUNK_SIZE as u32) {
+                v.push(ArenaSlot::new_empty(ObjId::from_parts(
+                    self.shard_idx,
+                    (base + offset) & SLOT_MASK,
+                )));
+            }
+            v.into_boxed_slice()
+        })
+    }
+
+    /// Lock-free O(1) slot lookup (2 array loads + 1 atomic acquire, ZERO locks, ZERO `Arc`).
+    #[inline]
+    fn get_slot(&self, slot_idx: usize) -> Option<&ArenaSlot> {
+        let chunk = self.chunks.get(slot_idx >> CHUNK_SHIFT)?.get()?;
+        let slot = &chunk[slot_idx & CHUNK_MASK];
         if slot.alive.load(Ordering::Acquire) {
-            Some(Arc::clone(slot))
+            Some(slot)
         } else {
             None
         }
@@ -277,91 +501,92 @@ impl SlabShard {
     fn alloc_entry(&self, obj: PyObject, tid: u32, immortal: bool) -> ObjId {
         let tracked = is_gc_tracked(&obj);
         let seq = next_alloc_seq();
-        let data = if is_immutable_object(&obj) {
-            ArenaData::Immutable(obj)
-        } else {
-            ArenaData::Mutable(CriticalSection::new(obj))
-        };
 
-        // Drain any delayed cross-thread frees and pop a recycled slot under shard-local mutex.
-        let recycled = {
+        let slot_u32 = {
             let mut st = lock_mutex(&self.alloc_state);
             if !st.delayed_free.is_empty() {
                 let mut delayed = std::mem::take(&mut st.delayed_free);
                 st.free_list.append(&mut delayed);
             }
-            st.free_list.pop()
+            if let Some(recycled) = st.free_list.pop() {
+                recycled
+            } else {
+                let fresh = st.next_slot & SLOT_MASK;
+                st.next_slot = st.next_slot.wrapping_add(1);
+                self.allocated_slots
+                    .store(st.next_slot as usize, Ordering::Release);
+                fresh
+            }
         };
 
-        let id = if let Some(slot_u32) = recycled {
-            let id = ObjId::from_parts(self.shard_idx, slot_u32);
-            let entry = Arc::new(ArenaSlot {
-                id,
-                alive: AtomicBool::new(true),
-                header: AtomicObjHeader::new(tid, tracked, seq, immortal),
-                data,
-            });
-            let mut guard = write_rw(&self.slots);
-            let idx = slot_u32 as usize;
-            if idx < guard.len() {
-                guard[idx] = Some(entry);
-            } else {
-                guard.push(Some(entry));
-            }
-            id
-        } else {
-            let mut guard = write_rw(&self.slots);
-            let slot_u32 = (guard.len() as u32) & SLOT_MASK;
-            let id = ObjId::from_parts(self.shard_idx, slot_u32);
-            let entry = Arc::new(ArenaSlot {
-                id,
-                alive: AtomicBool::new(true),
-                header: AtomicObjHeader::new(tid, tracked, seq, immortal),
-                data,
-            });
-            guard.push(Some(entry));
-            id
-        };
+        let slot_idx = slot_u32 as usize;
+        let chunk = self.get_or_init_chunk(slot_idx >> CHUNK_SHIFT);
+        let slot = &chunk[slot_idx & CHUNK_MASK];
+        {
+            let _depth = LockDepthGuard::enter();
+            let mut guard = slot.data.write();
+            *guard = Some(obj);
+            slot.fast_inst.publish(guard.as_ref());
+        }
+        slot.header.init_for_alloc(tid, tracked, seq, immortal);
+        slot.alive.store(true, Ordering::Release);
 
         self.live_objects.fetch_add(1, Ordering::Relaxed);
         self.total_allocs.fetch_add(1, Ordering::Relaxed);
         if tracked {
             note_tracked_alloc();
         }
-        id
+        slot.id
     }
 
-    fn take_slot_for_reclaim(&self, slot_idx: usize, same_shard: bool) -> Option<Arc<ArenaSlot>> {
-        let taken = {
-            let mut guard = write_rw(&self.slots);
-            let slot_opt = guard.get_mut(slot_idx)?;
-            if let Some(ref entry) = *slot_opt
-                && !entry.alive.swap(false, Ordering::AcqRel)
-            {
-                return None;
-            }
-            slot_opt.take()
-        };
-        if taken.is_some() {
+    fn take_slot_for_reclaim(
+        &self,
+        slot_idx: usize,
+        same_shard: bool,
+    ) -> Option<(PyObject, bool, Vec<ObjId>)> {
+        let chunk = self.chunks.get(slot_idx >> CHUNK_SHIFT)?.get()?;
+        let slot = &chunk[slot_idx & CHUNK_MASK];
+        if !slot.alive.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let obj = {
+            let _depth = LockDepthGuard::enter();
+            let mut guard = slot.data.write();
+            slot.fast_inst.publish(None);
+            guard.take()
+        }?;
+        let tracked = slot.header.gc_tracked.load(Ordering::Relaxed);
+        let weakrefs = std::mem::take(&mut *lock_mutex(&slot.header.weakrefs));
+
+        {
             let mut st = lock_mutex(&self.alloc_state);
             if same_shard {
                 st.free_list.push(slot_idx as u32);
             } else {
                 st.delayed_free.push(slot_idx as u32);
             }
-            self.live_objects.fetch_sub(1, Ordering::Relaxed);
-            self.total_freed.fetch_add(1, Ordering::Relaxed);
         }
-        taken
+        self.live_objects.fetch_sub(1, Ordering::Relaxed);
+        self.total_freed.fetch_add(1, Ordering::Relaxed);
+        Some((obj, tracked, weakrefs))
     }
 
     fn clear_all(&self) {
-        {
-            let mut guard = write_rw(&self.slots);
-            guard.clear();
+        let n = self.allocated_slots.swap(0, Ordering::AcqRel);
+        let num_chunks = n.div_ceil(CHUNK_SIZE).min(MAX_CHUNKS);
+        for chunk_cell in &self.chunks[..num_chunks] {
+            if let Some(chunk) = chunk_cell.get() {
+                for slot in chunk.iter() {
+                    slot.alive.store(false, Ordering::Release);
+                    slot.fast_inst.publish(None);
+                    let _ = slot.data.write().take();
+                    lock_mutex(&slot.header.weakrefs).clear();
+                }
+            }
         }
         {
             let mut st = lock_mutex(&self.alloc_state);
+            st.next_slot = 0;
             st.free_list.clear();
             st.delayed_free.clear();
         }
@@ -370,20 +595,25 @@ impl SlabShard {
         self.total_freed.store(0, Ordering::Relaxed);
     }
 
-    fn snapshot_live_slots(&self) -> Vec<Arc<ArenaSlot>> {
-        let guard = read_rw(&self.slots);
+    fn snapshot_live_slots(&'static self) -> Vec<&'static ArenaSlot> {
+        let n = self.allocated_slots.load(Ordering::Acquire);
+        let num_chunks = n.div_ceil(CHUNK_SIZE).min(MAX_CHUNKS);
         let mut out = Vec::new();
-        for s in guard.iter().flatten() {
-            if s.alive.load(Ordering::Acquire) {
-                out.push(Arc::clone(s));
+        for chunk_cell in &self.chunks[..num_chunks] {
+            if let Some(chunk) = chunk_cell.get() {
+                for slot in chunk.iter() {
+                    if slot.alive.load(Ordering::Acquire) {
+                        out.push(slot);
+                    }
+                }
             }
         }
         out
     }
 }
 
-/// Lock-free 256-shard global directory (`[OnceLock<Arc<SlabShard>>; 256]`).
-static SHARD_DIR: [OnceLock<Arc<SlabShard>>; MAX_SHARDS] = [const { OnceLock::new() }; MAX_SHARDS];
+/// Lock-free 256-shard global directory (`[OnceLock<Box<SlabShard>>; 256]`).
+static SHARD_DIR: [OnceLock<Box<SlabShard>>; MAX_SHARDS] = [const { OnceLock::new() }; MAX_SHARDS];
 static GLOBAL_ALLOC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const SEQ_BLOCK: u64 = 1024;
@@ -495,17 +725,19 @@ pub fn home_shard_for_tid(tid: u32) -> u8 {
 }
 
 #[inline]
-pub fn get_shard(shard_idx: usize) -> Option<&'static Arc<SlabShard>> {
-    SHARD_DIR.get(shard_idx)?.get()
+pub fn get_shard(shard_idx: usize) -> Option<&'static SlabShard> {
+    SHARD_DIR.get(shard_idx)?.get().map(Box::as_ref)
 }
 
 #[inline]
-pub fn get_or_init_shard(shard_idx: u8) -> &'static Arc<SlabShard> {
-    SHARD_DIR[shard_idx as usize].get_or_init(|| Arc::new(SlabShard::new(shard_idx)))
+pub fn get_or_init_shard(shard_idx: u8) -> &'static SlabShard {
+    SHARD_DIR[shard_idx as usize]
+        .get_or_init(|| Box::new(SlabShard::new(shard_idx)))
+        .as_ref()
 }
 
 // =========================================================================
-// Core Sharded Arena Operations (Zero Global Lock!)
+// Core Sharded Arena Operations (Zero Global Lock, Lock-Free Slot Lookup!)
 // =========================================================================
 
 /// Allocates a [`PyObject`] into the calling thread's home [`SlabShard`], increments
@@ -546,18 +778,53 @@ fn alloc_with_flags(obj: PyObject, tid: u32, in_frame: bool, immortal: bool) -> 
     PyVal::from_obj(id)
 }
 
-/// Looks up an [`Arc<ArenaSlot>`] in O(1) lock-free shard directory + leaf shard read.
-#[inline]
-pub fn get_slot(id: ObjId) -> Option<Arc<ArenaSlot>> {
+/// Looks up a live `&'static ArenaSlot` in O(1) lock-free array indexing (zero locks, zero `Arc`).
+#[inline(always)]
+pub fn get_slot(id: ObjId) -> Option<&'static ArenaSlot> {
     let shard = get_shard(id.shard())?;
     shard.get_slot(id.slot())
 }
 
-/// Runs `f(&PyObject)` with ZERO lock for immutable objects and a per-object read lock for mutable objects.
+/// Lock-free pure-safe snapshot of a `PyObject::Instance`'s shape, class, and first 4 slots
+/// (ZERO `RwLock`, ZERO `lock cmpxchg`, pure 1-cycle loads on x86_64!).
+#[inline(always)]
+pub fn read_fast_instance_snap(id: ObjId) -> Option<FastInstanceSnap> {
+    get_slot(id)?.fast_inst.try_read_snap()
+}
+
+/// Zero-copy lock-free accessor to a live slot's [`FastInstanceView`] seqlock header and slots.
+#[inline(always)]
+pub fn get_fast_instance_view(id: ObjId) -> Option<&'static FastInstanceView> {
+    Some(&get_slot(id)?.fast_inst)
+}
+
+/// Runs `f(&PyObject)` with lock-free slot lookup and uncontended `try_read_with`, falling back
+/// cleanly to rank-ordered `slot.read_with` under contention.
+#[inline]
+pub fn with_obj_fast<R>(id: ObjId, f: impl FnOnce(&PyObject) -> R) -> Option<R> {
+    let slot = get_slot(id)?;
+    match slot.try_read_with(f) {
+        Ok(r) => r,
+        Err(f) => slot.read_with(f),
+    }
+}
+
+/// Runs `f(&mut PyObject)` with lock-free slot lookup and uncontended `try_write_with`, falling
+/// back cleanly to rank-ordered `slot.write_with` under contention.
+#[inline]
+pub fn with_obj_mut_fast<R>(id: ObjId, f: impl FnOnce(&mut PyObject) -> R) -> Option<R> {
+    let slot = get_slot(id)?;
+    match slot.try_write_with(f) {
+        Ok(r) => r,
+        Err(f) => slot.write_with(f),
+    }
+}
+
+/// Runs `f(&PyObject)` under the object's per-object read lock (zero global/shard lock).
 #[inline]
 pub fn with_obj<R>(id: ObjId, f: impl FnOnce(&PyObject) -> R) -> Option<R> {
     let slot = get_slot(id)?;
-    Some(slot.read_with(f))
+    slot.read_with(f)
 }
 
 /// Runs `f(&mut PyObject)` under the object's per-object exclusive [`CriticalSection`].
@@ -579,14 +846,14 @@ pub fn with_two_objs<R>(
     let sa = get_slot(id_a)?;
     let sb = get_slot(id_b)?;
     if id_a < id_b {
-        Some(sa.read_with(|a| sb.read_with(|b| f(a, b))))
+        sa.read_with(|a| sb.read_with(|b| f(a, b)))?
     } else {
-        Some(sb.read_with(|b| sa.read_with(|a| f(a, b))))
+        sb.read_with(|b| sa.read_with(|a| f(a, b)))?
     }
 }
 
 /// Mutates two distinct objects simultaneously with canonical ascending `ObjId` lock ordering
-/// (PEP 703 deadlock-free 2-object critical section). Returns `None` if `id_a == id_b` or immutable.
+/// (PEP 703 deadlock-free 2-object critical section). Returns `None` if `id_a == id_b`.
 pub fn with_two_objs_mut<R>(
     id_a: ObjId,
     id_b: ObjId,
@@ -604,7 +871,8 @@ pub fn with_two_objs_mut<R>(
     }
 }
 
-/// Atomically increments the biased/shared reference count of `id` (zero global lock).
+/// Increments the biased/shared reference count of `id` (zero locks, zero `Arc`, single-writer
+/// biased store on owner thread).
 #[inline]
 pub fn inc_ref_id(id: ObjId, tid: u32) {
     if let Some(slot) = get_slot(id) {
@@ -612,7 +880,17 @@ pub fn inc_ref_id(id: ObjId, tid: u32) {
     }
 }
 
-/// Atomically increments the reference count of `v` if it is a heap object.
+/// Fast non-reclaiming `dec_ref`: decrements `id`'s RC with zero locks and zero heap allocations
+/// when RC stays `> 0` (returns `true` if handled, `false` if reclamation is needed).
+#[inline]
+pub fn dec_ref_try_nonzero(id: ObjId, tid: u32) -> bool {
+    let Some(slot) = get_slot(id) else {
+        return true;
+    };
+    slot.header.dec_ref_if_above_one(tid)
+}
+
+/// Increments the reference count of `v` if it is a heap object.
 #[inline]
 pub fn inc_ref_val(v: PyVal) {
     if let Some(id) = v.as_obj() {
@@ -640,7 +918,7 @@ pub fn immortalize_if_code(v: PyVal) {
     }
 }
 
-/// Registers weakref `wid` on target object `tid_obj`.
+/// Registers weakref `wid` on target object `target_id`.
 pub fn register_weakref(target_id: ObjId, wid: ObjId) -> bool {
     let Some(slot) = get_slot(target_id) else {
         return false;
@@ -674,6 +952,7 @@ pub fn dec_ref_ids_collect_finalizers(
                 PyObject::Instance(inst) => Some(inst.class),
                 _ => None,
             })
+            .flatten()
         } else {
             None
         };
@@ -692,15 +971,16 @@ pub fn dec_ref_ids_collect_finalizers(
         let Some(shard) = get_shard(id.shard()) else {
             continue;
         };
-        let Some(reclaimed) = shard.take_slot_for_reclaim(id.slot(), id.shard() == my_shard) else {
+        let Some((reclaimed_obj, tracked, weakrefs)) =
+            shard.take_slot_for_reclaim(id.slot(), id.shard() == my_shard)
+        else {
             continue;
         };
-        if reclaimed.header.gc_tracked {
+        if tracked {
             note_tracked_dealloc();
         }
 
         // Clear all registered weakrefs pointing to this reclaimed object.
-        let weakrefs = std::mem::take(&mut *lock_mutex(&reclaimed.header.weakrefs));
         for wid in weakrefs {
             let _ = with_obj_mut(wid, |wobj| {
                 if let PyObject::WeakRef { target } = wobj {
@@ -710,12 +990,10 @@ pub fn dec_ref_ids_collect_finalizers(
         }
 
         // Enqueue child references for iterative cascade decref.
-        reclaimed.read_with(|obj| {
-            visit_object_children(obj, |child| {
-                if let Some(cid) = child.as_obj() {
-                    worklist.push(cid);
-                }
-            });
+        visit_object_children(&reclaimed_obj, |child| {
+            if let Some(cid) = child.as_obj() {
+                worklist.push(cid);
+            }
         });
     }
 
@@ -727,9 +1005,12 @@ pub fn dec_ref_ids_collect_finalizers(
 pub fn reclaim_slot_during_gc(id: ObjId) -> Option<Vec<ObjId>> {
     let my_shard = home_shard_for_tid(current_tid()) as usize;
     let shard = get_shard(id.shard())?;
-    let reclaimed = shard.take_slot_for_reclaim(id.slot(), id.shard() == my_shard)?;
+    let (reclaimed_obj, tracked, weakrefs) =
+        shard.take_slot_for_reclaim(id.slot(), id.shard() == my_shard)?;
+    if tracked {
+        note_tracked_dealloc();
+    }
 
-    let weakrefs = std::mem::take(&mut *lock_mutex(&reclaimed.header.weakrefs));
     for wid in weakrefs {
         let _ = with_obj_mut(wid, |wobj| {
             if let PyObject::WeakRef { target } = wobj {
@@ -739,22 +1020,20 @@ pub fn reclaim_slot_during_gc(id: ObjId) -> Option<Vec<ObjId>> {
     }
 
     let mut children = Vec::new();
-    reclaimed.read_with(|obj| {
-        visit_object_children(obj, |child| {
-            if let Some(cid) = child.as_obj() {
-                children.push(cid);
-            }
-        });
+    visit_object_children(&reclaimed_obj, |child| {
+        if let Some(cid) = child.as_obj() {
+            children.push(cid);
+        }
     });
     Some(children)
 }
 
-/// Snapshots all live [`Arc<ArenaSlot>`]s across every initialized shard (used by STW GC).
-pub fn snapshot_all_live_slots() -> Vec<Arc<ArenaSlot>> {
+/// Snapshots all live `&'static ArenaSlot`s across every initialized shard (used by STW GC).
+pub fn snapshot_all_live_slots() -> Vec<&'static ArenaSlot> {
     let mut all = Vec::new();
     for cell in &SHARD_DIR {
         if let Some(shard) = cell.get() {
-            all.extend(shard.snapshot_live_slots());
+            all.extend(shard.as_ref().snapshot_live_slots());
         }
     }
     all
@@ -781,12 +1060,12 @@ pub fn is_alive(id: ObjId) -> bool {
     get_slot(id).is_some()
 }
 
-/// Returns the total allocated slot vector capacity across all initialized shards (for `gc.get_stats`).
+/// Returns the total allocated slot capacity across all initialized shards (for `gc.get_stats`).
 pub fn total_slot_capacity() -> usize {
     let mut total = 0usize;
     for cell in &SHARD_DIR {
         if let Some(shard) = cell.get() {
-            total += read_rw(&shard.slots).len();
+            total += shard.allocated_slots.load(Ordering::Relaxed);
         }
     }
     total
@@ -807,6 +1086,7 @@ pub fn reset_arena() {
     GLOBAL_ALLOC_SEQ.store(1, Ordering::Relaxed);
     GLOBAL_ALLOCS_SINCE_GC.store(0, Ordering::Relaxed);
     RUNTIME_INITIALIZED.store(false, Ordering::Release);
+    MULTI_THREADED.store(false, Ordering::Release);
     ACTIVE_PYTHON_THREADS.store(1, Ordering::Release);
     PAUSED_PYTHON_THREADS.store(0, Ordering::Release);
     SAFEPOINT_REQUESTED.store(false, Ordering::Release);
@@ -843,6 +1123,7 @@ fn blocked_roots() -> &'static Mutex<rustc_hash::FxHashMap<u32, Vec<ObjId>>> {
 
 /// Registers a newly spawned Python worker thread with the safepoint coordinator.
 pub fn register_python_thread() {
+    MULTI_THREADED.store(true, Ordering::Release);
     ACTIVE_PYTHON_THREADS.fetch_add(1, Ordering::AcqRel);
 }
 

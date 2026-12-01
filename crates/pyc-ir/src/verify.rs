@@ -272,8 +272,49 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                 IrOp::BoxInt(v) | IrOp::IntNeg(v) | IrOp::IntInvert(v) | IrOp::IntToFloat(v) => {
                     check_val(*v, Some(IrType::Int64), "int unary/box", errors);
                 }
-                IrOp::BoxFloat(v) | IrOp::FloatNeg(v) | IrOp::FloatSqrt(v) => {
+                IrOp::BoxFloat(v)
+                | IrOp::FloatNeg(v)
+                | IrOp::FloatSqrt(v)
+                | IrOp::FloatToInt(v)
+                | IrOp::FloatUnaryMath(_, v) => {
                     check_val(*v, Some(IrType::Float64), "float unary/box", errors);
+                }
+                IrOp::FastChr(v) => {
+                    check_val(*v, Some(IrType::Int64), "FastChr arg", errors);
+                }
+                IrOp::FastLen(v) | IrOp::FastOrd(v) | IrOp::IsInstanceBuiltin(v, _) => {
+                    check_val(*v, Some(IrType::Dyn), "fast builtin arg", errors);
+                }
+                IrOp::TryListAppend(a, b) => {
+                    check_val(*a, Some(IrType::Dyn), "TryListAppend list", errors);
+                    check_val(*b, Some(IrType::Dyn), "TryListAppend val", errors);
+                }
+                IrOp::CallMethod { obj, args, .. } => {
+                    check_val(*obj, Some(IrType::Dyn), "CallMethod obj", errors);
+                    for &a in args {
+                        check_val(a, Some(IrType::Dyn), "CallMethod arg", errors);
+                    }
+                }
+                IrOp::PicMethodId { obj, .. } => {
+                    check_val(*obj, Some(IrType::Dyn), "PicMethodId obj", errors);
+                    if inst.ty != IrType::Int64 {
+                        errors.push(format!(
+                            "fn {}: PicMethodId {:?} must have Int64 type",
+                            func.name, inst.result
+                        ));
+                    }
+                }
+                IrOp::PicPreload(_) => {
+                    if inst.ty != IrType::Dyn {
+                        errors.push(format!(
+                            "fn {}: PicPreload {:?} must have Dyn type",
+                            func.name, inst.result
+                        ));
+                    }
+                }
+                IrOp::ListIterNext(lst, idx) => {
+                    check_val(*lst, Some(IrType::Dyn), "ListIterNext list", errors);
+                    check_val(*idx, Some(IrType::Int64), "ListIterNext idx", errors);
                 }
                 IrOp::BoxBool(v) | IrOp::BoolNot(v) => {
                     check_val(*v, Some(IrType::Bool), "bool op", errors);
@@ -299,9 +340,15 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                 | IrOp::FloatSub(a, b)
                 | IrOp::FloatMul(a, b)
                 | IrOp::FloatDiv(a, b)
+                | IrOp::FloatBinaryMath(_, a, b)
                 | IrOp::FloatCmp(_, a, b) => {
                     check_val(*a, Some(IrType::Float64), "FloatOp lhs", errors);
                     check_val(*b, Some(IrType::Float64), "FloatOp rhs", errors);
+                }
+                IrOp::FloatFma(a, b, c) => {
+                    check_val(*a, Some(IrType::Float64), "FloatFma a", errors);
+                    check_val(*b, Some(IrType::Float64), "FloatFma b", errors);
+                    check_val(*c, Some(IrType::Float64), "FloatFma c", errors);
                 }
                 IrOp::DynBinOp(_, a, b)
                 | IrOp::DynInplaceBinOp(_, a, b)

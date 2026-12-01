@@ -249,6 +249,41 @@ fn build_jit_module() -> Result<JITModule, String> {
         ("pyc_rt_sum_finish", ffi::pyc_rt_sum_finish as *const u8),
         ("pyc_rt_getattr_ic", ffi::pyc_rt_getattr_ic as *const u8),
         ("pyc_rt_setattr_ic", ffi::pyc_rt_setattr_ic as *const u8),
+        (
+            "pyc_rt_call_method_ic",
+            ffi::pyc_rt_call_method_ic as *const u8,
+        ),
+        (
+            "pyc_rt_pic_method_func_id",
+            ffi::pyc_rt_pic_method_func_id as *const u8,
+        ),
+        (
+            "pyc_rt_pic_method_attrs",
+            ffi::pyc_rt_pic_method_attrs as *const u8,
+        ),
+        (
+            "pyc_rt_list_iter_next",
+            ffi::pyc_rt_list_iter_next as *const u8,
+        ),
+        ("pyc_rt_libm_sin", ffi::pyc_rt_libm_sin as *const u8),
+        ("pyc_rt_libm_cos", ffi::pyc_rt_libm_cos as *const u8),
+        ("pyc_rt_libm_tan", ffi::pyc_rt_libm_tan as *const u8),
+        ("pyc_rt_libm_exp", ffi::pyc_rt_libm_exp as *const u8),
+        ("pyc_rt_libm_log", ffi::pyc_rt_libm_log as *const u8),
+        ("pyc_rt_libm_hypot", ffi::pyc_rt_libm_hypot as *const u8),
+        ("pyc_rt_libm_pow", ffi::pyc_rt_libm_pow as *const u8),
+        ("pyc_rt_libm_fma", ffi::pyc_rt_libm_fma as *const u8),
+        ("pyc_rt_fast_len", ffi::pyc_rt_fast_len as *const u8),
+        ("pyc_rt_fast_ord", ffi::pyc_rt_fast_ord as *const u8),
+        ("pyc_rt_fast_chr", ffi::pyc_rt_fast_chr as *const u8),
+        (
+            "pyc_rt_isinstance_builtin",
+            ffi::pyc_rt_isinstance_builtin as *const u8,
+        ),
+        (
+            "pyc_rt_try_list_append",
+            ffi::pyc_rt_try_list_append as *const u8,
+        ),
         ("pyc_rt_pgo_init", ffi::pyc_rt_pgo_init as *const u8),
         (
             "pyc_rt_pgo_record_param",

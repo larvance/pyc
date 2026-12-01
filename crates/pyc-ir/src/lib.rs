@@ -11,7 +11,8 @@ pub mod verify;
 pub use dump::dump_module;
 pub use ir::{
     BasicBlock, BinOpKind, BlockId, CmpKind, FrameLayout, FrameLocalDesc, FuncId, IrFunction,
-    IrInst, IrModule, IrOp, IrType, LocalDecl, LocalId, NativeTy, Terminator, UnaryOpKind, ValueId,
+    IrInst, IrModule, IrOp, IrType, LocalDecl, LocalId, MathBinaryOp, MathUnaryOp, NativeTy,
+    Terminator, UnaryOpKind, ValueId,
 };
 pub use lower::{
     lower_module, lower_module_with_options, lower_module_with_source, lower_module_with_stubs,

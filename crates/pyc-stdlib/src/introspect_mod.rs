@@ -422,17 +422,18 @@ pub(crate) fn build_warnings_module(mod_name: &str) -> PyVal {
             }
             let idx = len.saturating_sub(1 + depth);
             let fr = &ts.tb_stack[idx];
+            let fname = fr.file.to_arc();
             let mname = if fr.is_module {
                 "__main__".to_owned()
             } else {
-                fr.file
+                fname
                     .rsplit('/')
                     .next()
-                    .unwrap_or(&fr.file)
+                    .unwrap_or(&fname)
                     .trim_end_matches(".py")
                     .to_owned()
             };
-            (fr.file.to_string(), i64::from(fr.line.max(1)), mname)
+            (fname.to_string(), i64::from(fr.line.max(1)), mname)
         });
         warn_explicit_impl(message, category, &filename, lineno, &module_name, source)
     });

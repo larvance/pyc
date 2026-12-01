@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use pyc_ir::{
-    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, NativeTy,
-    Terminator, UnaryOpKind, ValueId,
+    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, MathBinaryOp,
+    MathUnaryOp, NativeTy, Terminator, UnaryOpKind, ValueId,
 };
 use pyc_rt::PyVal;
 use pyc_rt::ops::{
@@ -725,6 +725,15 @@ impl ModuleEmitter {
              declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n\
              declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n\
              declare double @llvm.sqrt.f64(double)\n\
+             declare double @llvm.sin.f64(double)\n\
+             declare double @llvm.cos.f64(double)\n\
+             declare double @llvm.exp.f64(double)\n\
+             declare double @llvm.log.f64(double)\n\
+             declare double @llvm.floor.f64(double)\n\
+             declare double @llvm.ceil.f64(double)\n\
+             declare double @llvm.fabs.f64(double)\n\
+             declare double @llvm.pow.f64(double, double)\n\
+             declare double @llvm.fma.f64(double, double, double)\n\
              declare void @pyc_rt_init()\n\
              declare void @pyc_runtime_init()\n\
              declare void @pyc_rt_register_fn(i32, ptr)\n\
@@ -818,8 +827,8 @@ impl ModuleEmitter {
              declare i64 @pyc_rt_get_awaitable(i64)\n\
              declare void @pyc_rt_signal_deopt()\n\
              declare i8 @pyc_rt_take_deopt()\n\
-             declare i64 @pyc_rt_global_fn_epoch()\n\
-             declare i64 @pyc_rt_type_epoch()\n\
+             declare i64 @pyc_rt_global_fn_epoch() readonly nounwind willreturn\n\
+             declare i64 @pyc_rt_type_epoch() readonly nounwind willreturn\n\
              declare void @pyc_rt_tb_push(ptr, i64, ptr, i64, i32, i32)\n\
              declare void @pyc_rt_tb_set_line(i32)\n\
              declare void @pyc_rt_tb_pop()\n\
@@ -834,6 +843,17 @@ impl ModuleEmitter {
              declare i64 @pyc_rt_sum_finish(i64)\n\
              declare i64 @pyc_rt_getattr_ic(i64, ptr, i64, i32)\n\
              declare void @pyc_rt_setattr_ic(i64, ptr, i64, i64, i32)\n\
+             declare i64 @pyc_rt_call_method_ic(i64, ptr, i64, ptr, i32, i32)\n\
+             declare i64 @pyc_rt_pic_method_func_id(i64, ptr, i64, i32)\n\
+             declare i64 @pyc_rt_pic_method_attrs(i64, ptr, i64, i32, ptr, i64, ptr)\n\
+             declare i64 @pyc_rt_list_iter_next(i64, i64)\n\
+             declare double @pyc_rt_libm_tan(double)\n\
+             declare double @pyc_rt_libm_hypot(double, double)\n\
+             declare i64 @pyc_rt_fast_len(i64)\n\
+             declare i64 @pyc_rt_fast_ord(i64)\n\
+             declare i64 @pyc_rt_fast_chr(i64)\n\
+             declare i64 @pyc_rt_isinstance_builtin(i64, i8)\n\
+             declare i8 @pyc_rt_try_list_append(i64, i64)\n\
              declare i64 @pyc_rt_pin_buffer(i64, i8, i8, ptr)\n\
              declare void @pyc_rt_pgo_init(ptr, i64)\n\
              declare void @pyc_rt_pgo_record_param(ptr, i64, i32, i64)\n\
@@ -1172,12 +1192,33 @@ impl ModuleEmitter {
         if has_pin {
             self.body.push_str("  %pin_len_tmp = alloca i64, align 8\n");
         }
+        let has_pic_preload = ir_fn.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(i.op, IrOp::PicPreload(_))
+                    || matches!(&i.op, IrOp::PicMethodId { preload_spec, .. } if !preload_spec.is_empty())
+            })
+        });
+        if has_pic_preload {
+            self.body
+                .push_str("  %pic_preload = alloca [4 x i64], align 8\n");
+        }
         // Max stack array length needed for MakeList / MakeTuple / CallDyn / MakeFunc / etc.
         let max_pack = compute_max_pack_len(ir_fn);
         if max_pack > 0 {
             let _ = writeln!(
                 self.body,
                 "  %pack_buf = alloca [{max_pack} x i64], align 8"
+            );
+        }
+
+        let lazy_tb_line = emit_tb && !all_lines_live && !live_setlines.is_empty();
+        if lazy_tb_line {
+            let _ = writeln!(
+                self.body,
+                "  %tb_cur_line = alloca i32, align 4\n\
+                 \x20 %tb_synced_line = alloca i32, align 4\n\
+                 \x20 store i32 {decl_line}, ptr %tb_cur_line\n\
+                 \x20 store i32 0, ptr %tb_synced_line"
             );
         }
 
@@ -1238,14 +1279,41 @@ impl ModuleEmitter {
         for (rpo_idx, &bid) in rpo.iter().enumerate() {
             let bb = &ir_fn.blocks[bid.index()];
             self.body.clear();
+            let mut block_line_synced = false;
 
             let mut inst_idx = 0usize;
             while inst_idx < bb.insts.len() {
                 let inst = &bb.insts[inst_idx];
-                if let IrOp::SetLine(ln) = inst.op
-                    && ln > 0
+                if let IrOp::SetLine(ln) = inst.op {
+                    if ln > 0 {
+                        cur_line = ln;
+                    }
+                    if lazy_tb_line && live_setlines.contains(&inst.result) {
+                        block_line_synced = false;
+                    }
+                } else if lazy_tb_line
+                    && !block_line_synced
+                    && op_can_observe_line(&inst.op, &nonzero_floats)
                 {
-                    cur_line = ln;
+                    let sync_before = self.body.len();
+                    let sid = next_tmp(&mut tmp_counter);
+                    let _ = writeln!(
+                        self.body,
+                        "  %tbl_cur_{sid} = load i32, ptr %tb_cur_line\n\
+                         \x20 %tbl_syn_{sid} = load i32, ptr %tb_synced_line\n\
+                         \x20 %tbl_ne_{sid} = icmp ne i32 %tbl_cur_{sid}, %tbl_syn_{sid}\n\
+                         \x20 br i1 %tbl_ne_{sid}, label %tb_sync_do_{sid}, label %tb_sync_done_{sid}\n\
+                         tb_sync_do_{sid}:\n\
+                         \x20 store i32 %tbl_cur_{sid}, ptr %tb_synced_line\n\
+                         \x20 call void @pyc_rt_tb_set_line(i32 %tbl_cur_{sid})\n\
+                         \x20 br label %tb_sync_done_{sid}\n\
+                         tb_sync_done_{sid}:"
+                    );
+                    if let Some(sp) = sp_md {
+                        let loc = self.dbg_loc_md(sp, cur_line);
+                        self.tag_body_with_dbg(sync_before, loc);
+                    }
+                    block_line_synced = true;
                 }
                 let before = self.body.len();
                 // Fuse single-use `CallDirect` immediately followed by `BoxInt`/`BoxFloat`/`BoxBool`
@@ -1432,7 +1500,17 @@ impl ModuleEmitter {
                     }
                     if uses_dyn {
                         if ir_fn.return_type == IrType::Dyn {
-                            let _ = writeln!(self.body, "  call void @pyc_rt_inc_ref(i64 {v})");
+                            let tid = next_tmp(&mut tmp_counter);
+                            let _ = writeln!(
+                                self.body,
+                                "  %ri_m_{tid} = and i64 {v}, -281474976710656\n\
+                                 \x20 %ri_o_{tid} = icmp eq i64 %ri_m_{tid}, -1407374883553280\n\
+                                 \x20 br i1 %ri_o_{tid}, label %ri_do_{tid}, label %ri_ok_{tid}\n\
+                                 ri_do_{tid}:\n\
+                                 \x20 call void @pyc_rt_inc_ref(i64 {v})\n\
+                                 \x20 br label %ri_ok_{tid}\n\
+                                 ri_ok_{tid}:"
+                            );
                         }
                         for (li, decl) in ir_fn.locals.iter().enumerate() {
                             if used_locals[li] && decl.ty == IrType::Dyn {
@@ -1440,7 +1518,13 @@ impl ModuleEmitter {
                                 let _ = writeln!(
                                     self.body,
                                     "  %rl_{tid} = load i64, ptr %loc_{li}, align 8\n\
-                                     \x20 call void @pyc_rt_dec_ref(i64 %rl_{tid})"
+                                     \x20 %rd_m_{tid} = and i64 %rl_{tid}, -281474976710656\n\
+                                     \x20 %rd_o_{tid} = icmp eq i64 %rd_m_{tid}, -1407374883553280\n\
+                                     \x20 br i1 %rd_o_{tid}, label %rd_do_{tid}, label %rd_ok_{tid}\n\
+                                     rd_do_{tid}:\n\
+                                     \x20 call void @pyc_rt_dec_ref(i64 %rl_{tid})\n\
+                                     \x20 br label %rd_ok_{tid}\n\
+                                     rd_ok_{tid}:"
                                 );
                             }
                         }
@@ -1658,8 +1742,10 @@ impl ModuleEmitter {
                 }
             }
             IrOp::SetLine(ln) => {
-                if emit_tb && (all_lines_live || live_setlines.contains(&inst.result)) {
+                if emit_tb && all_lines_live {
                     let _ = writeln!(self.body, "  call void @pyc_rt_tb_set_line(i32 {ln})");
+                } else if emit_tb && live_setlines.contains(&inst.result) {
+                    let _ = writeln!(self.body, "  store i32 {ln}, ptr %tb_cur_line");
                 }
                 let _ = writeln!(self.body, "  {r} = add i64 0, {none_bits}");
             }
@@ -1924,6 +2010,126 @@ impl ModuleEmitter {
             IrOp::FloatSqrt(a) => {
                 let x = get(*a, IrType::Float64);
                 let _ = writeln!(self.body, "  {r} = call double @llvm.sqrt.f64(double {x})");
+            }
+            IrOp::FloatToInt(a) => {
+                let x = get(*a, IrType::Float64);
+                let _ = writeln!(self.body, "  {r} = fptosi double {x} to i64");
+            }
+            IrOp::FloatUnaryMath(op, a) => {
+                let x = get(*a, IrType::Float64);
+                let sym = match op {
+                    MathUnaryOp::Sin => "@llvm.sin.f64",
+                    MathUnaryOp::Cos => "@llvm.cos.f64",
+                    MathUnaryOp::Tan => "@pyc_rt_libm_tan",
+                    MathUnaryOp::Exp => "@llvm.exp.f64",
+                    MathUnaryOp::Log => "@llvm.log.f64",
+                    MathUnaryOp::Floor => "@llvm.floor.f64",
+                    MathUnaryOp::Ceil => "@llvm.ceil.f64",
+                    MathUnaryOp::Fabs => "@llvm.fabs.f64",
+                };
+                let _ = writeln!(self.body, "  {r} = call double {sym}(double {x})");
+            }
+            IrOp::FloatBinaryMath(op, a, b) => {
+                let (x, y) = (get(*a, IrType::Float64), get(*b, IrType::Float64));
+                let sym = match op {
+                    MathBinaryOp::Hypot => "@pyc_rt_libm_hypot",
+                    MathBinaryOp::Pow => "@llvm.pow.f64",
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call double {sym}(double {x}, double {y})"
+                );
+            }
+            IrOp::FloatFma(a, b, c) => {
+                let (x, y, z) = (
+                    get(*a, IrType::Float64),
+                    get(*b, IrType::Float64),
+                    get(*c, IrType::Float64),
+                );
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call double @llvm.fma.f64(double {x}, double {y}, double {z})"
+                );
+            }
+            IrOp::FastLen(a) => {
+                let x = get(*a, IrType::Dyn);
+                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_fast_len(i64 {x})");
+            }
+            IrOp::FastOrd(a) => {
+                let x = get(*a, IrType::Dyn);
+                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_fast_ord(i64 {x})");
+            }
+            IrOp::FastChr(a) => {
+                let x = get(*a, IrType::Int64);
+                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_fast_chr(i64 {x})");
+            }
+            IrOp::IsInstanceBuiltin(a, tag) => {
+                let x = get(*a, IrType::Dyn);
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_isinstance_builtin(i64 {x}, i8 {tag})"
+                );
+            }
+            IrOp::TryListAppend(list, item) => {
+                let (l, v) = (get(*list, IrType::Dyn), get(*item, IrType::Dyn));
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i8 @pyc_rt_try_list_append(i64 {l}, i64 {v})"
+                );
+            }
+            IrOp::CallMethod {
+                obj,
+                attr,
+                args,
+                ic_slot,
+            } => {
+                let slot = if *ic_slot != 0 {
+                    *ic_slot
+                } else {
+                    NEXT_LLVM_IC_SLOT.fetch_add(1, Ordering::Relaxed)
+                };
+                let o = get(*obj, IrType::Dyn);
+                let (np, nl) = self.intern_bytes(attr.as_bytes());
+                let avals: Vec<String> = args.iter().map(|&a| get(a, IrType::Dyn)).collect();
+                let (ptr, len) = self.emit_pack_u64(&avals, tmp);
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_call_method_ic(i64 {o}, ptr {np}, i64 {nl}, ptr {ptr}, i32 {len}, i32 {slot})"
+                );
+            }
+            IrOp::PicMethodId {
+                obj,
+                attr,
+                ic_slot,
+                preload_spec,
+            } => {
+                let slot = if *ic_slot != 0 {
+                    *ic_slot
+                } else {
+                    NEXT_LLVM_IC_SLOT.fetch_add(1, Ordering::Relaxed)
+                };
+                let o = get(*obj, IrType::Dyn);
+                let (np, nl) = self.intern_bytes(attr.as_bytes());
+                if preload_spec.is_empty() {
+                    let _ = writeln!(
+                        self.body,
+                        "  {r} = call i64 @pyc_rt_pic_method_func_id(i64 {o}, ptr {np}, i64 {nl}, i32 {slot})"
+                    );
+                } else {
+                    let (sp, sl) = self.intern_bytes(preload_spec.as_bytes());
+                    let _ = writeln!(
+                        self.body,
+                        "  {r} = call i64 @pyc_rt_pic_method_attrs(i64 {o}, ptr {np}, i64 {nl}, i32 {slot}, ptr {sp}, i64 {sl}, ptr %pic_preload)"
+                    );
+                }
+            }
+            IrOp::PicPreload(k) => {
+                let id = next_tmp(tmp);
+                let _ = writeln!(
+                    self.body,
+                    "  %pp_{id} = getelementptr inbounds [4 x i64], ptr %pic_preload, i64 0, i64 {k}\n\
+                     \x20 {r} = load i64, ptr %pp_{id}, align 8"
+                );
             }
             IrOp::FloatCmp(kind, a, b) => {
                 let (x, y) = (get(*a, IrType::Float64), get(*b, IrType::Float64));
@@ -2338,9 +2544,23 @@ impl ModuleEmitter {
                 let x = get(*v, IrType::Dyn);
                 let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_iter_next(i64 {x})");
             }
+            IrOp::ListIterNext(lst, idx) => {
+                let l = get(*lst, IrType::Dyn);
+                let i = get(*idx, IrType::Int64);
+                let _ = writeln!(
+                    self.body,
+                    "  {r} = call i64 @pyc_rt_list_iter_next(i64 {l}, i64 {i})"
+                );
+            }
             IrOp::IsStopIter(v) => {
                 let x = get(*v, IrType::Dyn);
-                let _ = writeln!(self.body, "  {r} = call i8 @pyc_rt_is_stop_iter(i64 {x})");
+                let id = next_tmp(tmp);
+                let stop_bits = PyVal::STOP_ITER.to_bits() as i64;
+                let _ = writeln!(
+                    self.body,
+                    "  %si_{id} = icmp eq i64 {x}, {stop_bits}\n\
+                     \x20 {r} = zext i1 %si_{id} to i8"
+                );
             }
 
             // --- Classes & Attributes ---
@@ -3147,13 +3367,24 @@ impl ModuleEmitter {
                     get(*b, IrType::Dyn),
                     get(*c, IrType::Dyn),
                 );
+                let id = next_tmp(tmp);
                 let hs0 = format_f64_hex(*s0);
                 let hs1 = format_f64_hex(*s1);
                 let hs2 = format_f64_hex(*s2);
                 let hbias = format_f64_hex(*bias);
+                let stop_bits = PyVal::STOP_ITER.to_bits() as i64;
                 let _ = writeln!(
                     self.body,
-                    "  {r} = call i64 @pyc_rt_fused_buf_eval(i8 {op_tag}, i64 {va}, i64 {vb}, i64 {vc}, double {hs0}, double {hs1}, double {hs2}, double {hbias})"
+                    "  br label %fb_chk_{id}\n\
+                     fb_chk_{id}:\n\
+                     \x20 %fb_m_{id} = and i64 {va}, -281474976710656\n\
+                     \x20 %fb_o_{id} = icmp eq i64 %fb_m_{id}, -1407374883553280\n\
+                     \x20 br i1 %fb_o_{id}, label %fb_call_{id}, label %fb_done_{id}\n\
+                     fb_call_{id}:\n\
+                     \x20 %fb_v_{id} = call i64 @pyc_rt_fused_buf_eval(i8 {op_tag}, i64 {va}, i64 {vb}, i64 {vc}, double {hs0}, double {hs1}, double {hs2}, double {hbias})\n\
+                     \x20 br label %fb_done_{id}\n\
+                     fb_done_{id}:\n\
+                     \x20 {r} = phi i64 [ {stop_bits}, %fb_chk_{id} ], [ %fb_v_{id}, %fb_call_{id} ]"
                 );
             }
         }
@@ -3593,7 +3824,7 @@ fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
                 IrOp::MakeList(v) | IrOp::MakeTuple(v) | IrOp::MakeSet(v) | IrOp::StrConcat(v) => {
                     v.len()
                 }
-                IrOp::CallDyn { args, .. } => args.len(),
+                IrOp::CallDyn { args, .. } | IrOp::CallMethod { args, .. } => args.len(),
                 IrOp::CallDirect { func, args } => {
                     if *func == ir_fn.id && ir_fn.is_pure {
                         0
@@ -3771,6 +4002,10 @@ fn op_can_observe_line(op: &IrOp, nonzero_floats: &FxHashSet<ValueId>) -> bool {
             | IrOp::FloatMul(_, _)
             | IrOp::FloatNeg(_)
             | IrOp::FloatSqrt(_)
+            | IrOp::FloatToInt(_)
+            | IrOp::FloatUnaryMath(_, _)
+            | IrOp::FloatBinaryMath(_, _, _)
+            | IrOp::FloatFma(_, _, _)
             | IrOp::FloatCmp(_, _, _)
             | IrOp::BoolNot(_)
             | IrOp::CheckGlobalEpoch
@@ -3787,6 +4022,14 @@ fn op_can_observe_line(op: &IrOp, nonzero_floats: &FxHashSet<ValueId>) -> bool {
             | IrOp::IsInt(_)
             | IrOp::IsFloat(_)
             | IrOp::IsBool(_)
+            | IrOp::FastLen(_)
+            | IrOp::FastOrd(_)
+            | IrOp::IsInstanceBuiltin(_, _)
+            | IrOp::PicMethodId { .. }
+            | IrOp::PicPreload(_)
+            | IrOp::ListIterNext(_, _)
+            | IrOp::IsStopIter(_)
+            | IrOp::TryListAppend(_, _)
             | IrOp::ValEqBits(_, _)
             | IrOp::PgoInit(_)
             | IrOp::PgoRecordParam { .. }
@@ -3841,234 +4084,6 @@ fn encode_cmp(k: CmpKind) -> u8 {
     }
 }
 
-fn for_each_op_val_llvm(op: &IrOp, mut f: impl FnMut(ValueId)) {
-    match op {
-        IrOp::ConstInt(_)
-        | IrOp::ConstFloat(_)
-        | IrOp::ConstBool(_)
-        | IrOp::ConstNone
-        | IrOp::ConstBigInt(_)
-        | IrOp::ConstStr(_)
-        | IrOp::ConstBytes(_)
-        | IrOp::ConstComplex(_)
-        | IrOp::Param(_)
-        | IrOp::LoadLocal(_)
-        | IrOp::LoadGlobal(_)
-        | IrOp::DelGlobal(_)
-        | IrOp::ImportModule(_)
-        | IrOp::LoadClosureEnv(_)
-        | IrOp::CheckExc
-        | IrOp::GetExc
-        | IrOp::ClearExc
-        | IrOp::PopHandledExc
-        | IrOp::LastStopValue
-        | IrOp::SetLine(_)
-        | IrOp::SumInit
-        | IrOp::CheckGlobalEpoch
-        | IrOp::CheckTypeEpoch
-        | IrOp::PgoInit(_) => {}
-
-        IrOp::Copy(a)
-        | IrOp::BoxInt(a)
-        | IrOp::UnboxInt(a)
-        | IrOp::BoxFloat(a)
-        | IrOp::UnboxFloat(a)
-        | IrOp::BoxBool(a)
-        | IrOp::UnboxBool(a)
-        | IrOp::IntToFloat(a)
-        | IrOp::IntNeg(a)
-        | IrOp::IntInvert(a)
-        | IrOp::FloatNeg(a)
-        | IrOp::FloatSqrt(a)
-        | IrOp::BoolNot(a)
-        | IrOp::DynUnaryOp(_, a)
-        | IrOp::DynTruthy(a)
-        | IrOp::StoreLocal(_, a)
-        | IrOp::StoreGlobal(_, a)
-        | IrOp::ImportFromAttr(a, _)
-        | IrOp::ImportStar(a)
-        | IrOp::MakeCell(a)
-        | IrOp::LoadCell(a)
-        | IrOp::SeqLen(a)
-        | IrOp::UnpackGet(a, _)
-        | IrOp::UnpackSlice(a, _, _)
-        | IrOp::IsSequence(a)
-        | IrOp::IsMapping(a)
-        | IrOp::GetIter(a)
-        | IrOp::IterNext(a)
-        | IrOp::IsStopIter(a)
-        | IrOp::GetAttr(a, _)
-        | IrOp::DelAttr(a, _)
-        | IrOp::PushHandledExc(a)
-        | IrOp::FrameSetLocal(_, a)
-        | IrOp::GenGetState(a)
-        | IrOp::GenSetState(a, _)
-        | IrOp::GenLoadSlot(a, _)
-        | IrOp::GetAwaitable(a)
-        | IrOp::SumFinish(a)
-        | IrOp::PinBuffer { container: a, .. }
-        | IrOp::GenSuspend { value: a, .. }
-        | IrOp::IsInt(a)
-        | IrOp::IsFloat(a)
-        | IrOp::IsBool(a)
-        | IrOp::BufAllocF64(a)
-        | IrOp::PgoRecordParam { val: a, .. }
-        | IrOp::PgoRecordBranch { taken: a, .. }
-        | IrOp::PgoRecordCall { callee: a, .. } => f(*a),
-
-        IrOp::IntAdd(a, b)
-        | IrOp::IntSub(a, b)
-        | IrOp::IntMul(a, b)
-        | IrOp::CheckedIntAdd(a, b)
-        | IrOp::CheckedIntSub(a, b)
-        | IrOp::CheckedIntMul(a, b)
-        | IrOp::SumAddI64(a, b)
-        | IrOp::SumAddDyn(a, b)
-        | IrOp::IntFloorDiv(a, b)
-        | IrOp::IntMod(a, b)
-        | IrOp::IntBitAnd(a, b)
-        | IrOp::IntBitOr(a, b)
-        | IrOp::IntBitXor(a, b)
-        | IrOp::IntShl(a, b)
-        | IrOp::IntShr(a, b)
-        | IrOp::IntCmp(_, a, b)
-        | IrOp::FloatAdd(a, b)
-        | IrOp::FloatSub(a, b)
-        | IrOp::FloatMul(a, b)
-        | IrOp::FloatDiv(a, b)
-        | IrOp::FloatCmp(_, a, b)
-        | IrOp::DynBinOp(_, a, b)
-        | IrOp::DynInplaceBinOp(_, a, b)
-        | IrOp::DynCmp(_, a, b)
-        | IrOp::StoreCell(a, b)
-        | IrOp::ListAppend(a, b)
-        | IrOp::ListExtend(a, b)
-        | IrOp::SetAdd(a, b)
-        | IrOp::SetUpdate(a, b)
-        | IrOp::DictUpdate(a, b)
-        | IrOp::GetItem(a, b)
-        | IrOp::DelItem(a, b)
-        | IrOp::SetAttr(a, _, b)
-        | IrOp::RaiseFrom(a, b)
-        | IrOp::ExcMatches(a, b)
-        | IrOp::ExcGroupSplit(a, b)
-        | IrOp::GenStoreSlot(a, _, b)
-        | IrOp::GenFinish(a, b)
-        | IrOp::SubIterSend(a, b)
-        | IrOp::BufLoadBool(a, b)
-        | IrOp::BufLoadI64(a, b)
-        | IrOp::BufLoadF64(a, b)
-        | IrOp::BufLoadU8(a, b)
-        | IrOp::ValEqBits(a, b)
-        | IrOp::FusedDotF64(a, b) => {
-            f(*a);
-            f(*b);
-        }
-
-        IrOp::DictSet(a, b, c)
-        | IrOp::SetItem(a, b, c)
-        | IrOp::MakeSlice(a, b, c)
-        | IrOp::BufStoreBool(a, b, c)
-        | IrOp::BufStoreI64(a, b, c)
-        | IrOp::BufStoreF64(a, b, c)
-        | IrOp::BufStoreU8(a, b, c)
-        | IrOp::FusedBufEval { a, b, c, .. }
-        | IrOp::CallDynEx {
-            callee: a,
-            args_list: b,
-            kwargs_dict: c,
-        } => {
-            f(*a);
-            f(*b);
-            f(*c);
-        }
-
-        IrOp::FormatValue { value, spec, .. } => {
-            f(*value);
-            f(*spec);
-        }
-
-        IrOp::Raise(opt) | IrOp::AssertFail(opt) => {
-            if let Some(v) = opt {
-                f(*v);
-            }
-        }
-
-        IrOp::MakeList(vs)
-        | IrOp::MakeTuple(vs)
-        | IrOp::MakeSet(vs)
-        | IrOp::StrConcat(vs)
-        | IrOp::CallDirect { args: vs, .. }
-        | IrOp::CallNative { args: vs, .. }
-        | IrOp::MakeGenerator { init_args: vs, .. } => {
-            for &v in vs {
-                f(v);
-            }
-        }
-
-        IrOp::MakeDict(pairs) => {
-            for &(k, v) in pairs {
-                f(k);
-                f(v);
-            }
-        }
-
-        IrOp::MakeFunc {
-            captures,
-            defaults,
-            kw_defaults,
-            ..
-        } => {
-            for &v in captures {
-                f(v);
-            }
-            for &v in defaults {
-                f(v);
-            }
-            for &(_, v) in kw_defaults {
-                f(v);
-            }
-        }
-
-        IrOp::CallDyn {
-            callee,
-            args,
-            kw_vals,
-            ..
-        } => {
-            f(*callee);
-            for &v in args {
-                f(v);
-            }
-            for &v in kw_vals {
-                f(v);
-            }
-        }
-
-        IrOp::PrepareClass {
-            bases, keywords, ..
-        } => {
-            for &b in bases {
-                f(b);
-            }
-            for &(_, kv) in keywords {
-                f(kv);
-            }
-        }
-
-        IrOp::MakeClass {
-            bases,
-            dict,
-            keywords,
-            ..
-        } => {
-            for &b in bases {
-                f(b);
-            }
-            f(*dict);
-            for &(_, kv) in keywords {
-                f(kv);
-            }
-        }
-    }
+fn for_each_op_val_llvm(op: &IrOp, f: impl FnMut(ValueId)) {
+    op.for_each_use(f);
 }

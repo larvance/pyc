@@ -430,6 +430,10 @@ fn op_may_drop_or_drain(op: &IrOp) -> bool {
             | IrOp::FloatMul(_, _)
             | IrOp::FloatNeg(_)
             | IrOp::FloatSqrt(_)
+            | IrOp::FloatToInt(_)
+            | IrOp::FloatUnaryMath(_, _)
+            | IrOp::FloatBinaryMath(_, _, _)
+            | IrOp::FloatFma(_, _, _)
             | IrOp::FloatCmp(_, _, _)
             | IrOp::BoolNot(_)
             | IrOp::CheckExc
@@ -439,6 +443,14 @@ fn op_may_drop_or_drain(op: &IrOp) -> bool {
             | IrOp::IsInt(_)
             | IrOp::IsFloat(_)
             | IrOp::IsBool(_)
+            | IrOp::FastLen(_)
+            | IrOp::FastOrd(_)
+            | IrOp::FastChr(_)
+            | IrOp::IsInstanceBuiltin(_, _)
+            | IrOp::PicMethodId { .. }
+            | IrOp::PicPreload(_)
+            | IrOp::ListIterNext(_, _)
+            | IrOp::TryListAppend(_, _)
             | IrOp::ValEqBits(_, _)
             | IrOp::IsSequence(_)
             | IrOp::IsMapping(_)
@@ -697,6 +709,130 @@ fn mem2reg_function(func: &mut IrFunction) -> usize {
                     modes[li] = PromoteMode::ForwardLoads;
                     any_ssa_promoted = true;
                 }
+            }
+        }
+    }
+
+    // Upgrade non-anchor `Dyn` locals whose EVERY stored value is already strongly pinned for the
+    // entire function (e.g. loop variables fed from SROA'd single-store pre-loop locals or `Param`s)
+    // to `PromoteMode::Full`: overwriting such a local can never drop an object's refcount to zero,
+    // never invoke `__del__`, and never invalidate weakrefs.
+    if func.frame_layout.is_none() {
+        let mut pin_anchor = vec![false; num_locals];
+        for (li, decl) in func.locals.iter().enumerate() {
+            if decl.ty == IrType::Dyn
+                && !decl.is_cell
+                && store_count[li] == 1
+                && !def_in_loop[li]
+                && !matches!(modes[li], PromoteMode::Full)
+            {
+                pin_anchor[li] = true;
+            }
+        }
+
+        let mut pinned_vals: FxHashSet<ValueId> = FxHashSet::default();
+        for &bid in &dom.rpo {
+            for inst in &func.blocks[bid.index()].insts {
+                match inst.op {
+                    IrOp::Param(_) => {
+                        pinned_vals.insert(inst.result);
+                    }
+                    IrOp::LoadLocal(loc) if loc.index() < num_locals && pin_anchor[loc.index()] => {
+                        pinned_vals.insert(inst.result);
+                    }
+                    ref op if is_guaranteed_immediate_dyn(op) => {
+                        pinned_vals.insert(inst.result);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Collect incoming predecessor edge arguments per `(target_bb, param_idx)` for reachable blocks.
+        let mut param_incoming: Vec<Vec<Vec<ValueId>>> = func
+            .blocks
+            .iter()
+            .map(|bb| vec![Vec::new(); bb.params.len()])
+            .collect();
+        for &bid in &dom.rpo {
+            let mut record_edge = |target: BlockId, args: &[ValueId]| {
+                if let Some(slot_vecs) = param_incoming.get_mut(target.index()) {
+                    for (pi, &arg) in args.iter().enumerate() {
+                        if let Some(v) = slot_vecs.get_mut(pi) {
+                            v.push(arg);
+                        }
+                    }
+                }
+            };
+            match &func.blocks[bid.index()].terminator {
+                Terminator::Jump(t, args) => record_edge(*t, args),
+                Terminator::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    record_edge(*then_bb, then_args);
+                    record_edge(*else_bb, else_args);
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+
+        let mut pin_changed = true;
+        while pin_changed {
+            pin_changed = false;
+            for &bid in &dom.rpo {
+                let bi = bid.index();
+                for (pi, &(pv, pty)) in func.blocks[bi].params.iter().enumerate() {
+                    if pty == IrType::Dyn
+                        && !pinned_vals.contains(&pv)
+                        && !param_incoming[bi][pi].is_empty()
+                        && param_incoming[bi][pi]
+                            .iter()
+                            .all(|&a| a == pv || pinned_vals.contains(&a))
+                    {
+                        pinned_vals.insert(pv);
+                        pin_changed = true;
+                    }
+                }
+                for inst in &func.blocks[bi].insts {
+                    if let IrOp::Copy(src) = inst.op
+                        && pinned_vals.contains(&src)
+                        && pinned_vals.insert(inst.result)
+                    {
+                        pin_changed = true;
+                    }
+                }
+            }
+        }
+
+        let mut only_pinned_stores = vec![true; num_locals];
+        for &bid in &dom.rpo {
+            for inst in &func.blocks[bid.index()].insts {
+                if let IrOp::StoreLocal(loc, val) = inst.op
+                    && loc.index() < num_locals
+                    && !pinned_vals.contains(&val)
+                {
+                    only_pinned_stores[loc.index()] = false;
+                }
+            }
+        }
+
+        for (li, decl) in func.locals.iter().enumerate() {
+            let loc = LocalId(li as u32);
+            if decl.ty == IrType::Dyn
+                && !decl.is_cell
+                && !pin_len_locals.contains(&loc)
+                && !pin_anchor[li]
+                && has_any_store[li]
+                && only_pinned_stores[li]
+                && !live_in[0].contains(&loc)
+                && modes[li] != PromoteMode::Full
+            {
+                modes[li] = PromoteMode::Full;
+                any_ssa_promoted = true;
             }
         }
     }

@@ -32,6 +32,7 @@ pub fn init_builtins() {
 
         // 1. Built-in type classes (allocated while `initialized == false`, making them immortal).
         let obj_new = rt.alloc(PyObject::BuiltinFn(BuiltinId::ObjectNew));
+        let obj_setattr = rt.alloc(PyObject::BuiltinFn(BuiltinId::ObjectSetAttr));
         let obj_cls = rt.alloc(PyObject::Class(PyClass {
             name: "object".to_owned(),
             qualname: "object".to_owned(),
@@ -41,7 +42,10 @@ pub fn init_builtins() {
             metaclass: PyVal::NONE,
             slots: None,
             has_dict: false,
-            attrs: OrderedAttrMap::from_vec(vec![("__new__".to_owned(), obj_new)]),
+            attrs: OrderedAttrMap::from_vec(vec![
+                ("__new__".to_owned(), obj_new),
+                ("__setattr__".to_owned(), obj_setattr),
+            ]),
             builtin_type: Some(BuiltinType::Object),
             is_exception: false,
         }));
@@ -617,6 +621,14 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     (
                         "pow".to_owned(),
                         rt.alloc(PyObject::BuiltinFn(BuiltinId::MathPow)),
+                    ),
+                    (
+                        "hypot".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathHypot)),
+                    ),
+                    (
+                        "fma".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathFma)),
                     ),
                     (
                         "gcd".to_owned(),
@@ -1313,16 +1325,14 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 if ops::has_exc() {
                     return PyVal::NONE;
                 }
-                if let Some(ord) = ops::py_order(k, best_key) {
-                    let better = if is_max {
-                        ord == Ordering::Greater
-                    } else {
-                        ord == Ordering::Less
-                    };
-                    if better {
-                        best = item;
-                        best_key = k;
-                    }
+                let cmp_v =
+                    ops::py_cmp(if is_max { ops::CMP_GT } else { ops::CMP_LT }, k, best_key);
+                if ops::has_exc() {
+                    return PyVal::NONE;
+                }
+                if ops::py_truthy(cmp_v) {
+                    best = item;
+                    best_key = k;
                 }
             }
             best
@@ -2112,11 +2122,20 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             }
             PyVal::from_float(x.sqrt())
         }
-        BuiltinId::MathSin => math_unary(args, f64::sin),
-        BuiltinId::MathCos => math_unary(args, f64::cos),
-        BuiltinId::MathTan => math_unary(args, f64::tan),
+        BuiltinId::MathSin => math_trig(args, f64::sin),
+        BuiltinId::MathCos => math_trig(args, f64::cos),
+        BuiltinId::MathTan => math_trig(args, f64::tan),
         BuiltinId::MathFabs => math_unary(args, f64::abs),
-        BuiltinId::MathExp => math_unary(args, f64::exp),
+        BuiltinId::MathExp => {
+            let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
+            };
+            let r = x.exp();
+            if x.is_finite() && r.is_infinite() {
+                return crate::heap::raise_msg("OverflowError", "math range error");
+            }
+            PyVal::from_float(r)
+        }
         BuiltinId::MathLog2 => {
             let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
                 return crate::heap::raise_msg("TypeError", "must be real number");
@@ -2151,30 +2170,89 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 PyVal::from_float(x.ln())
             }
         }
-        BuiltinId::MathFloor => {
-            let x = args
-                .first()
-                .and_then(|&v| crate::heap::as_f64(v))
-                .unwrap_or(0.0);
-            crate::heap::make_int(x.floor() as i64)
-        }
-        BuiltinId::MathCeil => {
-            let x = args
-                .first()
-                .and_then(|&v| crate::heap::as_f64(v))
-                .unwrap_or(0.0);
-            crate::heap::make_int(x.ceil() as i64)
-        }
+        BuiltinId::MathFloor => math_floor_ceil(args, false),
+        BuiltinId::MathCeil => math_floor_ceil(args, true),
         BuiltinId::MathPow => {
-            let a = args
-                .first()
-                .and_then(|&v| crate::heap::as_f64(v))
-                .unwrap_or(0.0);
-            let b = args
-                .get(1)
-                .and_then(|&v| crate::heap::as_f64(v))
-                .unwrap_or(0.0);
-            PyVal::from_float(a.powf(b))
+            if args.len() != 2 {
+                return crate::heap::raise_msg("TypeError", "pow expected 2 arguments");
+            }
+            let Some(a) = crate::heap::as_f64(args[0]) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
+            };
+            let Some(b) = crate::heap::as_f64(args[1]) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
+            };
+            if a == 0.0 && b < 0.0 {
+                return crate::heap::raise_msg("ValueError", "math domain error");
+            }
+            if a < 0.0 && a.is_finite() && b.is_finite() && b.fract() != 0.0 {
+                return crate::heap::raise_msg("ValueError", "math domain error");
+            }
+            let r = a.powf(b);
+            if a.is_finite() && b.is_finite() && r.is_infinite() {
+                return crate::heap::raise_msg("OverflowError", "math range error");
+            }
+            PyVal::from_float(r)
+        }
+        BuiltinId::MathHypot => {
+            let mut max_val = 0.0f64;
+            let mut has_inf = false;
+            let mut has_nan = false;
+            let mut coords = Vec::with_capacity(args.len());
+            for &arg in args {
+                let Some(v) = crate::heap::as_f64(arg) else {
+                    return crate::heap::raise_msg("TypeError", "must be real number");
+                };
+                let av = v.abs();
+                if av.is_infinite() {
+                    has_inf = true;
+                } else if av.is_nan() {
+                    has_nan = true;
+                } else if av > max_val {
+                    max_val = av;
+                }
+                coords.push(av);
+            }
+            if has_inf {
+                return PyVal::from_float(f64::INFINITY);
+            }
+            if has_nan {
+                return PyVal::from_float(f64::NAN);
+            }
+            if coords.len() == 2 {
+                return PyVal::from_float(coords[0].hypot(coords[1]));
+            }
+            if max_val == 0.0 {
+                return PyVal::from_float(0.0);
+            }
+            let mut sum = 0.0f64;
+            for c in coords {
+                let sc = c / max_val;
+                sum += sc * sc;
+            }
+            PyVal::from_float(max_val * sum.sqrt())
+        }
+        BuiltinId::MathFma => {
+            if args.len() != 3 {
+                return crate::heap::raise_msg("TypeError", "fma expected 3 arguments");
+            }
+            let Some(x) = crate::heap::as_f64(args[0]) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
+            };
+            let Some(y) = crate::heap::as_f64(args[1]) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
+            };
+            let Some(z) = crate::heap::as_f64(args[2]) else {
+                return crate::heap::raise_msg("TypeError", "must be real number");
+            };
+            let r = x.mul_add(y, z);
+            if r.is_nan() && !x.is_nan() && !y.is_nan() && !z.is_nan() {
+                return crate::heap::raise_msg("ValueError", "invalid operation in fma");
+            }
+            if r.is_infinite() && x.is_finite() && y.is_finite() && z.is_finite() {
+                return crate::heap::raise_msg("OverflowError", "overflow in fma");
+            }
+            PyVal::from_float(r)
         }
         BuiltinId::MathGcd => {
             let mut g = BigInt::zero();
@@ -2447,6 +2525,17 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             };
             object_model::object_new(cls)
         }
+        BuiltinId::ObjectSetAttr => {
+            if args.len() != 3 {
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "object.__setattr__() takes exactly 3 arguments",
+                );
+            }
+            let name = fmt::py_str(args[1]);
+            object_model::object_setattr(args[0], &name, args[2]);
+            PyVal::NONE
+        }
         BuiltinId::TypeNew => {
             if args.len() < 4 {
                 return crate::heap::raise_msg(
@@ -2571,11 +2660,68 @@ fn extract_eval_source(val: PyVal) -> String {
 }
 
 fn math_unary(args: &[PyVal], f: fn(f64) -> f64) -> PyVal {
-    let x = args
-        .first()
-        .and_then(|&v| crate::heap::as_f64(v))
-        .unwrap_or(0.0);
+    let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+        return crate::heap::raise_msg("TypeError", "must be real number");
+    };
     PyVal::from_float(f(x))
+}
+
+fn math_trig(args: &[PyVal], f: fn(f64) -> f64) -> PyVal {
+    let Some(x) = args.first().and_then(|&v| crate::heap::as_f64(v)) else {
+        return crate::heap::raise_msg("TypeError", "must be real number");
+    };
+    if x.is_infinite() {
+        return crate::heap::raise_msg("ValueError", "math domain error");
+    }
+    PyVal::from_float(f(x))
+}
+
+fn math_floor_ceil(args: &[PyVal], is_ceil: bool) -> PyVal {
+    let Some(&v) = args.first() else {
+        return crate::heap::raise_msg("TypeError", "expected 1 argument");
+    };
+    if let Some(i) = v.as_inline_int() {
+        return crate::heap::make_int(i);
+    }
+    if let Some(b) = v.as_bool() {
+        return crate::heap::make_int(i64::from(b));
+    }
+    if let Some(oid) = v.as_obj()
+        && let Some(bi) = crate::arena::with_obj(oid, |o| match o {
+            PyObject::BigInt(n) => Some(n.clone()),
+            _ => None,
+        })
+        .flatten()
+    {
+        return crate::heap::make_bigint(bi);
+    }
+    let Some(x) = crate::heap::as_f64(v) else {
+        return crate::heap::raise_msg("TypeError", "must be real number");
+    };
+    if x.is_nan() {
+        return crate::heap::raise_msg("ValueError", "cannot convert float NaN to integer");
+    }
+    if x.is_infinite() {
+        return crate::heap::raise_msg("OverflowError", "cannot convert float infinity to integer");
+    }
+    let r = if is_ceil { x.ceil() } else { x.floor() };
+    if r.abs() < 9_007_199_254_740_992.0 {
+        return crate::heap::make_int(r as i64);
+    }
+    let bits = r.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 - 52;
+    let mant = (bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52);
+    let mut bi = BigInt::from(mant);
+    if exp >= 0 {
+        bi <<= exp as usize;
+    } else {
+        bi >>= (-exp) as usize;
+    }
+    if neg {
+        bi = -bi;
+    }
+    crate::heap::make_bigint(bi)
 }
 
 fn bigint_gcd(mut a: BigInt, mut b: BigInt) -> BigInt {

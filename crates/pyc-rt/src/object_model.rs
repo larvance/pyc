@@ -657,7 +657,40 @@ pub fn instance_getattribute_default(obj: PyVal, oid: ObjId, cls: PyVal, name: &
     )
 }
 
-/// Complete CPython `object.__setattr__` (with custom `__setattr__`, data descriptors, and `__slots__`).
+/// Returns `true` iff `v` is the built-in `object.__setattr__` descriptor (not a user override).
+#[inline]
+pub fn is_builtin_object_setattr(v: PyVal) -> bool {
+    v.as_obj()
+        .and_then(|aid| {
+            crate::arena::with_obj(aid, |o| {
+                matches!(
+                    o,
+                    PyObject::BuiltinFn(crate::heap::BuiltinId::ObjectSetAttr)
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Built-in `object.__setattr__(obj, name, val)` — bypasses custom `__setattr__` hooks.
+pub fn object_setattr(obj: PyVal, name: &str, val: PyVal) {
+    let Some(oid) = obj.as_obj() else {
+        crate::heap::raise_msg("AttributeError", "cannot set attribute on primitive object");
+        return;
+    };
+    let cls = crate::arena::with_obj(oid, |o| match o {
+        PyObject::Instance(inst) => Some(inst.class),
+        _ => None,
+    })
+    .flatten();
+    if let Some(cls) = cls {
+        instance_setattr_default(obj, oid, cls, name, val);
+    } else {
+        ops::py_setattr(obj, name, val);
+    }
+}
+
+/// Complete CPython attribute assignment (with custom `__setattr__`, data descriptors, and `__slots__`).
 pub fn instance_setattr(obj: PyVal, oid: ObjId, name: &str, val: PyVal) {
     let cls = crate::arena::with_obj(oid, |o| match o {
         PyObject::Instance(inst) => Some(inst.class),
@@ -668,7 +701,7 @@ pub fn instance_setattr(obj: PyVal, oid: ObjId, name: &str, val: PyVal) {
         return;
     };
 
-    // 0. Check custom `__setattr__` hook (guarded against recursion!).
+    // 0. Check custom `__setattr__` hook (guarded against recursion, ignoring `object.__setattr__`).
     let already_in_hook = with_thread(|ts| {
         ts.in_attr_hook
             .iter()
@@ -676,7 +709,9 @@ pub fn instance_setattr(obj: PyVal, oid: ObjId, name: &str, val: PyVal) {
     });
     if !already_in_hook {
         let custom_sa = crate::heap::class_lookup_arena(cls, "__setattr__");
-        if let Some(sa_fn) = custom_sa {
+        if let Some(sa_fn) = custom_sa
+            && !is_builtin_object_setattr(sa_fn)
+        {
             with_thread_mut(|ts| ts.in_attr_hook.push((oid, "__setattr__".to_owned())));
             let name_v = crate::heap::make_str(name);
             let _ = ops::call_value(sa_fn, &[obj, name_v, val], &[]);
@@ -687,6 +722,10 @@ pub fn instance_setattr(obj: PyVal, oid: ObjId, name: &str, val: PyVal) {
         }
     }
 
+    instance_setattr_default(obj, oid, cls, name, val);
+}
+
+fn instance_setattr_default(obj: PyVal, oid: ObjId, cls: PyVal, name: &str, val: PyVal) {
     // 1. Check data descriptor (`property.fset` or custom `__set__`).
     if let Some(cls_attr) = crate::heap::class_lookup_arena(cls, name) {
         enum SetAction {

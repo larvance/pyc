@@ -174,6 +174,11 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
                 IrOp::BufLoadI64(_, _)
                 | IrOp::BufLoadU8(_, _)
                 | IrOp::SeqLen(_)
+                | IrOp::FastLen(_)
+                | IrOp::FastOrd(_)
+                | IrOp::FloatToInt(_)
+                | IrOp::IsInstanceBuiltin(_, _)
+                | IrOp::PicMethodId { .. }
                 | IrOp::UnboxInt(_)
                 | IrOp::IntAdd(_, _)
                 | IrOp::IntSub(_, _)
@@ -273,8 +278,18 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
                     }
                     continue;
                 }
-                // Check monotonic self-counter: `loc = loc +/- small_const` (|step| <= 1_000_000).
-                let is_self_step = def_op_map.get(&val).is_some_and(|op| match op {
+                // Check monotonic self-counter: `loc = loc +/- small_const` (|step| <= 1_000_000),
+                // including 1-hop single-store temp locals created by coroutine/generator fusion.
+                let (step_val, hop_tmp_loc) = match def_op_map.get(&val) {
+                    Some(IrOp::LoadLocal(tmp))
+                        if tmp.0 != loc_id
+                            && loc_stores.get(&tmp.0).is_some_and(|s| s.len() == 1) =>
+                    {
+                        (loc_stores[&tmp.0][0], Some(tmp.0))
+                    }
+                    _ => (val, None),
+                };
+                let is_self_step = def_op_map.get(&step_val).is_some_and(|op| match op {
                     IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub, a, b)
                     | IrOp::DynInplaceBinOp(BinOpKind::Add | BinOpKind::Sub, a, b)
                     | IrOp::IntAdd(a, b)
@@ -300,7 +315,11 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
                     _ => false,
                 });
                 if is_self_step {
-                    inc_vals.push(val);
+                    inc_vals.push(step_val);
+                    if let Some(tloc) = hop_tmp_loc {
+                        inc_vals.push(val);
+                        safe_i64_locals.insert(tloc);
+                    }
                 } else {
                     all_safe = false;
                     break;
@@ -1192,6 +1211,10 @@ fn op_may_raise(
         | IrOp::FloatMul(_, _)
         | IrOp::FloatNeg(_)
         | IrOp::FloatSqrt(_)
+        | IrOp::FloatToInt(_)
+        | IrOp::FloatUnaryMath(_, _)
+        | IrOp::FloatBinaryMath(_, _, _)
+        | IrOp::FloatFma(_, _, _)
         | IrOp::FloatCmp(_, _, _)
         | IrOp::BoolNot(_)
         | IrOp::DynTruthy(_)
@@ -1208,8 +1231,16 @@ fn op_may_raise(
         | IrOp::MakeSet(_)
         | IrOp::MakeDict(_)
         | IrOp::ListAppend(_, _)
+        | IrOp::TryListAppend(_, _)
         | IrOp::MakeSlice(_, _, _)
         | IrOp::SeqLen(_)
+        | IrOp::FastLen(_)
+        | IrOp::FastOrd(_)
+        | IrOp::FastChr(_)
+        | IrOp::IsInstanceBuiltin(_, _)
+        | IrOp::PicMethodId { .. }
+        | IrOp::PicPreload(_)
+        | IrOp::ListIterNext(_, _)
         | IrOp::IsSequence(_)
         | IrOp::IsMapping(_)
         | IrOp::IsStopIter(_)
@@ -1273,6 +1304,7 @@ fn op_may_raise(
         | IrOp::CallDirect { .. }
         | IrOp::CallNative { .. }
         | IrOp::CallDyn { .. }
+        | IrOp::CallMethod { .. }
         | IrOp::CallDynEx { .. }
         | IrOp::ListExtend(_, _)
         | IrOp::SetAdd(_, _)

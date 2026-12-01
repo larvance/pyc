@@ -468,6 +468,11 @@ fn infer_op(
         | IrOp::IntNeg(_)
         | IrOp::IntInvert(_)
         | IrOp::SeqLen(_)
+        | IrOp::FastLen(_)
+        | IrOp::FastOrd(_)
+        | IrOp::IsInstanceBuiltin(_, _)
+        | IrOp::PicMethodId { .. }
+        | IrOp::FloatToInt(_)
         | IrOp::GenGetState(_)
         | IrOp::SumInit => LatticeType::Int64,
 
@@ -479,7 +484,10 @@ fn infer_op(
         | IrOp::FloatMul(_, _)
         | IrOp::FloatDiv(_, _)
         | IrOp::FloatNeg(_)
-        | IrOp::FloatSqrt(_) => LatticeType::Float64,
+        | IrOp::FloatSqrt(_)
+        | IrOp::FloatUnaryMath(_, _)
+        | IrOp::FloatBinaryMath(_, _, _)
+        | IrOp::FloatFma(_, _, _) => LatticeType::Float64,
 
         IrOp::ConstBool(_)
         | IrOp::UnboxBool(_)
@@ -497,6 +505,7 @@ fn infer_op(
         | IrOp::IsInt(_)
         | IrOp::IsFloat(_)
         | IrOp::IsBool(_)
+        | IrOp::TryListAppend(_, _)
         | IrOp::ValEqBits(_, _)
         | IrOp::ExcMatches(_, _) => LatticeType::Bool,
 

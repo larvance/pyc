@@ -10,10 +10,10 @@ use crate::arena::{self, lock_mutex, read_rw, write_rw};
 use crate::dict_storage::OrderedAttrMap;
 use crate::fmt;
 use crate::heap::{
-    NativeFnWrapper, NativePayload, PyException, PyFrame, PyObject, PyTraceback, TracebackFrame,
-    TracebackFrameSnapshot, alloc, dec_ref, dec_ref_many, frame_enter, frame_exit, inc_ref,
-    make_dict_empty, make_int, make_str, raise_msg, store_local_rc, with_rt, with_thread,
-    with_thread_mut,
+    NativeFnWrapper, NativePayload, PyException, PyFrame, PyObject, PyTraceback, TB_NAME_MODULE,
+    TbName, TracebackFrame, TracebackFrameSnapshot, alloc, dec_ref, dec_ref_many, frame_enter,
+    frame_exit, inc_ref, make_dict_empty, make_int, make_str, raise_msg, store_local_rc, with_rt,
+    with_thread, with_thread_mut,
 };
 use crate::ops;
 use crate::val::{ObjId, PyVal};
@@ -352,8 +352,8 @@ pub fn materialize_frame_at(depth: usize) -> Option<PyVal> {
                 return Some((Some(cached), None));
             }
             let snap = TracebackFrameSnapshot {
-                file: Arc::clone(&f.file),
-                func: Arc::clone(&f.func),
+                file: f.file.to_arc(),
+                func: f.func.to_arc(),
                 first_line: f.first_line,
                 line: f.line,
                 lasti: f.lasti,
@@ -915,14 +915,11 @@ fn dispatch_monitoring_event(event_bit: u32, code: PyVal, offset: i32, extra_arg
 /// Pushes a shadow-stack frame at function/module entry and fires `'call'` / `PY_START`
 /// hooks when [`TRACE_ACTIVE`] is set.
 #[inline]
-pub fn on_tb_push(file: Arc<str>, func: Arc<str>, first_line: u32, argcount: u32) {
-    let is_module = func.as_ref() == "<module>";
-    let cur_globals = with_thread(|ts| ts.globals_stack.last().copied().flatten());
-    if let Some(g) = cur_globals {
-        arena::inc_ref_val(g);
-    }
+pub fn on_tb_push(file: TbName, func: TbName, first_line: u32, argcount: u32) {
+    let is_module = func == TB_NAME_MODULE;
     let fl = first_line.max(1);
-    with_thread_mut(|ts| {
+    let cur_globals = with_thread_mut(|ts| {
+        let cur_globals = ts.globals_stack.last().copied().flatten();
         let fid = ts.next_frame_id;
         ts.next_frame_id = fid.wrapping_add(1).max(1);
         ts.tb_stack.push(TracebackFrame {
@@ -941,7 +938,11 @@ pub fn on_tb_push(file: Arc<str>, func: Arc<str>, first_line: u32, argcount: u32
             frame_id: fid,
             frame_obj: None,
         });
+        cur_globals
     });
+    if let Some(g) = cur_globals {
+        arena::inc_ref_val(g);
+    }
 
     if !TRACE_ACTIVE.load(Ordering::Relaxed) {
         return;
@@ -955,14 +956,10 @@ fn on_tb_push_slow() {
         if ts.in_trace_hook {
             return (true, None, None, None);
         }
-        let info = ts.tb_stack.last().map(|f| {
-            (
-                Arc::clone(&f.file),
-                Arc::clone(&f.func),
-                f.first_line,
-                f.argcount,
-            )
-        });
+        let info = ts
+            .tb_stack
+            .last()
+            .map(|f| (f.file.to_arc(), f.func.to_arc(), f.first_line, f.argcount));
         (false, ts.trace_fn, ts.profile_fn, info)
     });
     if in_hook {
@@ -1042,8 +1039,8 @@ fn on_tb_set_line_slow(line: u32) {
         }
         ts.tb_stack.last().map(|f| {
             (
-                Arc::clone(&f.file),
-                Arc::clone(&f.func),
+                f.file.to_arc(),
+                f.func.to_arc(),
                 f.first_line,
                 f.argcount,
                 f.local_trace,
@@ -1086,60 +1083,97 @@ fn on_tb_set_line_slow(line: u32) {
 /// `PY_RETURN` / `PY_UNWIND` hooks when [`TRACE_ACTIVE`] is set.
 #[inline]
 pub fn on_tb_pop_ret(ret_val: PyVal) {
+    if !TRACE_ACTIVE.load(Ordering::Relaxed) {
+        let slow_frame = with_thread_mut(|ts| {
+            if ts.pending_exc.is_some() {
+                return Err(ts.pending_exc);
+            }
+            if let Some(frame) = ts.tb_stack.pop() {
+                if frame.frame_obj.is_none()
+                    && frame.globals.is_none()
+                    && frame.local_trace.is_none()
+                    && frame.locals.is_empty()
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(frame));
+            }
+            Ok(None)
+        });
+        match slow_frame {
+            Ok(None) => return,
+            Ok(Some(frame)) => {
+                cleanup_popped_frame(frame);
+                return;
+            }
+            Err(Some(exc)) => {
+                attach_unwinding_frame(exc);
+                if let Some(frame) = with_thread_mut(|ts| ts.tb_stack.pop()) {
+                    cleanup_popped_frame(frame);
+                }
+                return;
+            }
+            Err(None) => {}
+        }
+    }
     if let Some(exc) = with_thread(|ts| ts.pending_exc) {
         attach_unwinding_frame(exc);
     }
     if TRACE_ACTIVE.load(Ordering::Relaxed) {
         on_tb_pop_slow(ret_val);
     }
-    let popped = with_thread_mut(|ts| ts.tb_stack.pop());
-    if let Some(frame) = popped {
-        let mut to_dec: Vec<ObjId> = Vec::new();
-        if let Some(fv) = frame.frame_obj {
-            let final_locals = if !frame.is_module && !frame.locals.is_empty() {
-                let g = resolve_frame_globals(frame.globals);
-                let loc = materialize_locals_dict(false, g, &frame.locals);
-                inc_ref(loc);
-                Some(loc)
-            } else {
-                None
-            };
-            if let Some(fid) = fv.as_obj() {
-                arena::with_obj_mut(fid, |o| {
-                    if let PyObject::Frame(fr) = o {
-                        fr.lineno = i64::from(frame.line.max(1));
-                        fr.lasti = i64::from(frame.lasti);
-                        fr.frame_id = 0;
-                        fr.live_depth = None;
-                        if let Some(loc) = final_locals {
-                            let old = std::mem::replace(&mut fr.locals, loc);
-                            if let Some(oid) = old.as_obj() {
-                                to_dec.push(oid);
-                            }
+    if let Some(frame) = with_thread_mut(|ts| ts.tb_stack.pop()) {
+        cleanup_popped_frame(frame);
+    }
+}
+
+#[cold]
+fn cleanup_popped_frame(frame: TracebackFrame) {
+    let mut to_dec: Vec<ObjId> = Vec::new();
+    if let Some(fv) = frame.frame_obj {
+        let final_locals = if !frame.is_module && !frame.locals.is_empty() {
+            let g = resolve_frame_globals(frame.globals);
+            let loc = materialize_locals_dict(false, g, &frame.locals);
+            inc_ref(loc);
+            Some(loc)
+        } else {
+            None
+        };
+        if let Some(fid) = fv.as_obj() {
+            arena::with_obj_mut(fid, |o| {
+                if let PyObject::Frame(fr) = o {
+                    fr.lineno = i64::from(frame.line.max(1));
+                    fr.lasti = i64::from(frame.lasti);
+                    fr.frame_id = 0;
+                    fr.live_depth = None;
+                    if let Some(loc) = final_locals {
+                        let old = std::mem::replace(&mut fr.locals, loc);
+                        if let Some(oid) = old.as_obj() {
+                            to_dec.push(oid);
                         }
                     }
-                });
-                to_dec.push(fid);
-            } else if let Some(loc) = final_locals
-                && let Some(lid) = loc.as_obj()
-            {
-                to_dec.push(lid);
-            }
+                }
+            });
+            to_dec.push(fid);
+        } else if let Some(loc) = final_locals
+            && let Some(lid) = loc.as_obj()
+        {
+            to_dec.push(lid);
         }
-        if let Some(gid) = frame.globals.and_then(PyVal::as_obj) {
-            to_dec.push(gid);
+    }
+    if let Some(gid) = frame.globals.and_then(PyVal::as_obj) {
+        to_dec.push(gid);
+    }
+    if let Some(ltid) = frame.local_trace.and_then(PyVal::as_obj) {
+        to_dec.push(ltid);
+    }
+    for (_, lv) in frame.locals {
+        if let Some(lid) = lv.as_obj() {
+            to_dec.push(lid);
         }
-        if let Some(ltid) = frame.local_trace.and_then(PyVal::as_obj) {
-            to_dec.push(ltid);
-        }
-        for (_, lv) in frame.locals {
-            if let Some(lid) = lv.as_obj() {
-                to_dec.push(lid);
-            }
-        }
-        if !to_dec.is_empty() {
-            dec_ref_many(to_dec);
-        }
+    }
+    if !to_dec.is_empty() {
+        dec_ref_many(to_dec);
     }
 }
 
@@ -1152,8 +1186,8 @@ fn on_tb_pop_slow(ret_val: PyVal) {
         let exc = ts.pending_exc;
         ts.tb_stack.last().map(|f| {
             (
-                Arc::clone(&f.file),
-                Arc::clone(&f.func),
+                f.file.to_arc(),
+                f.func.to_arc(),
                 f.first_line,
                 f.lasti,
                 f.argcount,
@@ -1231,8 +1265,8 @@ fn on_raise_event_slow(exc_val: PyVal) {
         }
         ts.tb_stack.last().map(|f| {
             (
-                Arc::clone(&f.file),
-                Arc::clone(&f.func),
+                f.file.to_arc(),
+                f.func.to_arc(),
                 f.first_line,
                 f.lasti,
                 f.argcount,
@@ -1289,8 +1323,8 @@ fn on_call_event_slow(callee: PyVal, args: &[PyVal]) {
         }
         ts.tb_stack.last().map(|f| {
             (
-                Arc::clone(&f.file),
-                Arc::clone(&f.func),
+                f.file.to_arc(),
+                f.func.to_arc(),
                 f.first_line,
                 f.lasti,
                 f.argcount,

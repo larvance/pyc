@@ -1688,6 +1688,34 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
     let Some(oid) = obj.as_obj() else {
         return crate::heap::raise_msg("TypeError", "object is not subscriptable");
     };
+    if let Some(i) = key.as_inline_int()
+        && let Some(Some(hit)) = crate::arena::with_obj_fast(oid, |o| match o {
+            PyObject::List(v) => {
+                let len = v.len() as i64;
+                let idx = if i < 0 { len + i } else { i };
+                if idx >= 0 && idx < len {
+                    v.get_raw(idx as usize)
+                } else {
+                    None
+                }
+            }
+            PyObject::Tuple(v) => {
+                let len = v.len() as i64;
+                let idx = if i < 0 { len + i } else { i };
+                if idx >= 0 && idx < len {
+                    v.get(idx as usize).copied().map(Ok)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+    {
+        return match hit {
+            Ok(v) => v,
+            Err(n) => crate::heap::make_int(n),
+        };
+    }
     let slice_spec = key.as_obj().and_then(|kid| {
         crate::arena::with_obj(kid, |o| match o {
             PyObject::Slice { start, stop, step } => Some((*start, *stop, *step)),
@@ -2525,161 +2553,21 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
         Custom(PyVal),
     }
 
-    // Phase 24: every branch below touches ONLY the iterator's own critical section and (read-only,
-    // never nested) its source container, so independent `for` loops scale across CPU cores.
-    let live_iter = crate::arena::with_obj(iid, |o| match o {
-        PyObject::Iterator(PyIter::DictIter {
-            dict_id,
-            next_idx,
-            kind,
-            expected_size_version,
-            reverse,
-        }) => Some((
-            true,
-            *dict_id,
-            *next_idx,
-            *kind,
-            *expected_size_version,
-            *reverse,
-        )),
-        PyObject::Iterator(PyIter::SetIter {
-            set_id,
-            next_idx,
-            expected_size_version,
-        }) => Some((
-            false,
-            *set_id,
-            *next_idx,
-            DictViewKind::Keys,
-            *expected_size_version,
-            false,
-        )),
-        _ => None,
-    })
-    .flatten();
-    if let Some((is_dict, target_id, mut idx, kind, expected_sv, reverse)) = live_iter {
-        let set_next_idx = |new_idx: usize| {
-            let _ = crate::arena::with_obj_mut(iid, |o| match o {
-                PyObject::Iterator(PyIter::DictIter { next_idx, .. })
-                | PyObject::Iterator(PyIter::SetIter { next_idx, .. }) => *next_idx = new_idx,
-                _ => {}
-            });
-        };
-        if is_dict {
-            enum DictStep {
-                SizeChanged,
-                Item(PyVal, PyVal, usize),
-                Done(usize),
-            }
-            let res = crate::arena::with_obj(target_id, |o| match o {
-                PyObject::Dict(d) => {
-                    if d.size_version != expected_sv {
-                        DictStep::SizeChanged
-                    } else if !reverse {
-                        let mut found = None;
-                        while idx < d.entries.len() {
-                            let e = &d.entries[idx];
-                            idx += 1;
-                            if let Some(k) = e.key {
-                                found = Some((k, e.val));
-                                break;
-                            }
-                        }
-                        match found {
-                            Some((k, v)) => DictStep::Item(k, v, idx),
-                            None => DictStep::Done(idx),
-                        }
-                    } else {
-                        let mut found = None;
-                        while idx > 0 {
-                            idx -= 1;
-                            if let Some(e) = d.entries.get(idx)
-                                && let Some(k) = e.key
-                            {
-                                found = Some((k, e.val));
-                                break;
-                            }
-                        }
-                        match found {
-                            Some((k, v)) => DictStep::Item(k, v, idx),
-                            None => DictStep::Done(idx),
-                        }
-                    }
-                }
-                _ => DictStep::Done(idx),
-            })
-            .unwrap_or(DictStep::Done(idx));
-            return match res {
-                DictStep::SizeChanged => crate::heap::raise_msg(
-                    "RuntimeError",
-                    "dictionary changed size during iteration",
-                ),
-                DictStep::Done(new_idx) => {
-                    set_next_idx(new_idx);
-                    PyVal::STOP_ITER
-                }
-                DictStep::Item(k, v, new_idx) => {
-                    set_next_idx(new_idx);
-                    match kind {
-                        DictViewKind::Keys => k,
-                        DictViewKind::Values => v,
-                        DictViewKind::Items => crate::heap::alloc(PyObject::Tuple(vec![k, v])),
-                    }
-                }
-            };
-        }
-        enum SetStep {
-            SizeChanged,
-            Item(PyVal, usize),
-            Done(usize),
-        }
-        let res = crate::arena::with_obj(target_id, |o| match o {
-            PyObject::Set(s) => {
-                if s.size_version != expected_sv {
-                    SetStep::SizeChanged
-                } else {
-                    let mut found = None;
-                    while idx < s.entries.len() {
-                        let e = &s.entries[idx];
-                        idx += 1;
-                        if let Some(k) = e.key {
-                            found = Some(k);
-                            break;
-                        }
-                    }
-                    match found {
-                        Some(k) => SetStep::Item(k, idx),
-                        None => SetStep::Done(idx),
-                    }
-                }
-            }
-            _ => SetStep::Done(idx),
-        })
-        .unwrap_or(SetStep::Done(idx));
-        return match res {
-            SetStep::SizeChanged => {
-                crate::heap::raise_msg("RuntimeError", "Set changed size during iteration")
-            }
-            SetStep::Done(new_idx) => {
-                set_next_idx(new_idx);
-                PyVal::STOP_ITER
-            }
-            SetStep::Item(k, new_idx) => {
-                set_next_idx(new_idx);
-                k
-            }
-        };
-    }
-
+    // Phase 24 & 29: single zero-Arc critical section on the iterator object; DictIter/SetIter
+    // and ListRef read their target container outside the iterator lock (zero nested locks!).
     enum NextStepRaw {
         Step(NextStep),
         ListAt(ObjId, usize),
         Int(i64),
+        LiveDictSet(bool, ObjId, usize, DictViewKind, u64, bool),
         NotIter,
     }
-    let raw = crate::arena::with_obj_mut(iid, |o| match o {
-        PyObject::Generator(g) if g.kind == PyGenKind::Generator => {
-            NextStepRaw::Step(NextStep::Generator)
+    let raw = crate::arena::with_obj_mut_fast(iid, |o| match o {
+        PyObject::Iterator(PyIter::ListRef { list_id, pos }) => {
+            let lid = *list_id;
+            let cur = *pos;
+            *pos += 1;
+            NextStepRaw::ListAt(lid, cur)
         }
         PyObject::Iterator(PyIter::Seq { items, pos }) => {
             if *pos < items.len() {
@@ -2689,12 +2577,6 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
             } else {
                 NextStepRaw::Step(NextStep::Ready(PyVal::STOP_ITER))
             }
-        }
-        PyObject::Iterator(PyIter::ListRef { list_id, pos }) => {
-            let lid = *list_id;
-            let cur = *pos;
-            *pos += 1;
-            NextStepRaw::ListAt(lid, cur)
         }
         PyObject::Iterator(PyIter::Range { cur, stop, step }) => {
             let c = *cur;
@@ -2706,6 +2588,35 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
                 NextStepRaw::Int(c)
             }
         }
+        PyObject::Generator(g) if g.kind == PyGenKind::Generator => {
+            NextStepRaw::Step(NextStep::Generator)
+        }
+        PyObject::Iterator(PyIter::DictIter {
+            dict_id,
+            next_idx,
+            kind,
+            expected_size_version,
+            reverse,
+        }) => NextStepRaw::LiveDictSet(
+            true,
+            *dict_id,
+            *next_idx,
+            *kind,
+            *expected_size_version,
+            *reverse,
+        ),
+        PyObject::Iterator(PyIter::SetIter {
+            set_id,
+            next_idx,
+            expected_size_version,
+        }) => NextStepRaw::LiveDictSet(
+            false,
+            *set_id,
+            *next_idx,
+            DictViewKind::Keys,
+            *expected_size_version,
+            false,
+        ),
         PyObject::Iterator(PyIter::Enumerate { inner, count }) => {
             let r = NextStep::Enumerate {
                 inner: *inner,
@@ -2733,15 +2644,137 @@ pub fn py_iter_next(it: PyVal) -> PyVal {
     })
     .unwrap_or(NextStepRaw::NotIter);
     let step = match raw {
-        NextStepRaw::Step(s) => s,
         NextStepRaw::ListAt(lid, cur) => {
-            NextStep::Ready(crate::heap::list_get(lid, cur).unwrap_or(PyVal::STOP_ITER))
+            let item = crate::arena::with_obj_fast(lid, |o| match o {
+                PyObject::List(l) => l.get_raw(cur),
+                _ => None,
+            })
+            .flatten();
+            return match item {
+                Some(Ok(v)) => v,
+                Some(Err(n)) => crate::heap::make_int(n),
+                None => PyVal::STOP_ITER,
+            };
         }
-        NextStepRaw::Int(c) => NextStep::Ready(crate::heap::make_int(c)),
-        NextStepRaw::NotIter => NextStep::Ready(crate::heap::raise_msg(
-            "TypeError",
-            "object is not an iterator",
-        )),
+        NextStepRaw::Step(NextStep::Ready(v)) => return v,
+        NextStepRaw::Step(s) => s,
+        NextStepRaw::Int(c) => return crate::heap::make_int(c),
+        NextStepRaw::LiveDictSet(is_dict, target_id, mut idx, kind, expected_sv, reverse) => {
+            let set_next_idx = |new_idx: usize| {
+                let _ = crate::arena::with_obj_mut_fast(iid, |o| match o {
+                    PyObject::Iterator(PyIter::DictIter { next_idx, .. })
+                    | PyObject::Iterator(PyIter::SetIter { next_idx, .. }) => *next_idx = new_idx,
+                    _ => {}
+                });
+            };
+            if is_dict {
+                enum DictStep {
+                    SizeChanged,
+                    Item(PyVal, PyVal, usize),
+                    Done(usize),
+                }
+                let res = crate::arena::with_obj_fast(target_id, |o| match o {
+                    PyObject::Dict(d) => {
+                        if d.size_version != expected_sv {
+                            DictStep::SizeChanged
+                        } else if !reverse {
+                            let mut found = None;
+                            while idx < d.entries.len() {
+                                let e = &d.entries[idx];
+                                idx += 1;
+                                if let Some(k) = e.key {
+                                    found = Some((k, e.val));
+                                    break;
+                                }
+                            }
+                            match found {
+                                Some((k, v)) => DictStep::Item(k, v, idx),
+                                None => DictStep::Done(idx),
+                            }
+                        } else {
+                            let mut found = None;
+                            while idx > 0 {
+                                idx -= 1;
+                                if let Some(e) = d.entries.get(idx)
+                                    && let Some(k) = e.key
+                                {
+                                    found = Some((k, e.val));
+                                    break;
+                                }
+                            }
+                            match found {
+                                Some((k, v)) => DictStep::Item(k, v, idx),
+                                None => DictStep::Done(idx),
+                            }
+                        }
+                    }
+                    _ => DictStep::Done(idx),
+                })
+                .unwrap_or(DictStep::Done(idx));
+                return match res {
+                    DictStep::SizeChanged => crate::heap::raise_msg(
+                        "RuntimeError",
+                        "dictionary changed size during iteration",
+                    ),
+                    DictStep::Done(new_idx) => {
+                        set_next_idx(new_idx);
+                        PyVal::STOP_ITER
+                    }
+                    DictStep::Item(k, v, new_idx) => {
+                        set_next_idx(new_idx);
+                        match kind {
+                            DictViewKind::Keys => k,
+                            DictViewKind::Values => v,
+                            DictViewKind::Items => crate::heap::alloc(PyObject::Tuple(vec![k, v])),
+                        }
+                    }
+                };
+            }
+            enum SetStep {
+                SizeChanged,
+                Item(PyVal, usize),
+                Done(usize),
+            }
+            let res = crate::arena::with_obj_fast(target_id, |o| match o {
+                PyObject::Set(s) => {
+                    if s.size_version != expected_sv {
+                        SetStep::SizeChanged
+                    } else {
+                        let mut found = None;
+                        while idx < s.entries.len() {
+                            let e = &s.entries[idx];
+                            idx += 1;
+                            if let Some(k) = e.key {
+                                found = Some(k);
+                                break;
+                            }
+                        }
+                        match found {
+                            Some(k) => SetStep::Item(k, idx),
+                            None => SetStep::Done(idx),
+                        }
+                    }
+                }
+                _ => SetStep::Done(idx),
+            })
+            .unwrap_or(SetStep::Done(idx));
+            return match res {
+                SetStep::SizeChanged => {
+                    crate::heap::raise_msg("RuntimeError", "Set changed size during iteration")
+                }
+                SetStep::Done(new_idx) => {
+                    set_next_idx(new_idx);
+                    PyVal::STOP_ITER
+                }
+                SetStep::Item(k, new_idx) => {
+                    set_next_idx(new_idx);
+                    k
+                }
+            };
+        }
+        NextStepRaw::NotIter => {
+            return crate::heap::raise_msg("TypeError", "object is not an iterator");
+        }
     };
 
     match step {

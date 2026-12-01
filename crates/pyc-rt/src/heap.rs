@@ -79,6 +79,8 @@ pub enum BuiltinId {
     MathLog10,
     MathExp,
     MathPow,
+    MathHypot,
+    MathFma,
     MathGcd,
     MathFactorial,
     MathIsNan,
@@ -115,6 +117,7 @@ pub enum BuiltinId {
     Dir,
     Format,
     ObjectNew,
+    ObjectSetAttr,
     TypeNew,
     TypeCall,
     // Asyncio & ContextVars builtins (Phase 8)
@@ -2012,12 +2015,77 @@ pub fn get_type_epoch() -> u64 {
     TYPE_EPOCH.load(Ordering::Acquire)
 }
 
+/// Compact `Copy` handle for interned traceback filename / function-name strings
+/// (zero `Arc::clone` / `Arc::drop` on hot Python function entry/exit!).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct TbName(pub u32);
+
+/// Reserved [`TbName`] ID for `"<module>"`.
+pub const TB_NAME_MODULE: TbName = TbName(0);
+
+struct TbNameTable {
+    names: Vec<Arc<str>>,
+    by_str: FxHashMap<Arc<str>, TbName>,
+}
+
+impl TbNameTable {
+    fn new() -> Self {
+        let mod_name: Arc<str> = Arc::from("<module>");
+        let mut by_str = FxHashMap::default();
+        by_str.insert(Arc::clone(&mod_name), TB_NAME_MODULE);
+        Self {
+            names: vec![mod_name],
+            by_str,
+        }
+    }
+}
+
+static TB_NAME_TABLE: OnceLock<RwLock<TbNameTable>> = OnceLock::new();
+
+fn tb_name_table() -> &'static RwLock<TbNameTable> {
+    TB_NAME_TABLE.get_or_init(|| RwLock::new(TbNameTable::new()))
+}
+
+/// Interns `text` into the process-wide [`TbName`] table (called once per cold code site).
+pub fn intern_tb_name(text: &str) -> TbName {
+    if text == "<module>" {
+        return TB_NAME_MODULE;
+    }
+    {
+        let guard = crate::arena::read_rw(tb_name_table());
+        if let Some(&id) = guard.by_str.get(text) {
+            return id;
+        }
+    }
+    let mut guard = crate::arena::write_rw(tb_name_table());
+    if let Some(&id) = guard.by_str.get(text) {
+        return id;
+    }
+    let id = TbName(u32::try_from(guard.names.len()).unwrap_or(0));
+    let arc: Arc<str> = Arc::from(text);
+    guard.names.push(Arc::clone(&arc));
+    guard.by_str.insert(arc, id);
+    id
+}
+
+impl TbName {
+    /// Resolves this interned name back to an `Arc<str>` (cold path: exceptions, tracing, `sys._getframe`).
+    pub fn to_arc(self) -> Arc<str> {
+        let guard = crate::arena::read_rw(tb_name_table());
+        guard
+            .names
+            .get(self.0 as usize)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from("<unknown>"))
+    }
+}
+
 /// Shadow-stack frame entry for CPython-exact multi-frame tracebacks, lazy `Frame`
 /// materialization, `f_locals`, `sys.settrace`, and PEP 669 `sys.monitoring`.
 #[derive(Clone, Debug)]
 pub struct TracebackFrame {
-    pub file: std::sync::Arc<str>,
-    pub func: std::sync::Arc<str>,
+    pub file: TbName,
+    pub func: TbName,
     pub first_line: u32,
     pub line: u32,
     pub last_traced_line: u32,
@@ -2044,8 +2112,8 @@ impl TracebackFrame {
             crate::arena::inc_ref_val(v);
         }
         TracebackFrameSnapshot {
-            file: Arc::clone(&self.file),
-            func: Arc::clone(&self.func),
+            file: self.file.to_arc(),
+            func: self.func.to_arc(),
             first_line: self.first_line,
             line: self.line,
             lasti: self.lasti,
@@ -2082,7 +2150,9 @@ pub struct ThreadLocalState {
     /// (for `sys.exc_info()`, `sys.exception()`, bare `raise`, and implicit `__context__`).
     pub handled_exc_stack: Vec<PyVal>,
     pub env_stack: Vec<Vec<PyVal>>,
-    pub temp_frames: Vec<Vec<ObjId>>,
+    /// Flat per-thread temporary-root stack + per-frame start marks (zero `Vec::new()` per call!).
+    pub temp_pool: Vec<ObjId>,
+    pub temp_marks: Vec<usize>,
     /// Active Python call frames: `(defining_class, first_positional_arg)` for 0-arg `super()` & `__class__`.
     pub call_stack: Vec<(Option<PyVal>, Option<PyVal>)>,
     /// Recursion guard for custom `__getattribute__` / `__setattr__` / `__delattr__`.
@@ -2120,15 +2190,16 @@ impl ThreadLocalState {
             pending_exc: None,
             handled_exc_stack: Vec::new(),
             env_stack: Vec::new(),
-            temp_frames: Vec::new(),
-            call_stack: Vec::new(),
+            temp_pool: Vec::with_capacity(64),
+            temp_marks: Vec::with_capacity(32),
+            call_stack: Vec::with_capacity(32),
             in_attr_hook: Vec::new(),
             last_stop_value: PyVal::NONE,
             context_vars: Vec::new(),
             event_loop_tasks: Vec::new(),
             globals_stack: Vec::new(),
             deopt_requested: false,
-            tb_stack: Vec::new(),
+            tb_stack: Vec::with_capacity(32),
             captured_tb: Vec::new(),
             sum_accs: Vec::new(),
             trace_fn: None,
@@ -2209,9 +2280,7 @@ pub fn snapshot_current_thread_roots() -> Vec<ObjId> {
                 }
             }
         }
-        for frame in &ts.temp_frames {
-            roots.extend_from_slice(frame);
-        }
+        roots.extend_from_slice(&ts.temp_pool);
         for &(c, s) in &ts.call_stack {
             if let Some(id) = c.and_then(PyVal::as_obj) {
                 roots.push(id);
@@ -2247,7 +2316,7 @@ pub fn set_thread_exc(exc: Option<PyVal>) {
 
 #[inline]
 pub fn has_active_temp_frame() -> bool {
-    with_thread(|ts| !ts.temp_frames.is_empty())
+    with_thread(|ts| !ts.temp_marks.is_empty())
 }
 
 #[inline]
@@ -2258,8 +2327,8 @@ pub fn record_temp_alloc(id: ObjId) {
 #[inline]
 pub fn push_temp_root(id: ObjId) {
     with_thread_mut(|ts| {
-        if let Some(frame) = ts.temp_frames.last_mut() {
-            frame.push(id);
+        if !ts.temp_marks.is_empty() {
+            ts.temp_pool.push(id);
         }
     });
 }
@@ -2288,10 +2357,14 @@ pub fn inc_ref(val: PyVal) {
 
 /// Decrements the reference count of `val`, invoking any `__del__` finalizers safely outside
 /// locks and recycling freed slots into their home shard's `free_list` / `delayed_free`.
+#[inline]
 pub fn dec_ref(val: PyVal) {
     let Some(id) = val.as_obj() else {
         return;
     };
+    if crate::arena::dec_ref_try_nonzero(id, current_tid()) {
+        return;
+    }
     dec_ref_many([id]);
 }
 
@@ -2324,25 +2397,34 @@ pub fn run_finalizers(finalizers: Vec<(PyVal, PyVal)>) {
     });
 }
 
-/// Enters a new frame-scoped temporary root pool.
+/// Enters a new frame-scoped temporary root pool (flat mark push: zero heap allocation!).
 #[inline]
 pub fn frame_enter() {
-    with_thread_mut(|ts| ts.temp_frames.push(Vec::new()));
+    with_thread_mut(|ts| {
+        let mark = ts.temp_pool.len();
+        ts.temp_marks.push(mark);
+    });
 }
 
 /// Exits the active frame-scoped temp pool, transferring the caller's already-pinned
 /// `ret_val` (+1 ref) into the parent frame's pool and releasing all temporaries allocated
 /// during the exiting frame.
+#[inline]
 pub fn frame_exit(ret_val: PyVal) {
-    if let Some(ret_id) = ret_val.as_obj() {
-        with_thread_mut(|ts| {
-            if ts.temp_frames.len() >= 2 {
-                let caller_idx = ts.temp_frames.len() - 2;
-                ts.temp_frames[caller_idx].push(ret_id);
-            }
-        });
-    }
-    let popped = with_thread_mut(|ts| ts.temp_frames.pop()).unwrap_or_default();
+    let popped = with_thread_mut(|ts| {
+        let mark = ts.temp_marks.pop().unwrap_or(0);
+        let drained = if ts.temp_pool.len() > mark {
+            ts.temp_pool.split_off(mark)
+        } else {
+            Vec::new()
+        };
+        if let Some(ret_id) = ret_val.as_obj()
+            && !ts.temp_marks.is_empty()
+        {
+            ts.temp_pool.push(ret_id);
+        }
+        drained
+    });
     if !popped.is_empty() {
         dec_ref_many(popped);
     }
@@ -2351,14 +2433,17 @@ pub fn frame_exit(ret_val: PyVal) {
 
 /// Drains temporary roots accumulated in the current frame (safe at statement boundaries
 /// and loop back-edges where zero `Dyn` SSA register values are live).
+#[inline]
 pub fn drain_current_temp_frame() {
     crate::arena::safepoint_poll();
     let drained = with_thread_mut(|ts| {
-        ts.temp_frames
-            .last_mut()
-            .filter(|f| !f.is_empty())
-            .map(std::mem::take)
-            .unwrap_or_default()
+        if let Some(&mark) = ts.temp_marks.last()
+            && ts.temp_pool.len() > mark
+        {
+            ts.temp_pool.split_off(mark)
+        } else {
+            Vec::new()
+        }
     });
     if !drained.is_empty() {
         dec_ref_many(drained);
@@ -2402,7 +2487,8 @@ pub fn reset_runtime() {
         ts.pending_exc = None;
         ts.handled_exc_stack.clear();
         ts.env_stack.clear();
-        ts.temp_frames.clear();
+        ts.temp_pool.clear();
+        ts.temp_marks.clear();
         ts.call_stack.clear();
         ts.in_attr_hook.clear();
         ts.last_stop_value = PyVal::NONE;

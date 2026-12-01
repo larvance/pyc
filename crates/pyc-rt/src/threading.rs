@@ -99,6 +99,7 @@ pub fn thread_start(recv_id: ObjId) -> PyVal {
     }
     st.alive.store(true, Ordering::SeqCst);
 
+    crate::arena::mark_multi_threaded();
     let st_clone = Arc::clone(&st);
     let handle = std::thread::spawn(move || {
         let _thread_guard = PythonThreadGuard::enter();
