@@ -542,6 +542,9 @@ struct RuntimeSymbols {
     get_exc: ClifFuncId,
     clear_exc: ClifFuncId,
     raise: ClifFuncId,
+    raise_from: ClifFuncId,
+    push_handled_exc: ClifFuncId,
+    pop_handled_exc: ClifFuncId,
     exc_matches: ClifFuncId,
     exc_group_split: ClifFuncId,
     assert_fail: ClifFuncId,
@@ -561,6 +564,8 @@ struct RuntimeSymbols {
     tb_push: ClifFuncId,
     tb_set_line: ClifFuncId,
     tb_pop: ClifFuncId,
+    tb_pop_ret: ClifFuncId,
+    frame_set_local: ClifFuncId,
     i64_add_bigint: ClifFuncId,
     i64_sub_bigint: ClifFuncId,
     i64_mul_bigint: ClifFuncId,
@@ -694,6 +699,9 @@ impl RuntimeSymbols {
             get_exc: decl("pyc_rt_get_exc", &[], Some(i64t))?,
             clear_exc: decl("pyc_rt_clear_exc", &[], None)?,
             raise: decl("pyc_rt_raise", &[i8t, i64t], None)?,
+            raise_from: decl("pyc_rt_raise_from", &[i64t, i64t], None)?,
+            push_handled_exc: decl("pyc_rt_push_handled_exc", &[i64t], None)?,
+            pop_handled_exc: decl("pyc_rt_pop_handled_exc", &[], None)?,
             exc_matches: decl("pyc_rt_exc_matches", &[i64t, i64t], Some(i8t))?,
             exc_group_split: decl("pyc_rt_exc_group_split", &[i64t, i64t], Some(i64t))?,
             assert_fail: decl("pyc_rt_assert_fail", &[i8t, i64t], None)?,
@@ -714,9 +722,11 @@ impl RuntimeSymbols {
             take_deopt: decl("pyc_rt_take_deopt", &[], Some(i8t))?,
             global_fn_epoch: decl("pyc_rt_global_fn_epoch", &[], Some(i64t))?,
             type_epoch: decl("pyc_rt_type_epoch", &[], Some(i64t))?,
-            tb_push: decl("pyc_rt_tb_push", &[ptr, ptr, ptr, ptr, i32t], None)?,
+            tb_push: decl("pyc_rt_tb_push", &[ptr, ptr, ptr, ptr, i32t, i32t], None)?,
             tb_set_line: decl("pyc_rt_tb_set_line", &[i32t], None)?,
             tb_pop: decl("pyc_rt_tb_pop", &[], None)?,
+            tb_pop_ret: decl("pyc_rt_tb_pop_ret", &[i64t], None)?,
+            frame_set_local: decl("pyc_rt_frame_set_local", &[ptr, ptr, i64t], None)?,
             i64_add_bigint: decl("pyc_rt_i64_add_bigint", &[i64t, i64t], Some(i64t))?,
             i64_sub_bigint: decl("pyc_rt_i64_sub_bigint", &[i64t, i64t], Some(i64t))?,
             i64_mul_bigint: decl("pyc_rt_i64_mul_bigint", &[i64t, i64t], Some(i64t))?,
@@ -872,12 +882,17 @@ fn compile_ir_function<M: Module>(
         bb.insts.iter().any(|inst| {
             matches!(
                 inst.op,
-                IrOp::Raise(_) | IrOp::AssertFail(_) | IrOp::CheckExc
+                IrOp::Raise(_) | IrOp::RaiseFrom(_, _) | IrOp::AssertFail(_) | IrOp::CheckExc
             )
         })
     });
-    let emit_tb = !ir_fn.is_specialized || fn_can_raise;
-    let live_setlines: FxHashSet<ValueId> = if emit_tb {
+    let all_lines_live = ir_module.uses_tracing || ir_module.trace_enabled;
+    let emit_tb = !ir_fn.is_specialized
+        || fn_can_raise
+        || all_lines_live
+        || ir_module.uses_frame_introspection
+        || ir_fn.frame_layout.is_some();
+    let live_setlines: FxHashSet<ValueId> = if emit_tb && !all_lines_live {
         compute_live_setlines(ir_fn)
     } else {
         FxHashSet::default()
@@ -922,9 +937,12 @@ fn compile_ir_function<M: Module>(
                 let ln = builder
                     .ins()
                     .iconst(types::I32, i64::from(ir_fn.source_line.max(1)));
+                let argc = builder
+                    .ins()
+                    .iconst(types::I32, ir_fn.param_types.len() as i64);
                 call_void_rt(
                     rt.tb_push,
-                    &[fp, fl, np, nl, ln],
+                    &[fp, fl, np, nl, ln, argc],
                     obj_module,
                     &mut func_refs,
                     &mut builder,
@@ -968,7 +986,7 @@ fn compile_ir_function<M: Module>(
                 if debug_info && line > 0 {
                     builder.set_srcloc(cranelift_codegen::ir::SourceLoc::new(line));
                 }
-                if live_setlines.contains(&inst.result) {
+                if emit_tb && (all_lines_live || live_setlines.contains(&inst.result)) {
                     let ln = builder.ins().iconst(types::I32, i64::from(line));
                     call_void_rt(
                         rt.tb_set_line,
@@ -1183,6 +1201,39 @@ fn compile_ir_function<M: Module>(
             }
             Terminator::Return(rv) => {
                 let v = lookup_val(rv, ir_fn.return_type, &val_map, &mut builder);
+                if emit_tb {
+                    let ret_boxed = match ir_fn.return_type {
+                        IrType::Dyn => v,
+                        IrType::Int64 => {
+                            let fref = *func_refs.entry(rt.box_int).or_insert_with(|| {
+                                obj_module.declare_func_in_func(rt.box_int, builder.func)
+                            });
+                            let call = builder.ins().call(fref, &[v]);
+                            builder.inst_results(call)[0]
+                        }
+                        IrType::Float64 => {
+                            let fref = *func_refs.entry(rt.box_float).or_insert_with(|| {
+                                obj_module.declare_func_in_func(rt.box_float, builder.func)
+                            });
+                            let call = builder.ins().call(fref, &[v]);
+                            builder.inst_results(call)[0]
+                        }
+                        IrType::Bool => {
+                            let fref = *func_refs.entry(rt.box_bool).or_insert_with(|| {
+                                obj_module.declare_func_in_func(rt.box_bool, builder.func)
+                            });
+                            let call = builder.ins().call(fref, &[v]);
+                            builder.inst_results(call)[0]
+                        }
+                    };
+                    call_void_rt(
+                        rt.tb_pop_ret,
+                        &[ret_boxed],
+                        obj_module,
+                        &mut func_refs,
+                        &mut builder,
+                    );
+                }
                 if uses_dyn {
                     // 1. Pin return value BEFORE releasing locals (prevents freeing returned local).
                     if ir_fn.return_type == IrType::Dyn {
@@ -1217,9 +1268,6 @@ fn compile_ir_function<M: Module>(
                         &mut builder,
                     );
                 }
-                if emit_tb {
-                    call_void_rt(rt.tb_pop, &[], obj_module, &mut func_refs, &mut builder);
-                }
                 builder.ins().return_(&[v]);
             }
             Terminator::Unreachable => {
@@ -1249,6 +1297,9 @@ fn compile_ir_function<M: Module>(
                 &mut func_refs,
                 &mut builder,
             );
+        }
+        if emit_tb {
+            call_void_rt(rt.tb_pop, &[], obj_module, &mut func_refs, &mut builder);
         }
         let dummy = default_clif_val(ir_fn.return_type, &mut builder);
         builder.ins().return_(&[dummy]);
@@ -2395,6 +2446,33 @@ fn emit_inst<M: Module>(
             };
             call_rt(rt.raise, &[flag, val], obj_module, func_refs, builder)
         }
+        IrOp::RaiseFrom(exc, cause) => {
+            let (e, c) = (get(*exc, builder), get(*cause, builder));
+            call_rt(rt.raise_from, &[e, c], obj_module, func_refs, builder)
+        }
+        IrOp::PushHandledExc(exc) => {
+            let e = get(*exc, builder);
+            call_rt(rt.push_handled_exc, &[e], obj_module, func_refs, builder)
+        }
+        IrOp::PopHandledExc => call_rt(rt.pop_handled_exc, &[], obj_module, func_refs, builder),
+        IrOp::FrameSetLocal(name, val) => {
+            let (np, nl) = get_bytes_ptr_len(name.as_bytes(), data_pool, obj_module, builder)?;
+            let raw = get(*val, builder);
+            let vty = val_types.get(val).copied().unwrap_or(IrType::Dyn);
+            let boxed = match vty {
+                IrType::Dyn => raw,
+                IrType::Int64 => call_rt(rt.box_int, &[raw], obj_module, func_refs, builder),
+                IrType::Float64 => call_rt(rt.box_float, &[raw], obj_module, func_refs, builder),
+                IrType::Bool => call_rt(rt.box_bool, &[raw], obj_module, func_refs, builder),
+            };
+            call_rt(
+                rt.frame_set_local,
+                &[np, nl, boxed],
+                obj_module,
+                func_refs,
+                builder,
+            )
+        }
         IrOp::ExcMatches(exc, ty) => {
             let (a, b) = (get(*exc, builder), get(*ty, builder));
             call_rt(rt.exc_matches, &[a, b], obj_module, func_refs, builder)
@@ -2482,11 +2560,18 @@ fn emit_inst<M: Module>(
         }
         IrOp::SetLine(line) => {
             let emit_line = !ir_fn.is_specialized
+                || ir_module.uses_tracing
+                || ir_module.trace_enabled
+                || ir_module.uses_frame_introspection
+                || ir_fn.frame_layout.is_some()
                 || ir_fn.blocks.iter().any(|bb| {
                     bb.insts.iter().any(|inst| {
                         matches!(
                             inst.op,
-                            IrOp::Raise(_) | IrOp::AssertFail(_) | IrOp::CheckExc
+                            IrOp::Raise(_)
+                                | IrOp::RaiseFrom(_, _)
+                                | IrOp::AssertFail(_)
+                                | IrOp::CheckExc
                         )
                     })
                 });
@@ -3433,6 +3518,7 @@ fn for_each_op_val(op: &IrOp, mut f: impl FnMut(ValueId)) {
         | IrOp::CheckExc
         | IrOp::GetExc
         | IrOp::ClearExc
+        | IrOp::PopHandledExc
         | IrOp::LastStopValue
         | IrOp::SetLine(_)
         | IrOp::SumInit
@@ -3470,6 +3556,8 @@ fn for_each_op_val(op: &IrOp, mut f: impl FnMut(ValueId)) {
         | IrOp::IsStopIter(a)
         | IrOp::GetAttr(a, _)
         | IrOp::DelAttr(a, _)
+        | IrOp::PushHandledExc(a)
+        | IrOp::FrameSetLocal(_, a)
         | IrOp::GenGetState(a)
         | IrOp::GenSetState(a, _)
         | IrOp::GenLoadSlot(a, _)
@@ -3511,6 +3599,7 @@ fn for_each_op_val(op: &IrOp, mut f: impl FnMut(ValueId)) {
         | IrOp::GetItem(a, b)
         | IrOp::DelItem(a, b)
         | IrOp::SetAttr(a, _, b)
+        | IrOp::RaiseFrom(a, b)
         | IrOp::ExcMatches(a, b)
         | IrOp::ExcGroupSplit(a, b)
         | IrOp::GenStoreSlot(a, _, b)

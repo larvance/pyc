@@ -447,7 +447,7 @@ impl Drop for LockDepthGuard {
 }
 
 #[inline]
-fn lock_depth_zero() -> bool {
+pub fn lock_depth_zero() -> bool {
     LOCK_DEPTH.with(|c| c.get() == 0)
 }
 static GLOBAL_ALLOCS_SINCE_GC: AtomicU64 = AtomicU64::new(0);

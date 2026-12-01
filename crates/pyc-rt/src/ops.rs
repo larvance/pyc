@@ -58,7 +58,13 @@ pub fn has_exc() -> bool {
 /// Returns the calling thread's pending exception value (or `None`).
 #[inline]
 pub fn get_exc() -> PyVal {
-    with_thread(|ts| ts.pending_exc.unwrap_or(PyVal::NONE))
+    let exc = with_thread(|ts| ts.pending_exc);
+    if let Some(e) = exc {
+        crate::frame::attach_unwinding_frame(e);
+        e
+    } else {
+        PyVal::NONE
+    }
 }
 
 /// Clears any pending exception on the calling thread.
@@ -73,51 +79,114 @@ pub fn clear_exc() {
     }
 }
 
+/// Pushes an exception onto the calling thread's active handled-exception stack (`except` entry).
+#[inline]
+pub fn push_handled_exc(exc: PyVal) {
+    crate::frame::attach_unwinding_frame(exc);
+    crate::arena::inc_ref_val(exc);
+    with_thread_mut(|ts| {
+        ts.handled_exc_stack.push(exc);
+    });
+}
+
+/// Pops the active handled exception from the calling thread's stack (`except` exit).
+#[inline]
+pub fn pop_handled_exc() {
+    let popped = with_thread_mut(|ts| ts.handled_exc_stack.pop());
+    if let Some(v) = popped {
+        dec_ref(v);
+    }
+}
+
+/// Resolves an exception value or class (for `raise exc` / `from cause`) into an exception instance.
+fn coerce_exception_val(v: PyVal, err_msg: &str) -> Option<PyVal> {
+    if let Some(id) = v.as_obj() {
+        if crate::arena::with_obj(id, |o| matches!(o, PyObject::Exception(_))).unwrap_or(false) {
+            return Some(v);
+        }
+        if let Some((cname, true)) = crate::arena::with_obj(id, |o| match o {
+            PyObject::Class(c) => Some((c.name.clone(), c.is_exception)),
+            _ => None,
+        })
+        .flatten()
+        {
+            let inst = crate::heap::alloc(PyObject::Exception(PyException::new(
+                v,
+                cname,
+                Vec::new(),
+                None,
+            )));
+            return Some(inst);
+        }
+    }
+    crate::heap::raise_msg("TypeError", err_msg);
+    None
+}
+
 /// Sets a pending exception on the calling thread from `raise [exc]`.
 pub fn raise_val(exc: Option<PyVal>) {
+    raise_from(exc, None, false);
+}
+
+/// Sets a pending exception from `raise [exc [from cause]]`, handling:
+/// - bare `raise` (re-raises active exception from `handled_exc_stack`),
+/// - explicit `raise B from A` (`__cause__ = A`, `__suppress_context__ = True`),
+/// - explicit `raise B from None` (`__cause__ = None`, `__suppress_context__ = True`),
+/// - implicit `__context__` chaining when raising inside an active `except` handler,
+/// - shadow-stack traceback capture & PEP 669 `RAISE` / `sys.settrace` `'exception'` hooks.
+pub fn raise_from(exc: Option<PyVal>, cause: Option<PyVal>, has_cause: bool) {
     if let Some(v) = exc {
-        let to_set = (|| {
-            if let Some(id) = v.as_obj() {
-                if crate::arena::with_obj(id, |o| matches!(o, PyObject::Exception(_)))
-                    .unwrap_or(false)
-                {
-                    crate::arena::inc_ref_val(v);
-                    return Some(v);
-                }
-                if let Some((cname, true)) = crate::arena::with_obj(id, |o| match o {
-                    PyObject::Class(c) => Some((c.name.clone(), c.is_exception)),
-                    _ => None,
-                })
-                .flatten()
-                {
-                    let inst = crate::heap::alloc(PyObject::Exception(PyException {
-                        class: v,
-                        type_name: cname,
-                        args: Vec::new(),
-                        exceptions: None,
-                    }));
-                    crate::arena::inc_ref_val(inst);
-                    return Some(inst);
+        let Some(inst) = coerce_exception_val(v, "exceptions must derive from BaseException")
+        else {
+            return;
+        };
+        let explicit_cause: Option<Option<PyVal>> = if has_cause {
+            match cause {
+                None => Some(None),
+                Some(cv) if cv.is_none() => Some(None),
+                Some(cv) => {
+                    match coerce_exception_val(
+                        cv,
+                        "exception causes must derive from BaseException",
+                    ) {
+                        Some(cinst) => Some(Some(cinst)),
+                        None => return,
+                    }
                 }
             }
-            crate::heap::raise_msg("TypeError", "exceptions must derive from BaseException");
+        } else {
             None
-        })();
-        if let Some(inst) = to_set {
+        };
+        crate::frame::attach_exception_on_raise(inst, explicit_cause, false);
+        crate::arena::inc_ref_val(inst);
+        let old = with_thread_mut(|ts| {
+            if ts.captured_tb.is_empty() && !ts.tb_stack.is_empty() {
+                ts.captured_tb = ts.tb_stack.clone();
+            }
+            ts.pending_exc.replace(inst)
+        });
+        if let Some(o) = old {
+            dec_ref(o);
+        }
+        crate::frame::on_raise_event(inst);
+    } else if !has_exc() {
+        let active = with_thread(|ts| ts.handled_exc_stack.last().copied());
+        if let Some(active_exc) = active {
+            crate::frame::attach_exception_on_raise(active_exc, None, true);
+            crate::arena::inc_ref_val(active_exc);
             let old = with_thread_mut(|ts| {
                 if ts.captured_tb.is_empty() && !ts.tb_stack.is_empty() {
                     ts.captured_tb = ts.tb_stack.clone();
                 }
-                ts.pending_exc.replace(inst)
+                ts.pending_exc.replace(active_exc)
             });
             if let Some(o) = old {
                 dec_ref(o);
             }
-        }
-    } else if !has_exc() {
-        {
+            crate::frame::on_raise_event(active_exc);
+        } else {
             crate::heap::raise_msg("RuntimeError", "No active exception to reraise");
-        };
+        }
     }
 }
 
@@ -2784,6 +2853,8 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     AttrRes::Alloc(PyObject::CodeObj {
                         name: pf.name.clone(),
                         qualname: pf.qualname.clone(),
+                        filename: "<compiled>".to_owned(),
+                        firstlineno: 1,
                         argcount: pos_count as i64,
                         varnames: pf.param_names.clone(),
                     })
@@ -2799,21 +2870,82 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             Some(PyObject::CodeObj {
                 name: cname,
                 qualname,
+                filename,
+                firstlineno,
                 argcount,
                 varnames,
             }) => match name {
                 "co_name" => AttrRes::Str(cname.clone()),
                 "co_qualname" => AttrRes::Str(qualname.clone()),
-                "co_argcount" => {
-                    let n = *argcount;
-                    return rt.make_int(n);
+                "co_filename" => AttrRes::Str(filename.clone()),
+                "co_firstlineno" => return rt.make_int(*firstlineno),
+                "co_argcount" => return rt.make_int(*argcount),
+                "co_posonlyargcount" | "co_kwonlyargcount" | "co_flags" | "co_stacksize" => {
+                    return rt.make_int(0);
                 }
+                "co_nlocals" => return rt.make_int(varnames.len() as i64),
                 "co_varnames" => {
                     let names = varnames.clone();
                     let vals: Vec<PyVal> = names.into_iter().map(|s| rt.make_str(s)).collect();
                     return rt.alloc(PyObject::Tuple(vals));
                 }
+                "co_freevars" | "co_cellvars" | "co_names" | "co_consts" => {
+                    return rt.alloc(PyObject::Tuple(Vec::new()));
+                }
+                "co_code" => return rt.alloc(PyObject::Bytes(Vec::new())),
                 _ => AttrRes::Err(format!("'code' object has no attribute '{name}'")),
+            },
+            Some(PyObject::Frame(fr)) => match name {
+                "f_code" => AttrRes::Val(fr.code),
+                "f_globals" => AttrRes::Val(fr.globals),
+                "f_locals" => {
+                    if fr.frame_id != 0
+                        && let Some(live) = crate::frame::live_frame_locals(fr.frame_id)
+                    {
+                        return live;
+                    }
+                    AttrRes::Val(fr.locals)
+                }
+                "f_builtins" => AttrRes::Val(fr.builtins),
+                "f_back" => AttrRes::Val(fr.back.unwrap_or(PyVal::NONE)),
+                "f_lineno" => {
+                    let ln = if fr.frame_id != 0 {
+                        crate::frame::live_frame_lineno(fr.frame_id).unwrap_or(fr.lineno)
+                    } else {
+                        fr.lineno
+                    };
+                    return rt.make_int(ln);
+                }
+                "f_lasti" => {
+                    let li = if fr.frame_id != 0 {
+                        crate::frame::live_frame_lasti(fr.frame_id).unwrap_or(fr.lasti)
+                    } else {
+                        fr.lasti
+                    };
+                    return rt.make_int(li);
+                }
+                "f_trace" => {
+                    if fr.frame_id != 0
+                        && let Some(tr) = crate::frame::live_frame_trace(fr.frame_id)
+                    {
+                        return tr.unwrap_or(PyVal::NONE);
+                    }
+                    AttrRes::Val(fr.trace.unwrap_or(PyVal::NONE))
+                }
+                "f_trace_lines" => AttrRes::Val(PyVal::from_bool(fr.trace_lines)),
+                "f_trace_opcodes" => AttrRes::Val(PyVal::from_bool(fr.trace_opcodes)),
+                "clear" => AttrRes::Alloc(PyObject::BuiltinMethod {
+                    receiver: obj,
+                    kind: BuiltinMethodKind::FrameClear,
+                }),
+                _ => AttrRes::Err(format!("'frame' object has no attribute '{name}'")),
+            },
+            Some(PyObject::Traceback(tb)) => match name {
+                "tb_frame" => AttrRes::Val(tb.frame),
+                "tb_lineno" => return rt.make_int(tb.lineno),
+                "tb_lasti" => return rt.make_int(tb.lasti),
+                "tb_next" => AttrRes::Val(tb.next.unwrap_or(PyVal::NONE)),
+                _ => AttrRes::Err(format!("'traceback' object has no attribute '{name}'")),
             },
             Some(PyObject::Module { name: mname, attrs }) => {
                 if name == "__dict__" {
@@ -2827,6 +2959,27 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             }
             Some(PyObject::Exception(exc)) => match name {
                 "args" => AttrRes::Alloc(PyObject::Tuple(exc.args.clone())),
+                "__traceback__" => {
+                    return crate::frame::get_or_materialize_exc_traceback(obj);
+                }
+                "__cause__" => AttrRes::Val(exc.cause.unwrap_or(PyVal::NONE)),
+                "__context__" => AttrRes::Val(exc.context.unwrap_or(PyVal::NONE)),
+                "__suppress_context__" => AttrRes::Val(PyVal::from_bool(exc.suppress_context)),
+                "__notes__" => match exc.notes {
+                    Some(n) => AttrRes::Val(n),
+                    None => AttrRes::Err(format!(
+                        "'{}' object has no attribute '__notes__'",
+                        exc.type_name
+                    )),
+                },
+                "with_traceback" => AttrRes::Alloc(PyObject::BuiltinMethod {
+                    receiver: obj,
+                    kind: BuiltinMethodKind::ExcWithTraceback,
+                }),
+                "add_note" => AttrRes::Alloc(PyObject::BuiltinMethod {
+                    receiver: obj,
+                    kind: BuiltinMethodKind::ExcAddNote,
+                }),
                 "value" if exc.type_name == "StopIteration" => {
                     AttrRes::Val(exc.args.first().copied().unwrap_or(PyVal::NONE))
                 }
@@ -2844,7 +2997,30 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
                     receiver: obj,
                     kind: BuiltinMethodKind::ExcGroupSubgroup,
                 }),
-                _ => AttrRes::Err(format!("exception has no attribute '{name}'")),
+                _ => {
+                    if let Some((_, v)) = exc.extra_attrs.iter().find(|(k, _)| k == name) {
+                        AttrRes::Val(*v)
+                    } else if let Some(v) = crate::heap::class_lookup_arena(exc.class, name) {
+                        // Bind method if class attr is a function.
+                        let is_fn = v.as_obj().is_some_and(|fid| {
+                            crate::arena::with_obj(fid, |o| matches!(o, PyObject::Func(_)))
+                                .unwrap_or(false)
+                        });
+                        if is_fn {
+                            AttrRes::Alloc(PyObject::BoundMethod {
+                                receiver: obj,
+                                func: v,
+                            })
+                        } else {
+                            AttrRes::Val(v)
+                        }
+                    } else {
+                        AttrRes::Err(format!(
+                            "'{}' object has no attribute '{name}'",
+                            exc.type_name
+                        ))
+                    }
+                }
             },
             Some(PyObject::Str(_)) => {
                 let kind = match name {
@@ -3344,10 +3520,153 @@ pub fn py_setattr(obj: PyVal, name: &str, val: PyVal) {
     })
     .unwrap_or(false);
     if !supported {
-        crate::heap::raise_msg(
-            "AttributeError",
-            "object does not support attribute assignment",
-        );
+        // Phase 25: writable Exception, Frame, and Traceback attributes (validated outside per-object write lock).
+        let is_tb_or_none = val.is_none()
+            || val.as_obj().is_some_and(|vid| {
+                crate::arena::with_obj(vid, |o| matches!(o, PyObject::Traceback(_)))
+                    .unwrap_or(false)
+            });
+        let is_exc_or_none = val.is_none()
+            || val.as_obj().is_some_and(|vid| {
+                crate::arena::with_obj(vid, |o| matches!(o, PyObject::Exception(_)))
+                    .unwrap_or(false)
+            });
+        let mut type_err: Option<&'static str> = None;
+        let mut live_trace_sync: Option<(usize, Option<PyVal>)> = None;
+        let mut extra_dec: Vec<ObjId> = Vec::new();
+        let handled = crate::arena::with_obj_mut(oid, |o| match o {
+            PyObject::Exception(exc) => match name {
+                "__traceback__" => {
+                    if !is_tb_or_none {
+                        type_err = Some("__traceback__ must be a traceback or None");
+                    } else {
+                        old_val = exc.traceback.take();
+                        for s in exc.tb_frames.drain(..) {
+                            if let Some(gid) = s.globals.and_then(PyVal::as_obj) {
+                                extra_dec.push(gid);
+                            }
+                            for (_, lv) in s.locals {
+                                if let Some(lid) = lv.as_obj() {
+                                    extra_dec.push(lid);
+                                }
+                            }
+                        }
+                        if !val.is_none() {
+                            exc.traceback = Some(val);
+                            stored = true;
+                        }
+                    }
+                    true
+                }
+                "__cause__" => {
+                    if !is_exc_or_none {
+                        type_err =
+                            Some("exception cause must be None or derive from BaseException");
+                    } else {
+                        old_val = exc.cause.take();
+                        if !val.is_none() {
+                            exc.cause = Some(val);
+                            stored = true;
+                        }
+                        exc.suppress_context = true;
+                    }
+                    true
+                }
+                "__context__" => {
+                    if !is_exc_or_none {
+                        type_err =
+                            Some("exception context must be None or derive from BaseException");
+                    } else {
+                        old_val = exc.context.take();
+                        if !val.is_none() {
+                            exc.context = Some(val);
+                            stored = true;
+                        }
+                    }
+                    true
+                }
+                "__suppress_context__" => {
+                    if let Some(b) = val.as_bool() {
+                        exc.suppress_context = b;
+                    } else {
+                        type_err = Some("__suppress_context__ must be a bool");
+                    }
+                    true
+                }
+                "__notes__" => {
+                    old_val = exc.notes.replace(val);
+                    stored = true;
+                    true
+                }
+                _ => {
+                    if let Some((_, slot)) = exc.extra_attrs.iter_mut().find(|(k, _)| k == name) {
+                        old_val = Some(std::mem::replace(slot, val));
+                    } else {
+                        exc.extra_attrs.push((name.to_owned(), val));
+                    }
+                    stored = true;
+                    true
+                }
+            },
+            PyObject::Frame(fr) => match name {
+                "f_trace" => {
+                    old_val = fr.trace.take();
+                    let new_tr = if val.is_none() {
+                        None
+                    } else {
+                        stored = true;
+                        Some(val)
+                    };
+                    fr.trace = new_tr;
+                    if let Some(depth) = fr.live_depth {
+                        live_trace_sync = Some((depth, new_tr));
+                    }
+                    true
+                }
+                "f_trace_lines" => {
+                    fr.trace_lines = val.as_bool().unwrap_or(true);
+                    true
+                }
+                "f_trace_opcodes" => {
+                    fr.trace_opcodes = val.as_bool().unwrap_or(false);
+                    true
+                }
+                _ => false,
+            },
+            PyObject::Traceback(tb) => match name {
+                "tb_next" => {
+                    if !is_tb_or_none {
+                        type_err = Some("expected traceback object or None");
+                    } else {
+                        old_val = tb.next.take();
+                        if !val.is_none() {
+                            tb.next = Some(val);
+                            stored = true;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+        .unwrap_or(false);
+        if !extra_dec.is_empty() {
+            crate::heap::dec_ref_many(extra_dec);
+        }
+        if let Some((depth, tr)) = live_trace_sync {
+            crate::frame::sync_live_frame_trace(depth, tr);
+        }
+        if let Some(msg) = type_err {
+            crate::heap::raise_msg("TypeError", msg);
+            return;
+        }
+        if !handled {
+            crate::heap::raise_msg(
+                "AttributeError",
+                "object does not support attribute assignment",
+            );
+        }
     }
     if stored {
         crate::arena::inc_ref_val(val);
@@ -3436,12 +3755,22 @@ pub fn type_call_default(cls: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyV
         if is_exc_group {
             return coro::construct_exception_group(cls, &name, pos_args);
         }
-        return crate::heap::alloc(PyObject::Exception(PyException {
-            class: cls,
-            type_name: name,
-            args: pos_args.to_vec(),
-            exceptions: None,
-        }));
+        let inst = crate::heap::alloc(PyObject::Exception(PyException::new(
+            cls,
+            name,
+            pos_args.to_vec(),
+            None,
+        )));
+        if let Some(init) = crate::heap::class_lookup_arena(cls, "__init__") {
+            let mut full = Vec::with_capacity(pos_args.len() + 1);
+            full.push(inst);
+            full.extend_from_slice(pos_args);
+            let _ = call_value_inner(init, &full, kw_args, false);
+            if has_exc() {
+                return PyVal::NONE;
+            }
+        }
+        return inst;
     }
     if let Some(bt) = builtin_type {
         return builtins::call_builtin_type(bt, pos_args, kw_args);
@@ -3510,6 +3839,18 @@ pub fn type_call_default(cls: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyV
 
 /// Re-entrancy-safe dynamic call on ANY Python callable (`func`, `builtin`, `method`, `class`, `weakref`, `instance.__call__`).
 pub fn call_value(callee: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyVal)]) -> PyVal {
+    call_value_inner(callee, pos_args, kw_args, true)
+}
+
+fn call_value_inner(
+    callee: PyVal,
+    pos_args: &[PyVal],
+    kw_args: &[(String, PyVal)],
+    fire_monitoring: bool,
+) -> PyVal {
+    if fire_monitoring && crate::frame::TRACE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::frame::on_call_event(callee, pos_args);
+    }
     enum Target {
         Builtin(crate::heap::BuiltinId),
         BuiltinMethod(PyVal, BuiltinMethodKind),
@@ -3587,26 +3928,26 @@ pub fn call_value(callee: PyVal, pos_args: &[PyVal], kw_args: &[(String, PyVal)]
             builtins::call_builtin_method(recv, kind, pos_args, kw_args)
         }
         Target::NativeFn(cb) => (cb)(pos_args, kw_args),
-        Target::NativeObjCall(m) => call_value(m, pos_args, kw_args),
+        Target::NativeObjCall(m) => call_value_inner(m, pos_args, kw_args, false),
         Target::WeakRef => gc::deref_weakref(callee),
         Target::BoundMethod(recv, func) => {
             let mut full = Vec::with_capacity(pos_args.len() + 1);
             full.push(recv);
             full.extend_from_slice(pos_args);
-            call_value(func, &full, kw_args)
+            call_value_inner(func, &full, kw_args, false)
         }
         Target::InstanceCall(method) => {
             let mut full = Vec::with_capacity(pos_args.len() + 1);
             full.push(callee);
             full.extend_from_slice(pos_args);
-            call_value(method, &full, kw_args)
+            call_value_inner(method, &full, kw_args, false)
         }
         Target::Class { meta_call } => {
             if let Some(mc) = meta_call {
                 let mut full = Vec::with_capacity(pos_args.len() + 1);
                 full.push(callee);
                 full.extend_from_slice(pos_args);
-                return call_value(mc, &full, kw_args);
+                return call_value_inner(mc, &full, kw_args, false);
             }
             type_call_default(callee, pos_args, kw_args)
         }

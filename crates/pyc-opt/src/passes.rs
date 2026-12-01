@@ -550,6 +550,8 @@ fn visit_op_uses(op: &IrOp, mut f: impl FnMut(ValueId)) {
         | IrOp::SumFinish(v)
         | IrOp::GenSuspend { value: v, .. }
         | IrOp::Raise(Some(v))
+        | IrOp::PushHandledExc(v)
+        | IrOp::FrameSetLocal(_, v)
         | IrOp::AssertFail(Some(v)) => f(*v),
 
         IrOp::IntAdd(a, b)
@@ -585,6 +587,7 @@ fn visit_op_uses(op: &IrOp, mut f: impl FnMut(ValueId)) {
         | IrOp::GetItem(a, b)
         | IrOp::DelItem(a, b)
         | IrOp::SetAttr(a, _, b)
+        | IrOp::RaiseFrom(a, b)
         | IrOp::ExcMatches(a, b)
         | IrOp::ExcGroupSplit(a, b)
         | IrOp::GenStoreSlot(a, _, b)
@@ -708,6 +711,7 @@ fn visit_op_uses(op: &IrOp, mut f: impl FnMut(ValueId)) {
         | IrOp::CheckExc
         | IrOp::GetExc
         | IrOp::ClearExc
+        | IrOp::PopHandledExc
         | IrOp::LastStopValue
         | IrOp::SetLine(_)
         | IrOp::SumInit
@@ -790,6 +794,8 @@ fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::SumFinish(v)
         | IrOp::GenSuspend { value: v, .. }
         | IrOp::Raise(Some(v))
+        | IrOp::PushHandledExc(v)
+        | IrOp::FrameSetLocal(_, v)
         | IrOp::AssertFail(Some(v)) => f(v),
 
         IrOp::IntAdd(a, b)
@@ -825,6 +831,7 @@ fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::GetItem(a, b)
         | IrOp::DelItem(a, b)
         | IrOp::SetAttr(a, _, b)
+        | IrOp::RaiseFrom(a, b)
         | IrOp::ExcMatches(a, b)
         | IrOp::ExcGroupSplit(a, b)
         | IrOp::GenStoreSlot(a, _, b)
@@ -948,6 +955,7 @@ fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::CheckExc
         | IrOp::GetExc
         | IrOp::ClearExc
+        | IrOp::PopHandledExc
         | IrOp::LastStopValue
         | IrOp::SetLine(_)
         | IrOp::SumInit

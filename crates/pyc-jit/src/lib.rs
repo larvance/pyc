@@ -170,6 +170,15 @@ fn build_jit_module() -> Result<JITModule, String> {
         ("pyc_rt_get_exc", ffi::pyc_rt_get_exc as *const u8),
         ("pyc_rt_clear_exc", ffi::pyc_rt_clear_exc as *const u8),
         ("pyc_rt_raise", ffi::pyc_rt_raise as *const u8),
+        ("pyc_rt_raise_from", ffi::pyc_rt_raise_from as *const u8),
+        (
+            "pyc_rt_push_handled_exc",
+            ffi::pyc_rt_push_handled_exc as *const u8,
+        ),
+        (
+            "pyc_rt_pop_handled_exc",
+            ffi::pyc_rt_pop_handled_exc as *const u8,
+        ),
         ("pyc_rt_exc_matches", ffi::pyc_rt_exc_matches as *const u8),
         (
             "pyc_rt_exc_group_split",
@@ -216,6 +225,11 @@ fn build_jit_module() -> Result<JITModule, String> {
         ("pyc_rt_tb_push", ffi::pyc_rt_tb_push as *const u8),
         ("pyc_rt_tb_set_line", ffi::pyc_rt_tb_set_line as *const u8),
         ("pyc_rt_tb_pop", ffi::pyc_rt_tb_pop as *const u8),
+        ("pyc_rt_tb_pop_ret", ffi::pyc_rt_tb_pop_ret as *const u8),
+        (
+            "pyc_rt_frame_set_local",
+            ffi::pyc_rt_frame_set_local as *const u8,
+        ),
         ("pyc_rt_pin_buffer", ffi::pyc_rt_pin_buffer as *const u8),
         (
             "pyc_rt_i64_add_bigint",

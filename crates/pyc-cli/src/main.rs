@@ -94,10 +94,10 @@ SUBCOMMANDS:
     lex       [--version 3.14] [--type-comments] <FILE>
     parse     [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--strict] <FILE>
     dump-ast  [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--include-attributes] <FILE>
-    dump-ir   [--version 3.14] [--no-opt] <FILE>
+    dump-ir   [--version 3.14] [--no-opt] [--trace] <FILE>
     dump-llvm [--stage lowered|opt|asm] [--fn <NAME>] [--no-decls] [--all-modules] [-g] [--pgo <FILE>] [--target <TRIPLE>] [-o <OUT>] <FILE>
-    build     [--version 3.14] [--no-opt] [--backend cranelift|llvm] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
-    run       [--version 3.14] [--no-opt] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
+    build     [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
+    run       [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
     bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [-O|-OO] [-g] <FILE>
     check     [--version 3.14] [--type-comments] <FILE_OR_DIR>...
     bindgen   <HEADER>... -l <LIB> [-I <DIR>] [-D <MACRO>] [-o <OUTDIR>] [--module <NAME>] [--prefix <P>] [--only <a,b>] [--c++] [--follow-includes]
@@ -753,6 +753,7 @@ fn cmd_dump_ir(args: &[String]) -> ExitCode {
                 }
             }
             "--no-opt" => opts.optimize = false,
+            "--trace" => opts.trace = true,
             path => file = Some(path),
         }
         i += 1;
@@ -813,6 +814,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             }
             "--no-opt" => opts.optimize = false,
+            "--trace" => opts.trace = true,
             "-O" => opts.optimize_level = opts.optimize_level.saturating_add(1).min(2),
             "-OO" => opts.optimize_level = 2,
             "-g" | "--debug-info" => opts.debug_info = true,
@@ -995,6 +997,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
             }
             "--no-opt" => opts.optimize = false,
+            "--trace" => opts.trace = true,
             "-O" => opts.optimize_level = opts.optimize_level.saturating_add(1).min(2),
             "-OO" => opts.optimize_level = 2,
             "-g" | "--debug-info" => opts.debug_info = true,

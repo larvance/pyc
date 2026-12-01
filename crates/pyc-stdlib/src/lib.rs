@@ -5,6 +5,7 @@ mod codecs_mod;
 mod collections_mod;
 mod ctypes_ffi;
 mod data_mod;
+mod introspect_mod;
 mod io_mod;
 mod iter_func_mod;
 mod os_mod;
@@ -28,6 +29,9 @@ pub fn init_stdlib() {
 fn stdlib_import_hook(name: &str) -> Option<PyVal> {
     match name {
         "codecs" | "_codecs" => Some(codecs_mod::build_codecs_module(name)),
+        "warnings" | "_warnings" => Some(introspect_mod::build_warnings_module(name)),
+        "traceback" => Some(introspect_mod::build_traceback_module()),
+        "inspect" => Some(introspect_mod::build_inspect_module()),
         "io" | "_io" => Some(io_mod::build_io_module(name)),
         "os" | "posix" => Some(os_mod::build_os_module(name)),
         "os.path" | "posixpath" => Some(os_mod::build_os_path_module(name)),

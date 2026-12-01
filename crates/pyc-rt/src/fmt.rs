@@ -57,10 +57,14 @@ pub fn py_str(val: PyVal) -> String {
         return s;
     }
 
-    // Exception `str(e)`: mirrors CPython `BaseException.__str__` and `BaseExceptionGroup.__str__`.
-    if let Some((args, exc_count)) = val.as_obj().and_then(|id| {
+    // Exception `str(e)`: mirrors CPython `BaseException.__str__`, `KeyError.__str__`, and `BaseExceptionGroup.__str__`.
+    if let Some((tname, args, exc_count)) = val.as_obj().and_then(|id| {
         (crate::arena::with_obj(id, |__o| match __o {
-            PyObject::Exception(e) => Some((e.args.clone(), e.exceptions.as_ref().map(Vec::len))),
+            PyObject::Exception(e) => Some((
+                e.type_name.clone(),
+                e.args.clone(),
+                e.exceptions.as_ref().map(Vec::len),
+            )),
             _ => None,
         }))
         .flatten()
@@ -72,6 +76,7 @@ pub fn py_str(val: PyVal) -> String {
         }
         return match args.len() {
             0 => String::new(),
+            1 if tname == "KeyError" => py_repr(args[0]),
             1 => py_str(args[0]),
             _ => {
                 let tup = crate::heap::alloc(PyObject::Tuple(args));
@@ -155,6 +160,9 @@ pub fn py_repr(val: PyVal) -> String {
         Instance(String),
         Exception(String, Vec<PyVal>),
         Module(String),
+        Code(String, String, i64),
+        Frame(i64, u64),
+        Traceback(u64),
         NotImplemented,
         Other,
     }
@@ -211,6 +219,14 @@ pub fn py_repr(val: PyVal) -> String {
                 Snapshot::Exception(e.type_name.clone(), e.args.clone())
             }
             Some(PyObject::Module { name, .. }) => Snapshot::Module(name.clone()),
+            Some(PyObject::CodeObj {
+                name,
+                filename,
+                firstlineno,
+                ..
+            }) => Snapshot::Code(name.clone(), filename.clone(), *firstlineno),
+            Some(PyObject::Frame(fr)) => Snapshot::Frame(fr.lineno, u64::from(id.0)),
+            Some(PyObject::Traceback(_)) => Snapshot::Traceback(u64::from(id.0)),
             Some(PyObject::NotImplemented) => Snapshot::NotImplemented,
             _ => Snapshot::Other,
         }
@@ -337,6 +353,11 @@ pub fn py_repr(val: PyVal) -> String {
             out
         }
         Snapshot::Module(name) => format!("<module '{name}'>"),
+        Snapshot::Code(name, file, line) => {
+            format!("<code object {name} at 0x0, file \"{file}\", line {line}>")
+        }
+        Snapshot::Frame(line, raw) => format!("<frame at 0x{raw:x}, line {line}>"),
+        Snapshot::Traceback(raw) => format!("<traceback at 0x{raw:x}>"),
         Snapshot::NotImplemented => "NotImplemented".to_owned(),
         Snapshot::Other => "<object>".to_owned(),
     }

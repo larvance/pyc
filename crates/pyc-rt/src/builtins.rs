@@ -371,6 +371,8 @@ pub fn init_builtins() {
         reg_internal_type("dict_keys", BuiltinType::DictKeys);
         reg_internal_type("dict_values", BuiltinType::DictValues);
         reg_internal_type("dict_items", BuiltinType::DictItems);
+        reg_internal_type("frame", BuiltinType::Frame);
+        reg_internal_type("traceback", BuiltinType::Traceback);
 
         // 2. Standard Python exception hierarchy.
         let mut reg_exc = |name: &str, base: PyVal| -> PyVal {
@@ -441,7 +443,17 @@ pub fn init_builtins() {
         let _ = reg_exc("SystemExit", base_exc);
         let _ = reg_exc("KeyboardInterrupt", base_exc);
         let warning_cls = reg_exc("Warning", exc);
+        let _ = reg_exc("UserWarning", warning_cls);
         let _ = reg_exc("DeprecationWarning", warning_cls);
+        let _ = reg_exc("PendingDeprecationWarning", warning_cls);
+        let _ = reg_exc("SyntaxWarning", warning_cls);
+        let _ = reg_exc("RuntimeWarning", warning_cls);
+        let _ = reg_exc("FutureWarning", warning_cls);
+        let _ = reg_exc("ImportWarning", warning_cls);
+        let _ = reg_exc("UnicodeWarning", warning_cls);
+        let _ = reg_exc("EncodingWarning", warning_cls);
+        let _ = reg_exc("BytesWarning", warning_cls);
+        let _ = reg_exc("ResourceWarning", warning_cls);
 
         // `ExceptionGroup` inherits from `(BaseExceptionGroup, Exception)` per PEP 654!
         let exc_group = rt.alloc(PyObject::Class(PyClass {
@@ -702,12 +714,12 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                                 .get("SystemExit")
                                 .copied()
                                 .unwrap_or(PyVal::NONE);
-                            let exc = rt.alloc(PyObject::Exception(crate::heap::PyException {
-                                class: cls,
-                                type_name: "SystemExit".to_owned(),
-                                args: args.to_vec(),
-                                exceptions: None,
-                            }));
+                            let exc = rt.alloc(PyObject::Exception(crate::heap::PyException::new(
+                                cls,
+                                "SystemExit".to_owned(),
+                                args.to_vec(),
+                                None,
+                            )));
                             rt.inc_ref_val(exc);
                             crate::heap::set_thread_exc(Some(exc));
                             PyVal::NONE
@@ -802,7 +814,29 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                         "intern".to_owned(),
                         rt.alloc(PyObject::BuiltinFn(BuiltinId::SysIntern)),
                     ),
+                    (
+                        "_getframe".to_owned(),
+                        crate::frame::build_sys_getframe_fn(),
+                    ),
+                    ("exc_info".to_owned(), crate::frame::build_sys_exc_info_fn()),
+                    (
+                        "exception".to_owned(),
+                        crate::frame::build_sys_exception_fn(),
+                    ),
+                    ("settrace".to_owned(), crate::frame::build_sys_settrace_fn()),
+                    ("gettrace".to_owned(), crate::frame::build_sys_gettrace_fn()),
+                    (
+                        "setprofile".to_owned(),
+                        crate::frame::build_sys_setprofile_fn(),
+                    ),
+                    (
+                        "getprofile".to_owned(),
+                        crate::frame::build_sys_getprofile_fn(),
+                    ),
                 ];
+                let mon_mod = crate::frame::build_sys_monitoring_module();
+                rt.modules.insert("sys.monitoring".to_owned(), mon_mod);
+                attrs.push(("monitoring".to_owned(), mon_mod));
                 if rt.frozen {
                     attrs.push(("frozen".to_owned(), PyVal::TRUE));
                 }
@@ -811,6 +845,7 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     attrs: OrderedAttrMap::from_vec(attrs),
                 })
             }
+            "sys.monitoring" => crate::frame::build_sys_monitoring_module(),
             "time" => {
                 let attrs = vec![
                     (
@@ -916,6 +951,10 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     (
                         "allocate_lock".to_owned(),
                         rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingLock)),
+                    ),
+                    (
+                        "RLock".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::ThreadingRLock)),
                     ),
                     (
                         "get_ident".to_owned(),
@@ -2326,7 +2365,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
         }
         BuiltinId::Vars => {
             let Some(&obj) = args.first() else {
-                return crate::heap::make_dict_empty();
+                return crate::frame::materialize_current_locals();
             };
             ops::py_getattr(obj, "__dict__")
         }
@@ -2488,7 +2527,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             })
         }
         BuiltinId::Globals => crate::hooks::live_globals_view(),
-        BuiltinId::Locals => crate::hooks::current_globals_dict(),
+        BuiltinId::Locals => crate::frame::materialize_current_locals(),
         BuiltinId::Open => crate::hooks::call_open(args, kw),
         BuiltinId::BuiltinImport => {
             let Some(&name_v) = args.first() else {
@@ -4455,6 +4494,68 @@ pub fn call_builtin_method(
         BuiltinMethodKind::ContextRun => coro::context_run(rid, args, kw),
         BuiltinMethodKind::ContextCopy => coro::context_copy(rid),
         BuiltinMethodKind::ContextGet => coro::context_get(rid, args),
+        BuiltinMethodKind::ExcWithTraceback => {
+            let Some(&tb_v) = args.first() else {
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "with_traceback() takes exactly one argument (0 given)",
+                );
+            };
+            let recv = PyVal::from_obj(rid);
+            ops::py_setattr(recv, "__traceback__", tb_v);
+            if ops::has_exc() { PyVal::NONE } else { recv }
+        }
+        BuiltinMethodKind::ExcAddNote => {
+            let Some(&note_v) = args.first() else {
+                return crate::heap::raise_msg(
+                    "TypeError",
+                    "add_note() takes exactly one argument (0 given)",
+                );
+            };
+            let is_str = note_v.as_obj().is_some_and(|nid| {
+                crate::arena::with_obj(nid, |o| matches!(o, PyObject::Str(_))).unwrap_or(false)
+            });
+            if !is_str {
+                return crate::heap::raise_msg("TypeError", "note must be a str");
+            }
+            let existing = crate::arena::with_obj(rid, |o| match o {
+                PyObject::Exception(e) => e.notes,
+                _ => None,
+            })
+            .flatten();
+            if let Some(notes_list) = existing {
+                if let Some(lid) = notes_list.as_obj() {
+                    crate::heap::list_push(lid, note_v);
+                }
+            } else {
+                let new_list = crate::heap::make_list(vec![note_v]);
+                crate::arena::inc_ref_val(new_list);
+                let _ = crate::arena::with_obj_mut(rid, |o| {
+                    if let PyObject::Exception(e) = o {
+                        e.notes = Some(new_list);
+                    }
+                });
+            }
+            PyVal::NONE
+        }
+        BuiltinMethodKind::FrameClear => {
+            let empty = crate::heap::make_dict_empty();
+            crate::arena::inc_ref_val(empty);
+            let old = crate::arena::with_obj_mut(rid, |o| {
+                if let PyObject::Frame(fr) = o {
+                    Some(std::mem::replace(&mut fr.locals, empty))
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(o) = old {
+                crate::heap::dec_ref(o);
+            } else {
+                crate::heap::dec_ref(empty);
+            }
+            PyVal::NONE
+        }
     }
 }
 

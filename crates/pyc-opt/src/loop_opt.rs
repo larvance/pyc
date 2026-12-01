@@ -275,6 +275,10 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 | IrOp::GenSuspend { .. }
                 | IrOp::GenGetState(_)
                 | IrOp::Raise(_)
+                | IrOp::RaiseFrom(_, _)
+                | IrOp::PushHandledExc(_)
+                | IrOp::PopHandledExc
+                | IrOp::FrameSetLocal(_, _)
                 | IrOp::AssertFail(_) => return None,
                 _ => {}
             }

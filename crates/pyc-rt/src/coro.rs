@@ -264,12 +264,12 @@ pub fn raise_stop_iteration(ret_val: PyVal) -> PyVal {
         } else {
             vec![ret_val]
         };
-        let exc = rt.alloc(PyObject::Exception(PyException {
-            class: cls,
-            type_name: "StopIteration".to_owned(),
+        let exc = rt.alloc(PyObject::Exception(PyException::new(
+            cls,
+            "StopIteration".to_owned(),
             args,
-            exceptions: None,
-        }));
+            None,
+        )));
         rt.inc_ref_val(exc);
         set_thread_exc(Some(exc));
     });
@@ -332,12 +332,12 @@ pub fn gen_close(gen_val: PyVal) -> PyVal {
             .get("GeneratorExit")
             .copied()
             .unwrap_or(PyVal::NONE);
-        rt.alloc(PyObject::Exception(PyException {
-            class: cls,
-            type_name: "GeneratorExit".to_owned(),
-            args: Vec::new(),
-            exceptions: None,
-        }))
+        rt.alloc(PyObject::Exception(PyException::new(
+            cls,
+            "GeneratorExit".to_owned(),
+            Vec::new(),
+            None,
+        )))
     });
     match gen_step_raw(gen_val, PyVal::NONE, Some(gen_exit)) {
         GenStep::Yielded(_, _) => {
@@ -901,12 +901,12 @@ pub fn construct_exception_group(cls: PyVal, type_name: &str, pos_args: &[PyVal]
     }
     {
         let tup = crate::heap::alloc(PyObject::Tuple(excs.clone()));
-        crate::heap::alloc(PyObject::Exception(PyException {
-            class: cls,
-            type_name: type_name.to_owned(),
-            args: vec![msg, tup],
-            exceptions: Some(excs),
-        }))
+        crate::heap::alloc(PyObject::Exception(PyException::new(
+            cls,
+            type_name.to_owned(),
+            vec![msg, tup],
+            Some(excs),
+        )))
     }
 }
 
@@ -970,12 +970,12 @@ fn split_recursive(exc: PyVal, cond: PyVal, wrap_plain: bool) -> (PyVal, PyVal) 
                     let eg_cls = rt.exc_classes.get("ExceptionGroup").copied().unwrap_or(cls);
                     let empty_msg = rt.make_str("");
                     let tup = rt.alloc(PyObject::Tuple(vec![exc]));
-                    rt.alloc(PyObject::Exception(PyException {
-                        class: eg_cls,
-                        type_name: "ExceptionGroup".to_owned(),
-                        args: vec![empty_msg, tup],
-                        exceptions: Some(vec![exc]),
-                    }))
+                    rt.alloc(PyObject::Exception(PyException::new(
+                        eg_cls,
+                        "ExceptionGroup".to_owned(),
+                        vec![empty_msg, tup],
+                        Some(vec![exc]),
+                    )))
                 });
                 return (eg, PyVal::NONE);
             }
@@ -1010,12 +1010,12 @@ fn split_recursive(exc: PyVal, cond: PyVal, wrap_plain: bool) -> (PyVal, PyVal) 
         }
         {
             let tup = crate::heap::alloc(PyObject::Tuple(items.clone()));
-            crate::heap::alloc(PyObject::Exception(PyException {
-                class: cls,
-                type_name: tname.clone(),
-                args: vec![msg, tup],
-                exceptions: Some(items),
-            }))
+            crate::heap::alloc(PyObject::Exception(PyException::new(
+                cls,
+                tname.clone(),
+                vec![msg, tup],
+                Some(items),
+            )))
         }
     };
 

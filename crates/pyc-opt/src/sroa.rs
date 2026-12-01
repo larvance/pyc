@@ -355,6 +355,10 @@ fn is_inlinable_value_method(mf: &IrFunction) -> bool {
                     | IrOp::GenSuspend { .. }
                     | IrOp::GenGetState(_)
                     | IrOp::Raise(_)
+                    | IrOp::RaiseFrom(_, _)
+                    | IrOp::PushHandledExc(_)
+                    | IrOp::PopHandledExc
+                    | IrOp::FrameSetLocal(_, _)
                     | IrOp::AssertFail(_)
                     | IrOp::StoreGlobal(_, _)
                     | IrOp::DelGlobal(_)

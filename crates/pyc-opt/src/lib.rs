@@ -38,6 +38,11 @@ pub fn optimize_module_with_pgo(
         pgo_opt::attach_branch_weights(module, prof);
         pgo_opt::apply_pgo_call_devirt(module, prof);
     }
+    if module.uses_tracing || module.trace_enabled {
+        // Keep exact Python frames, dynamic CALL dispatch, and statement line events.
+        passes::optimize_all_functions(module);
+        return;
+    }
     inline::inline_module(module);
     sroa::sroa_module(module);
     if instrument_path.is_none() {

@@ -93,7 +93,10 @@ pub fn find_unwind_blocks(func: &IrFunction) -> FxHashSet<BlockId> {
             if matches!(inst.op, IrOp::CheckExc) {
                 check_exc_vals.insert(inst.result);
             }
-            if matches!(inst.op, IrOp::Raise(_) | IrOp::AssertFail(_)) {
+            if matches!(
+                inst.op,
+                IrOp::Raise(_) | IrOp::RaiseFrom(_, _) | IrOp::AssertFail(_)
+            ) {
                 ended_with_raise = true;
             }
         }

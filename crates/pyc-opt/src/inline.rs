@@ -45,7 +45,14 @@ pub fn inline_module(module: &mut IrModule) {
 }
 
 fn is_inline_eligible(caller_id: FuncId, callee: &IrFunction, module: &IrModule) -> bool {
-    if callee.id == caller_id || callee.id == module.entry || callee.is_specialized {
+    if callee.id == caller_id
+        || callee.id == module.entry
+        || callee.is_specialized
+        || callee.no_inline
+        || module.uses_tracing
+        || module.uses_frame_introspection
+        || module.trace_enabled
+    {
         return false;
     }
     // Never inline one-shot class body functions (`__class_dict__`); SROA discovers classes via them.
@@ -77,6 +84,10 @@ fn is_inline_eligible(caller_id: FuncId, callee: &IrFunction, module: &IrModule)
                 | IrOp::GenSuspend { .. }
                 | IrOp::GenGetState(_)
                 | IrOp::Raise(_)
+                | IrOp::RaiseFrom(_, _)
+                | IrOp::PushHandledExc(_)
+                | IrOp::PopHandledExc
+                | IrOp::FrameSetLocal(_, _)
                 | IrOp::AssertFail(_)
                 | IrOp::CallDirect { .. }
                 | IrOp::CallDyn { .. } => return false,

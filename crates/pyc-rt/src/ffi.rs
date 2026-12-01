@@ -123,24 +123,10 @@ pub extern "C" fn pyc_rt_finish() -> i32 {
                 }
             };
         }
-        let msg = fmt::py_str(exc);
-        let frames = crate::heap::with_thread(|ts| ts.captured_tb.clone());
+        let lines = crate::frame::format_exception_chain(exc, None, None, true);
         let mut stderr = std::io::stderr().lock();
-        if !frames.is_empty() {
-            let _ = writeln!(stderr, "Traceback (most recent call last):");
-            for f in &frames {
-                let line = f.line.max(1);
-                let _ = writeln!(
-                    stderr,
-                    "  File \"{}\", line {}, in {}",
-                    f.file, line, f.func
-                );
-            }
-        }
-        if msg.is_empty() {
-            let _ = writeln!(stderr, "{tname}");
-        } else {
-            let _ = writeln!(stderr, "{tname}: {msg}");
+        for line in &lines {
+            let _ = stderr.write_all(line.as_bytes());
         }
         1
     } else {
@@ -877,6 +863,25 @@ pub extern "C" fn pyc_rt_raise(has_val: u8, val: u64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_raise_from(exc: u64, cause: u64) {
+    ops::raise_from(
+        Some(PyVal::from_bits(exc)),
+        Some(PyVal::from_bits(cause)),
+        true,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_push_handled_exc(exc: u64) {
+    ops::push_handled_exc(PyVal::from_bits(exc));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_pop_handled_exc() {
+    ops::pop_handled_exc();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_exc_matches(exc: u64, ty: u64) -> u8 {
     u8::from(ops::exc_matches(
         PyVal::from_bits(exc),
@@ -1017,29 +1022,32 @@ pub unsafe extern "C" fn pyc_rt_tb_push(
     func_ptr: *const u8,
     func_len: usize,
     line: u32,
+    argcount: u32,
 ) {
     let file = intern_tb_name(unsafe { read_str(file_ptr, file_len) });
     let func = intern_tb_name(unsafe { read_str(func_ptr, func_len) });
-    crate::heap::with_thread_mut(|ts| {
-        ts.tb_stack
-            .push(crate::heap::TracebackFrame { file, func, line });
-    });
+    crate::frame::on_tb_push(file, func, line, argcount);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_tb_set_line(line: u32) {
-    crate::heap::with_thread_mut(|ts| {
-        if let Some(top) = ts.tb_stack.last_mut() {
-            top.line = line;
-        }
-    });
+    crate::frame::on_tb_set_line(line);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_tb_pop() {
-    crate::heap::with_thread_mut(|ts| {
-        let _ = ts.tb_stack.pop();
-    });
+    crate::frame::on_tb_pop_ret(PyVal::NONE);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_tb_pop_ret(ret_val: u64) {
+    crate::frame::on_tb_pop_ret(PyVal::from_bits(ret_val));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyc_rt_frame_set_local(name_ptr: *const u8, name_len: usize, val: u64) {
+    let name = intern_tb_name(unsafe { read_str(name_ptr, name_len) });
+    crate::frame::frame_set_local(name, PyVal::from_bits(val));
 }
 
 #[unsafe(no_mangle)]

@@ -11,6 +11,8 @@ pub mod coro;
 pub mod dict_storage;
 pub mod ffi;
 pub mod fmt;
+#[deny(unsafe_code)]
+pub mod frame;
 pub mod gc;
 #[deny(unsafe_code)]
 pub mod heap;

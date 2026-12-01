@@ -1318,3 +1318,16 @@ pub(crate) fn build_re_module(name: &str) -> PyVal {
         ],
     )
 }
+
+/// Internal helper for `warnings.filterwarnings` (matches pattern at start of `text`, like `re.match`).
+pub(crate) fn regex_match_prefix(pat: &str, text: &str, icase: bool) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    let flags = if icase { FLAG_IGNORECASE } else { 0 };
+    let Ok(rx) = compile_regex(pat, flags) else {
+        return false;
+    };
+    let chars: Vec<char> = text.chars().collect();
+    match_at(&rx, &chars, 0, false).is_some()
+}

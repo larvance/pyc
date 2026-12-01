@@ -179,6 +179,8 @@ pub enum BuiltinType {
     DictKeys,
     DictValues,
     DictItems,
+    Frame,
+    Traceback,
 }
 
 /// Built-in method kind attached to strings, lists, dicts, sets, threading primitives, etc.
@@ -336,6 +338,10 @@ pub enum BuiltinMethodKind {
     ContextRun,
     ContextCopy,
     ContextGet,
+    // Phase 25: exception & frame methods
+    ExcWithTraceback,
+    ExcAddNote,
+    FrameClear,
 }
 
 /// Compiled Python closure / function object.
@@ -412,6 +418,50 @@ impl PyInstance {
     }
 }
 
+/// Lightweight snapshot of a shadow-stack frame captured at exception raise time for lazy
+/// `PyObject::Traceback` / `PyObject::Frame` materialization.
+#[derive(Clone, Debug)]
+pub struct TracebackFrameSnapshot {
+    pub file: Arc<str>,
+    pub func: Arc<str>,
+    pub first_line: u32,
+    pub line: u32,
+    pub lasti: i32,
+    pub argcount: u32,
+    pub is_module: bool,
+    pub globals: Option<PyVal>,
+    pub locals: Vec<(Arc<str>, PyVal)>,
+}
+
+/// Python `frame` object materialized lazily by `sys._getframe()`, `exc.__traceback__`,
+/// `inspect.currentframe()`, `sys.settrace()`, or `inspect.stack()`.
+#[derive(Clone, Debug)]
+pub struct PyFrame {
+    pub code: PyVal,
+    pub globals: PyVal,
+    pub locals: PyVal,
+    pub builtins: PyVal,
+    pub back: Option<PyVal>,
+    pub lineno: i64,
+    pub lasti: i64,
+    pub trace: Option<PyVal>,
+    pub trace_lines: bool,
+    pub trace_opcodes: bool,
+    /// Optional index into the owning thread's live `tb_stack` (for syncing `f_trace` mutations).
+    pub live_depth: Option<usize>,
+    /// Non-zero unique per-thread ID while this frame is live on `tb_stack`; `0` once exited/frozen.
+    pub frame_id: u64,
+}
+
+/// Python `traceback` object (`tb_frame`, `tb_lineno`, `tb_lasti`, `tb_next`).
+#[derive(Clone, Debug)]
+pub struct PyTraceback {
+    pub frame: PyVal,
+    pub lineno: i64,
+    pub lasti: i64,
+    pub next: Option<PyVal>,
+}
+
 /// Python exception instance (also backs PEP 654 `ExceptionGroup` / `BaseExceptionGroup`).
 #[derive(Clone, Debug)]
 pub struct PyException {
@@ -419,6 +469,48 @@ pub struct PyException {
     pub type_name: String,
     pub args: Vec<PyVal>,
     pub exceptions: Option<Vec<PyVal>>,
+    /// Lazily materialized or explicitly attached `PyObject::Traceback`.
+    pub traceback: Option<PyVal>,
+    /// Captured shadow-stack frames for lazy `__traceback__` construction (outermost -> innermost).
+    pub tb_frames: Vec<TracebackFrameSnapshot>,
+    /// Stack depth of the outermost frame currently recorded in `tb_frames` (for unwind prepending).
+    pub tb_base_depth: Option<usize>,
+    /// Explicit exception cause (`raise B from A`).
+    pub cause: Option<PyVal>,
+    /// Implicit exception context (raised during handling of another exception).
+    pub context: Option<PyVal>,
+    /// True when `raise B from X` (including `from None`) was used or `__cause__` was assigned.
+    pub suppress_context: bool,
+    /// Optional PEP 678 `__notes__` list (`add_note()`).
+    pub notes: Option<PyVal>,
+    /// Arbitrary extra user attributes assigned to this exception instance.
+    pub extra_attrs: Vec<(String, PyVal)>,
+}
+
+impl PyException {
+    /// Creates a fresh exception instance with empty traceback/chaining fields.
+    #[inline]
+    pub fn new(
+        class: PyVal,
+        type_name: String,
+        args: Vec<PyVal>,
+        exceptions: Option<Vec<PyVal>>,
+    ) -> Self {
+        Self {
+            class,
+            type_name,
+            args,
+            exceptions,
+            traceback: None,
+            tb_frames: Vec::new(),
+            tb_base_depth: None,
+            cause: None,
+            context: None,
+            suppress_context: false,
+            notes: None,
+            extra_attrs: Vec::new(),
+        }
+    }
 }
 
 /// Resumable state-machine kind (Phase 8).
@@ -603,6 +695,8 @@ pub enum PyObject {
     CodeObj {
         name: String,
         qualname: String,
+        filename: String,
+        firstlineno: i64,
         argcount: i64,
         varnames: Vec<String>,
     },
@@ -641,6 +735,9 @@ pub enum PyObject {
         filename: String,
         mode: String,
     },
+    // Phase 25: Lazy Frame & Traceback Objects
+    Frame(PyFrame),
+    Traceback(PyTraceback),
 }
 
 /// Visits every child [`PyVal`] owned by `obj` (single source of truth for RC and cycle GC!).
@@ -707,6 +804,29 @@ pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
             if let Some(excs) = &exc.exceptions {
                 for &e in excs {
                     f(e);
+                }
+            }
+            if let Some(tb) = exc.traceback {
+                f(tb);
+            }
+            if let Some(c) = exc.cause {
+                f(c);
+            }
+            if let Some(ctx) = exc.context {
+                f(ctx);
+            }
+            if let Some(notes) = exc.notes {
+                f(notes);
+            }
+            for &(_, v) in &exc.extra_attrs {
+                f(v);
+            }
+            for snap in &exc.tb_frames {
+                if let Some(g) = snap.globals {
+                    f(g);
+                }
+                for &(_, v) in &snap.locals {
+                    f(v);
                 }
             }
         }
@@ -828,6 +948,24 @@ pub fn visit_object_children(obj: &PyObject, mut f: impl FnMut(PyVal)) {
                 f(v);
             }
         }
+        PyObject::Frame(fr) => {
+            f(fr.code);
+            f(fr.globals);
+            f(fr.locals);
+            f(fr.builtins);
+            if let Some(b) = fr.back {
+                f(b);
+            }
+            if let Some(t) = fr.trace {
+                f(t);
+            }
+        }
+        PyObject::Traceback(tb) => {
+            f(tb.frame);
+            if let Some(n) = tb.next {
+                f(n);
+            }
+        }
         PyObject::BigInt(_)
         | PyObject::Complex(_, _)
         | PyObject::Str(_)
@@ -875,6 +1013,8 @@ pub const fn is_gc_tracked(obj: &PyObject) -> bool {
             | PyObject::AsyncGather(_)
             | PyObject::Context(_)
             | PyObject::NativeObj { .. }
+            | PyObject::Frame(_)
+            | PyObject::Traceback(_)
     )
 }
 
@@ -1215,14 +1355,12 @@ impl RuntimeState {
             .or_else(|| self.exc_classes.get("Exception").copied())
             .unwrap_or(PyVal::NONE);
         let msg_val = make_str(msg);
-        let exc = crate::arena::alloc(PyObject::Exception(PyException {
-            class: cls,
-            type_name: exc_name.to_owned(),
-            args: vec![msg_val],
-            exceptions: None,
-        }));
+        let mut pe = PyException::new(cls, exc_name.to_owned(), vec![msg_val], None);
+        crate::frame::populate_new_exception_meta(&mut pe);
+        let exc = crate::arena::alloc(PyObject::Exception(pe));
         crate::arena::inc_ref_val(exc);
         set_thread_exc(Some(exc));
+        crate::frame::on_raise_event(exc);
         PyVal::NONE
     }
 
@@ -1300,6 +1438,8 @@ impl RuntimeState {
                 PyObject::Super { .. } => Ok(BuiltinType::Super),
                 PyObject::NotImplemented => Ok(BuiltinType::NotImplementedType),
                 PyObject::CodeObj { .. } | PyObject::CompiledCode { .. } => Ok(BuiltinType::Code),
+                PyObject::Frame(_) => Ok(BuiltinType::Frame),
+                PyObject::Traceback(_) => Ok(BuiltinType::Traceback),
                 PyObject::Generator(g) => Ok(match g.kind {
                     PyGenKind::Generator => BuiltinType::Generator,
                     PyGenKind::Coroutine => BuiltinType::Coroutine,
@@ -1582,14 +1722,12 @@ pub fn raise_msg(exc_name: &str, msg: impl Into<String>) -> PyVal {
             .unwrap_or(PyVal::NONE)
     });
     let msg_val = make_str(msg);
-    let exc = crate::arena::alloc(PyObject::Exception(PyException {
-        class: cls,
-        type_name: exc_name.to_owned(),
-        args: vec![msg_val],
-        exceptions: None,
-    }));
+    let mut pe = PyException::new(cls, exc_name.to_owned(), vec![msg_val], None);
+    crate::frame::populate_new_exception_meta(&mut pe);
+    let exc = crate::arena::alloc(PyObject::Exception(pe));
     crate::arena::inc_ref_val(exc);
     set_thread_exc(Some(exc));
+    crate::frame::on_raise_event(exc);
     PyVal::NONE
 }
 
@@ -1874,12 +2012,49 @@ pub fn get_type_epoch() -> u64 {
     TYPE_EPOCH.load(Ordering::Acquire)
 }
 
-/// Shadow-stack frame entry for CPython-exact multi-frame tracebacks.
+/// Shadow-stack frame entry for CPython-exact multi-frame tracebacks, lazy `Frame`
+/// materialization, `f_locals`, `sys.settrace`, and PEP 669 `sys.monitoring`.
 #[derive(Clone, Debug)]
 pub struct TracebackFrame {
     pub file: std::sync::Arc<str>,
     pub func: std::sync::Arc<str>,
+    pub first_line: u32,
     pub line: u32,
+    pub last_traced_line: u32,
+    pub lasti: i32,
+    pub argcount: u32,
+    pub is_module: bool,
+    pub globals: Option<PyVal>,
+    pub locals: Vec<(std::sync::Arc<str>, PyVal)>,
+    pub local_trace: Option<PyVal>,
+    pub code_obj: Option<PyVal>,
+    /// Unique non-zero per-thread ID for live `PyFrame` identity and live `f_lineno`/`f_locals` reads.
+    pub frame_id: u64,
+    /// Cached lazily materialized `PyObject::Frame` while this frame is live on the stack.
+    pub frame_obj: Option<PyVal>,
+}
+
+impl TracebackFrame {
+    /// Captures a lightweight immutable snapshot for lazy exception `__traceback__` objects.
+    pub fn snapshot(&self) -> TracebackFrameSnapshot {
+        if let Some(g) = self.globals {
+            crate::arena::inc_ref_val(g);
+        }
+        for &(_, v) in &self.locals {
+            crate::arena::inc_ref_val(v);
+        }
+        TracebackFrameSnapshot {
+            file: Arc::clone(&self.file),
+            func: Arc::clone(&self.func),
+            first_line: self.first_line,
+            line: self.line,
+            lasti: self.lasti,
+            argcount: self.argcount,
+            is_module: self.is_module,
+            globals: self.globals,
+            locals: self.locals.clone(),
+        }
+    }
 }
 
 /// Adaptive exact accumulator for streaming `sum()` and `sum(genexpr)` loops (zero BigInt alloc up to 128 bits!).
@@ -1897,11 +2072,15 @@ fn shared_rt() -> &'static RwLock<RuntimeState> {
 
 /// Per-OS-thread execution state (exceptions, closure env frames, temp pools, super() frames,
 /// PEP 567 contextvars, cooperative `asyncio` task queue, active module globals stack,
-/// Phase 12 overflow deopt flag, shadow traceback stack, and streaming sum accumulators).
+/// Phase 12 overflow deopt flag, shadow traceback stack, streaming sum accumulators,
+/// active handled-exception stack, and per-thread `sys.settrace`/`sys.setprofile` hooks).
 #[derive(Debug)]
 pub struct ThreadLocalState {
     pub tid: u32,
     pub pending_exc: Option<PyVal>,
+    /// Stack of active exceptions currently being handled inside enclosing `except` clauses
+    /// (for `sys.exc_info()`, `sys.exception()`, bare `raise`, and implicit `__context__`).
+    pub handled_exc_stack: Vec<PyVal>,
     pub env_stack: Vec<Vec<PyVal>>,
     pub temp_frames: Vec<Vec<ObjId>>,
     /// Active Python call frames: `(defining_class, first_positional_arg)` for 0-arg `super()` & `__class__`.
@@ -1918,12 +2097,20 @@ pub struct ThreadLocalState {
     pub globals_stack: Vec<Option<PyVal>>,
     /// Phase 12 hardware-overflow deoptimization flag for pure specialized `i64` functions.
     pub deopt_requested: bool,
-    /// Live shadow call stack for CPython-exact tracebacks.
+    /// Live shadow call stack for CPython-exact tracebacks & lazy `Frame` introspection.
     pub tb_stack: Vec<TracebackFrame>,
     /// Captured traceback snapshot at the exact point the active exception was raised.
     pub captured_tb: Vec<TracebackFrame>,
     /// Active fast streaming `sum()` accumulators.
     pub sum_accs: Vec<SumAcc>,
+    /// Per-thread `sys.settrace` callback (`None` when disabled).
+    pub trace_fn: Option<PyVal>,
+    /// Per-thread `sys.setprofile` callback (`None` when disabled).
+    pub profile_fn: Option<PyVal>,
+    /// Re-entrancy guard preventing trace/profile/monitoring callbacks from tracing themselves.
+    pub in_trace_hook: bool,
+    /// Monotonic counter assigning unique non-zero IDs to live shadow frames on this thread.
+    pub next_frame_id: u64,
 }
 
 impl ThreadLocalState {
@@ -1931,6 +2118,7 @@ impl ThreadLocalState {
         Self {
             tid: NEXT_TID.fetch_add(1, Ordering::Relaxed),
             pending_exc: None,
+            handled_exc_stack: Vec::new(),
             env_stack: Vec::new(),
             temp_frames: Vec::new(),
             call_stack: Vec::new(),
@@ -1943,6 +2131,10 @@ impl ThreadLocalState {
             tb_stack: Vec::new(),
             captured_tb: Vec::new(),
             sum_accs: Vec::new(),
+            trace_fn: None,
+            profile_fn: None,
+            in_trace_hook: false,
+            next_frame_id: 1,
         }
     }
 }
@@ -1975,6 +2167,40 @@ pub fn snapshot_current_thread_roots() -> Vec<ObjId> {
             && let Some(id) = exc.as_obj()
         {
             roots.push(id);
+        }
+        for &exc in &ts.handled_exc_stack {
+            if let Some(id) = exc.as_obj() {
+                roots.push(id);
+            }
+        }
+        if let Some(tf) = ts.trace_fn
+            && let Some(id) = tf.as_obj()
+        {
+            roots.push(id);
+        }
+        if let Some(pf) = ts.profile_fn
+            && let Some(id) = pf.as_obj()
+        {
+            roots.push(id);
+        }
+        for tf in &ts.tb_stack {
+            if let Some(g) = tf.globals.and_then(PyVal::as_obj) {
+                roots.push(g);
+            }
+            if let Some(lt) = tf.local_trace.and_then(PyVal::as_obj) {
+                roots.push(lt);
+            }
+            if let Some(co) = tf.code_obj.and_then(PyVal::as_obj) {
+                roots.push(co);
+            }
+            if let Some(fo) = tf.frame_obj.and_then(PyVal::as_obj) {
+                roots.push(fo);
+            }
+            for &(_, v) in &tf.locals {
+                if let Some(id) = v.as_obj() {
+                    roots.push(id);
+                }
+            }
         }
         for frame in &ts.env_stack {
             for &v in frame {
@@ -2174,6 +2400,7 @@ pub fn reset_runtime() {
     });
     with_thread_mut(|ts| {
         ts.pending_exc = None;
+        ts.handled_exc_stack.clear();
         ts.env_stack.clear();
         ts.temp_frames.clear();
         ts.call_stack.clear();
@@ -2182,7 +2409,13 @@ pub fn reset_runtime() {
         ts.context_vars.clear();
         ts.event_loop_tasks.clear();
         ts.globals_stack.clear();
+        ts.tb_stack.clear();
+        ts.captured_tb.clear();
+        ts.trace_fn = None;
+        ts.profile_fn = None;
+        ts.in_trace_hook = false;
     });
+    crate::frame::reset_frame_state();
     init_runtime();
 }
 

@@ -373,6 +373,8 @@ pub fn split_coroutine(
         global_name: None,
         is_pure: false,
         source_line: body_fn.source_line,
+        frame_layout: body_fn.frame_layout,
+        no_inline: body_fn.no_inline,
         branch_weights: Vec::new(),
         locals: Vec::new(),
         blocks: Vec::new(),
@@ -474,6 +476,7 @@ fn visit_op_vals(op: &IrOp, f: &mut impl FnMut(ValueId)) {
         | IrOp::CheckExc
         | IrOp::GetExc
         | IrOp::ClearExc
+        | IrOp::PopHandledExc
         | IrOp::LastStopValue
         | IrOp::SetLine(_)
         | IrOp::SumInit
@@ -543,6 +546,8 @@ fn visit_op_vals(op: &IrOp, f: &mut impl FnMut(ValueId)) {
         | IrOp::DelAttr(a, _)
         | IrOp::ImportFromAttr(a, _)
         | IrOp::ImportStar(a)
+        | IrOp::PushHandledExc(a)
+        | IrOp::FrameSetLocal(_, a)
         | IrOp::GenGetState(a)
         | IrOp::GenSetState(a, _)
         | IrOp::GenLoadSlot(a, _)
@@ -583,6 +588,7 @@ fn visit_op_vals(op: &IrOp, f: &mut impl FnMut(ValueId)) {
         | IrOp::GetItem(a, b)
         | IrOp::DelItem(a, b)
         | IrOp::SetAttr(a, _, b)
+        | IrOp::RaiseFrom(a, b)
         | IrOp::ExcMatches(a, b)
         | IrOp::ExcGroupSplit(a, b)
         | IrOp::GenStoreSlot(a, _, b)
@@ -714,6 +720,7 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::CheckExc
         | IrOp::GetExc
         | IrOp::ClearExc
+        | IrOp::PopHandledExc
         | IrOp::LastStopValue
         | IrOp::SetLine(_)
         | IrOp::SumInit
@@ -783,6 +790,8 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::DelAttr(a, _)
         | IrOp::ImportFromAttr(a, _)
         | IrOp::ImportStar(a)
+        | IrOp::PushHandledExc(a)
+        | IrOp::FrameSetLocal(_, a)
         | IrOp::GenGetState(a)
         | IrOp::GenSetState(a, _)
         | IrOp::GenLoadSlot(a, _)
@@ -823,6 +832,7 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::GetItem(a, b)
         | IrOp::DelItem(a, b)
         | IrOp::SetAttr(a, _, b)
+        | IrOp::RaiseFrom(a, b)
         | IrOp::ExcMatches(a, b)
         | IrOp::ExcGroupSplit(a, b)
         | IrOp::GenStoreSlot(a, _, b)

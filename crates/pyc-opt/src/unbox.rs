@@ -1045,6 +1045,9 @@ fn op_may_raise(
         | IrOp::CheckExc
         | IrOp::GetExc
         | IrOp::ClearExc
+        | IrOp::PushHandledExc(_)
+        | IrOp::PopHandledExc
+        | IrOp::FrameSetLocal(_, _)
         | IrOp::ExcMatches(_, _)
         | IrOp::MakeGenerator { .. }
         | IrOp::GenGetState(_)
@@ -1123,6 +1126,7 @@ fn op_may_raise(
         | IrOp::GenSuspend { .. }
         | IrOp::SumAddDyn(_, _)
         | IrOp::Raise(_)
+        | IrOp::RaiseFrom(_, _)
         | IrOp::AssertFail(_) => true,
     }
 }

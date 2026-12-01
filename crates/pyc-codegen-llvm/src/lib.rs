@@ -801,6 +801,9 @@ impl ModuleEmitter {
              declare i64 @pyc_rt_get_exc()\n\
              declare void @pyc_rt_clear_exc()\n\
              declare void @pyc_rt_raise(i8, i64)\n\
+             declare void @pyc_rt_raise_from(i64, i64)\n\
+             declare void @pyc_rt_push_handled_exc(i64)\n\
+             declare void @pyc_rt_pop_handled_exc()\n\
              declare i8 @pyc_rt_exc_matches(i64, i64)\n\
              declare i64 @pyc_rt_exc_group_split(i64, i64)\n\
              declare void @pyc_rt_assert_fail(i8, i64)\n\
@@ -817,9 +820,11 @@ impl ModuleEmitter {
              declare i8 @pyc_rt_take_deopt()\n\
              declare i64 @pyc_rt_global_fn_epoch()\n\
              declare i64 @pyc_rt_type_epoch()\n\
-             declare void @pyc_rt_tb_push(ptr, i64, ptr, i64, i32)\n\
+             declare void @pyc_rt_tb_push(ptr, i64, ptr, i64, i32, i32)\n\
              declare void @pyc_rt_tb_set_line(i32)\n\
              declare void @pyc_rt_tb_pop()\n\
+             declare void @pyc_rt_tb_pop_ret(i64)\n\
+             declare void @pyc_rt_frame_set_local(ptr, i64, i64)\n\
              declare i64 @pyc_rt_i64_add_bigint(i64, i64)\n\
              declare i64 @pyc_rt_i64_sub_bigint(i64, i64)\n\
              declare i64 @pyc_rt_i64_mul_bigint(i64, i64)\n\
@@ -978,7 +983,7 @@ impl ModuleEmitter {
         let disp_name = if ir_fn.id == ir_module.entry {
             "<module>"
         } else {
-            ir_fn.name.as_str()
+            ir_fn.name.split('$').next().unwrap_or(&ir_fn.name)
         };
         let decl_line = ir_fn.source_line.max(1);
         let sp_md = self.alloc_subprogram_md(disp_name, &sym, decl_line);
@@ -1001,12 +1006,20 @@ impl ModuleEmitter {
             || ir_fn.locals.iter().any(|l| l.ty == IrType::Dyn)
             || ir_fn.param_types.contains(&IrType::Dyn);
         let fn_can_raise = ir_fn.blocks.iter().any(|bb| {
-            bb.insts
-                .iter()
-                .any(|i| matches!(i.op, IrOp::Raise(_) | IrOp::AssertFail(_) | IrOp::CheckExc))
+            bb.insts.iter().any(|i| {
+                matches!(
+                    i.op,
+                    IrOp::Raise(_) | IrOp::RaiseFrom(_, _) | IrOp::AssertFail(_) | IrOp::CheckExc
+                )
+            })
         });
-        let emit_tb = !ir_fn.is_specialized || fn_can_raise;
-        let live_setlines = if emit_tb {
+        let all_lines_live = ir_module.uses_tracing || ir_module.trace_enabled;
+        let emit_tb = !ir_fn.is_specialized
+            || fn_can_raise
+            || all_lines_live
+            || ir_module.uses_frame_introspection
+            || ir_fn.frame_layout.is_some();
+        let live_setlines = if emit_tb && !all_lines_live {
             compute_live_setlines(ir_fn)
         } else {
             FxHashSet::default()
@@ -1037,17 +1050,18 @@ impl ModuleEmitter {
             );
         }
 
-        if uses_dyn {
-            self.body.push_str("  call void @pyc_rt_frame_enter()\n");
-        }
         if emit_tb {
             let (fp, fl) = self.intern_bytes(ir_module.file_name.as_bytes());
             let (np, nl) = self.intern_bytes(disp_name.as_bytes());
             let _ = writeln!(
                 self.body,
-                "  call void @pyc_rt_tb_push(ptr {fp}, i64 {fl}, ptr {np}, i64 {nl}, i32 {})",
-                ir_fn.source_line
+                "  call void @pyc_rt_tb_push(ptr {fp}, i64 {fl}, ptr {np}, i64 {nl}, i32 {}, i32 {})",
+                decl_line,
+                ir_fn.param_types.len()
             );
+        }
+        if uses_dyn {
+            self.body.push_str("  call void @pyc_rt_frame_enter()\n");
         }
 
         let need_deopt = !ir_module.fast_i64
@@ -1099,6 +1113,7 @@ impl ModuleEmitter {
                     func_id_offset,
                     need_deopt,
                     emit_tb,
+                    all_lines_live,
                     &live_setlines,
                     &val_tys,
                     &mut tmp_counter,
@@ -1166,6 +1181,37 @@ impl ModuleEmitter {
                 }
                 Terminator::Return(rv) => {
                     let v = fmt_val(rv, ir_fn.return_type, &val_tys);
+                    if emit_tb {
+                        let ret_boxed = match ir_fn.return_type {
+                            IrType::Dyn => v.clone(),
+                            IrType::Int64 => {
+                                let tid = next_tmp(&mut tmp_counter);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  %rb_{tid} = call i64 @pyc_rt_box_int(i64 {v})"
+                                );
+                                format!("%rb_{tid}")
+                            }
+                            IrType::Float64 => {
+                                let tid = next_tmp(&mut tmp_counter);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  %rb_{tid} = call i64 @pyc_rt_box_float(double {v})"
+                                );
+                                format!("%rb_{tid}")
+                            }
+                            IrType::Bool => {
+                                let tid = next_tmp(&mut tmp_counter);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  %rb_{tid} = call i64 @pyc_rt_box_bool(i8 {v})"
+                                );
+                                format!("%rb_{tid}")
+                            }
+                        };
+                        let _ =
+                            writeln!(self.body, "  call void @pyc_rt_tb_pop_ret(i64 {ret_boxed})");
+                    }
                     if uses_dyn {
                         if ir_fn.return_type == IrType::Dyn {
                             let _ = writeln!(self.body, "  call void @pyc_rt_inc_ref(i64 {v})");
@@ -1186,9 +1232,6 @@ impl ModuleEmitter {
                             PyVal::NONE.to_bits().to_string()
                         };
                         let _ = writeln!(self.body, "  call void @pyc_rt_frame_exit(i64 {exit_v})");
-                    }
-                    if emit_tb {
-                        self.body.push_str("  call void @pyc_rt_tb_pop()\n");
                     }
                     let _ = writeln!(self.body, "  ret {ret_ty} {v}");
                 }
@@ -1238,6 +1281,7 @@ impl ModuleEmitter {
         func_id_offset: u32,
         need_deopt: bool,
         emit_tb: bool,
+        all_lines_live: bool,
         live_setlines: &FxHashSet<ValueId>,
         val_tys: &FxHashMap<ValueId, IrType>,
         tmp: &mut u32,
@@ -1315,7 +1359,7 @@ impl ModuleEmitter {
                 }
             }
             IrOp::SetLine(ln) => {
-                if emit_tb && live_setlines.contains(&inst.result) {
+                if emit_tb && (all_lines_live || live_setlines.contains(&inst.result)) {
                     let _ = writeln!(self.body, "  call void @pyc_rt_tb_set_line(i32 {ln})");
                 }
                 let _ = writeln!(self.body, "  {r} = add i64 0, {none_bits}");
@@ -2097,6 +2141,62 @@ impl ModuleEmitter {
                 let _ = writeln!(
                     self.body,
                     "  call void @pyc_rt_raise(i8 {flag}, i64 {val})\n  {r} = add i64 0, {none_bits}"
+                );
+            }
+            IrOp::RaiseFrom(exc, cause) => {
+                let (e, c) = (get(*exc, IrType::Dyn), get(*cause, IrType::Dyn));
+                let _ = writeln!(
+                    self.body,
+                    "  call void @pyc_rt_raise_from(i64 {e}, i64 {c})\n  {r} = add i64 0, {none_bits}"
+                );
+            }
+            IrOp::PushHandledExc(exc) => {
+                let e = get(*exc, IrType::Dyn);
+                let _ = writeln!(
+                    self.body,
+                    "  call void @pyc_rt_push_handled_exc(i64 {e})\n  {r} = add i64 0, {none_bits}"
+                );
+            }
+            IrOp::PopHandledExc => {
+                let _ = writeln!(
+                    self.body,
+                    "  call void @pyc_rt_pop_handled_exc()\n  {r} = add i64 0, {none_bits}"
+                );
+            }
+            IrOp::FrameSetLocal(name, val) => {
+                let (np, nl) = self.intern_bytes(name.as_bytes());
+                let vty = val_tys.get(val).copied().unwrap_or(IrType::Dyn);
+                let raw = get(*val, vty);
+                let boxed = match vty {
+                    IrType::Dyn => raw,
+                    IrType::Int64 => {
+                        let id = next_tmp(tmp);
+                        let _ = writeln!(
+                            self.body,
+                            "  %fsl_{id} = call i64 @pyc_rt_box_int(i64 {raw})"
+                        );
+                        format!("%fsl_{id}")
+                    }
+                    IrType::Float64 => {
+                        let id = next_tmp(tmp);
+                        let _ = writeln!(
+                            self.body,
+                            "  %fsl_{id} = call i64 @pyc_rt_box_float(double {raw})"
+                        );
+                        format!("%fsl_{id}")
+                    }
+                    IrType::Bool => {
+                        let id = next_tmp(tmp);
+                        let _ = writeln!(
+                            self.body,
+                            "  %fsl_{id} = call i64 @pyc_rt_box_bool(i8 {raw})"
+                        );
+                        format!("%fsl_{id}")
+                    }
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  call void @pyc_rt_frame_set_local(ptr {np}, i64 {nl}, i64 {boxed})\n  {r} = add i64 0, {none_bits}"
                 );
             }
             IrOp::ExcMatches(a, b) => {

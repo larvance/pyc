@@ -445,9 +445,14 @@ pub enum IrOp {
     GetExc,
     ClearExc,
     Raise(Option<ValueId>),
+    RaiseFrom(ValueId, ValueId),
+    PushHandledExc(ValueId),
+    PopHandledExc,
     ExcMatches(ValueId, ValueId),
     ExcGroupSplit(ValueId, ValueId),
     AssertFail(Option<ValueId>),
+    /// Phase 25: mirrors a user local variable into the live frame (`FrameLayout` functions only).
+    FrameSetLocal(String, ValueId),
 
     // --- Generators & Coroutines (Phase 8 Resumable State Machines) ---
     /// Pre-split suspend point (eliminated completely by `coro_split` before verification/opt).
@@ -578,6 +583,21 @@ pub struct BasicBlock {
     pub terminator: Terminator,
 }
 
+/// Descriptor for a single user-visible local variable in a function's [`FrameLayout`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct FrameLocalDesc {
+    pub local_id: LocalId,
+    pub name: String,
+    pub is_cell: bool,
+}
+
+/// Optional frame-local descriptor table emitted ONLY for functions flagged by escape analysis
+/// (`locals()`, `eval()`, `exec()`, `sys._getframe()`, `inspect.*`) or compiled with `--trace` / `-g`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct FrameLayout {
+    pub locals: Vec<FrameLocalDesc>,
+}
+
 /// Compiled function (or module top-level / class body / comprehension body) in CFG+SSA form.
 #[derive(Clone, PartialEq, Debug)]
 pub struct IrFunction {
@@ -612,6 +632,10 @@ pub struct IrFunction {
     pub is_pure: bool,
     /// 1-based source line number of function definition (`1` for `<module>`).
     pub source_line: u32,
+    /// Optional Phase 25 frame-local descriptor table (`None` for non-introspected functions).
+    pub frame_layout: Option<FrameLayout>,
+    /// True when inlining must preserve this function's call frame (tracing / `_getframe`).
+    pub no_inline: bool,
     /// Optional PGO branch weight profile entries `(block_id, taken_count, not_taken_count)`.
     pub branch_weights: Vec<(BlockId, u64, u64)>,
     /// Local variable slot declarations.
@@ -689,6 +713,12 @@ pub struct IrModule {
     pub file_name: String,
     /// Opt-in unchecked wrapping `i64` mode (`--fast-i64`); false by default (100% sound BigInt overflow deopt).
     pub fast_i64: bool,
+    /// True if AST scan detected `sys.settrace` / `sys.setprofile` / `sys.monitoring`.
+    pub uses_tracing: bool,
+    /// True if AST scan detected `sys._getframe` / `inspect.currentframe` / `inspect.stack`.
+    pub uses_frame_introspection: bool,
+    /// True when compiled explicitly with `--trace` or `-g`.
+    pub trace_enabled: bool,
     pub functions: Vec<IrFunction>,
     /// Entry function (`__main__` module initializer, always `FuncId(0)`).
     pub entry: FuncId,

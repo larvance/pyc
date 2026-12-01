@@ -307,10 +307,14 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                     check_val(*value, Some(IrType::Dyn), "FormatValue value", errors);
                     check_val(*spec, Some(IrType::Dyn), "FormatValue spec", errors);
                 }
-                IrOp::Raise(Some(v)) | IrOp::AssertFail(Some(v)) => {
-                    check_val(*v, Some(IrType::Dyn), "Raise/Assert", errors);
+                IrOp::Raise(Some(v)) | IrOp::AssertFail(Some(v)) | IrOp::PushHandledExc(v) => {
+                    check_val(*v, Some(IrType::Dyn), "Raise/Assert/PushHandledExc", errors);
                 }
-                IrOp::ExcGroupSplit(a, b)
+                IrOp::FrameSetLocal(_, v) => {
+                    check_val(*v, None, "FrameSetLocal", errors);
+                }
+                IrOp::RaiseFrom(a, b)
+                | IrOp::ExcGroupSplit(a, b)
                 | IrOp::GenFinish(a, b)
                 | IrOp::SubIterSend(a, b)
                 | IrOp::GenStoreSlot(a, _, b) => {
@@ -376,6 +380,7 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                 | IrOp::CheckExc
                 | IrOp::GetExc
                 | IrOp::ClearExc
+                | IrOp::PopHandledExc
                 | IrOp::LastStopValue
                 | IrOp::SetLine(_)
                 | IrOp::SumInit

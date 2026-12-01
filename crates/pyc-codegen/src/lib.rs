@@ -11,7 +11,7 @@ pub use pyc_codegen_llvm::{
     LlvmEmitStage, LlvmFilterOptions, LlvmStartupConfig, LlvmSubModuleSpec,
     compile_ir_to_llvm_object_ex, emit_llvm_stage, emit_sub_module_llvm_ir,
 };
-use pyc_ir::{IrModule, NativeStubTable, lower_module_with_options, verify_module};
+use pyc_ir::{IrModule, NativeStubTable, lower_module_with_trace, verify_module};
 use pyc_opt::{optimize_module, optimize_module_with_pgo};
 use pyc_parser::{ParseOptions, parse_bytes};
 use pyc_pgo::PgoProfile;
@@ -46,6 +46,8 @@ pub struct AotOptions {
     pub optimize_level: u8,
     /// Emit DWARF v4 `.debug_line` / `.debug_info` sections (`-g`).
     pub debug_info: bool,
+    /// Force full line/frame tracing & `FrameLayout` emission across all functions (`--trace`).
+    pub trace: bool,
     /// Optional real source file path recorded into `IrModule.file_name` for tracebacks and DWARF.
     pub source_path: Option<PathBuf>,
     /// Capture textual Cranelift CLIF or LLVM IR in [`BuildReport`].
@@ -72,6 +74,7 @@ impl Default for AotOptions {
             optimize: true,
             optimize_level: 0,
             debug_info: false,
+            trace: false,
             source_path: None,
             emit_clif: false,
             fast_i64: false,
@@ -128,7 +131,7 @@ pub fn frontend_to_ir(
         format!("{module_name}.py")
     };
     let src_text = String::from_utf8_lossy(source_bytes);
-    let mut ir = lower_module_with_options(
+    let mut ir = lower_module_with_trace(
         module_name,
         file_name,
         &src_text,
@@ -137,6 +140,7 @@ pub fn frontend_to_ir(
         &sema,
         &options.native_stubs,
         options.optimize_level,
+        options.trace,
     );
     ir.fast_i64 = options.fast_i64;
     verify_module(&ir).map_err(|e| format!("pre-opt IR verify error: {}", e.join("; ")))?;

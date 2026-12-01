@@ -12,8 +12,8 @@ use pyc_sema::{ScopeId, ScopeKind, SemanticModel, VarClassification};
 use pyc_source::{Interner, SymbolId, TextRange};
 
 use crate::ir::{
-    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrModule, IrOp, IrType, LocalId, NativeTy,
-    Terminator, UnaryOpKind, ValueId,
+    BinOpKind, BlockId, CmpKind, FrameLayout, FrameLocalDesc, FuncId, IrFunction, IrModule, IrOp,
+    IrType, LocalId, NativeTy, Terminator, UnaryOpKind, ValueId,
 };
 use crate::native_stub::{NativeStubTable, parse_native_signature};
 
@@ -85,10 +85,38 @@ pub fn lower_module_with_options(
     stubs: &Arc<NativeStubTable>,
     optimize_level: u8,
 ) -> IrModule {
+    lower_module_with_trace(
+        name,
+        file_name,
+        source_text,
+        module,
+        interner,
+        sema,
+        stubs,
+        optimize_level,
+        false,
+    )
+}
+
+/// Lowers a module with explicit `trace_enabled` (`--trace` / `-g`) so every function emits
+/// `FrameLayout` local-mirror descriptors and full line-stepping hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_module_with_trace(
+    name: impl Into<String>,
+    file_name: impl Into<String>,
+    source_text: &str,
+    module: &Mod,
+    interner: &Interner,
+    sema: &SemanticModel,
+    stubs: &Arc<NativeStubTable>,
+    optimize_level: u8,
+    trace_enabled: bool,
+) -> IrModule {
     let mut lowerer =
         ModuleLowerer::new(name.into(), file_name.into(), source_text, interner, sema);
     lowerer.stubs = Arc::clone(stubs);
     lowerer.optimize_level = optimize_level.min(2);
+    lowerer.trace_enabled = trace_enabled;
     lowerer.lower_root(module);
     lowerer.finish()
 }
@@ -116,6 +144,7 @@ struct LoopTarget {
     break_bb: BlockId,
     continue_bb: BlockId,
     finally_depth: usize,
+    handled_exc_depth: usize,
 }
 
 struct ModuleLowerer<'a> {
@@ -137,6 +166,12 @@ struct ModuleLowerer<'a> {
     builtin_coercions: bool,
     /// CPython optimization level (`0`, `1` for `-O`, `2` for `-OO`).
     optimize_level: u8,
+    /// True when AST scan detects `settrace`/`setprofile`/`monitoring`.
+    uses_tracing: bool,
+    /// True when AST scan detects `_getframe`/`currentframe`/`inspect.stack`/`inspect.trace`.
+    uses_frame_introspection: bool,
+    /// True when compiled with `--trace` or `-g`.
+    trace_enabled: bool,
     /// Monotonic suffix counter for anonymous/synthetic functions (lambdas, comprehensions, classes).
     anon_counter: u32,
     /// Project-wide native stub table (empty unless the linker supplied one).
@@ -183,6 +218,9 @@ impl<'a> ModuleLowerer<'a> {
             sum_unshadowed,
             builtin_coercions,
             optimize_level: 0,
+            uses_tracing: false,
+            uses_frame_introspection: false,
+            trace_enabled: false,
             anon_counter: 0,
             stubs: Arc::new(NativeStubTable::default()),
             stub_module_aliases: FxHashMap::default(),
@@ -218,6 +256,8 @@ impl<'a> ModuleLowerer<'a> {
             global_name: None,
             is_pure: false,
             source_line: 1,
+            frame_layout: None,
+            no_inline: false,
             branch_weights: Vec::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
@@ -237,7 +277,14 @@ impl<'a> ModuleLowerer<'a> {
         debug_assert_eq!(entry_id, FuncId(0));
 
         if let Mod::Module(m) = module {
-            self.prescan_top_level_functions(&m.body);
+            let flags = scan_stmts_introspection(&m.body, self.interner);
+            self.uses_tracing = flags.uses_tracing || self.trace_enabled;
+            self.uses_frame_introspection = flags.uses_frame_introspection;
+            // Skip direct static-call prescanning when tracing/monitoring is active so every
+            // Python call routes through `CallDyn` -> `call_value` and fires PEP 669 `CALL` events.
+            if !self.uses_tracing {
+                self.prescan_top_level_functions(&m.body);
+            }
             if !self.stubs.is_empty() {
                 self.prescan_stub_imports(&m.body);
             }
@@ -378,9 +425,355 @@ impl<'a> ModuleLowerer<'a> {
             name: self.module_name,
             file_name: self.file_name,
             fast_i64: false,
+            uses_tracing: self.uses_tracing,
+            uses_frame_introspection: self.uses_frame_introspection,
+            trace_enabled: self.trace_enabled,
             functions: self.functions,
             entry: FuncId(0),
         }
+    }
+}
+
+#[derive(Copy, Clone, Default, Debug)]
+struct IntrospectionFlags {
+    uses_tracing: bool,
+    uses_frame_introspection: bool,
+    needs_frame_locals: bool,
+    imports_inspect: bool,
+}
+
+fn scan_stmts_introspection(stmts: &[Stmt], interner: &Interner) -> IntrospectionFlags {
+    let mut flags = IntrospectionFlags::default();
+    for s in stmts {
+        scan_stmt_introspection(s, interner, &mut flags);
+    }
+    flags
+}
+
+fn scan_stmt_introspection(stmt: &Stmt, interner: &Interner, flags: &mut IntrospectionFlags) {
+    match stmt {
+        Stmt::Import(imp) => {
+            for al in &imp.names {
+                let n = interner.resolve(al.name);
+                if n == "inspect" {
+                    flags.imports_inspect = true;
+                }
+                if n == "sys.monitoring" {
+                    flags.uses_tracing = true;
+                }
+            }
+        }
+        Stmt::ImportFrom(imp) => {
+            if let Some(m) = imp.module {
+                let mn = interner.resolve(m);
+                if mn == "inspect" {
+                    flags.imports_inspect = true;
+                    for al in &imp.names {
+                        if matches!(
+                            interner.resolve(al.name),
+                            "currentframe" | "stack" | "trace"
+                        ) {
+                            flags.uses_frame_introspection = true;
+                            flags.needs_frame_locals = true;
+                        }
+                    }
+                } else if mn == "sys" {
+                    for al in &imp.names {
+                        match interner.resolve(al.name) {
+                            "settrace" | "setprofile" | "monitoring" => {
+                                flags.uses_tracing = true;
+                                flags.needs_frame_locals = true;
+                            }
+                            "_getframe" => {
+                                flags.uses_frame_introspection = true;
+                                flags.needs_frame_locals = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Stmt::FunctionDef(f) => {
+            for d in &f.decorator_list {
+                scan_expr_introspection(d, interner, flags);
+            }
+            for s in &f.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::ClassDef(c) => {
+            for d in &c.decorator_list {
+                scan_expr_introspection(d, interner, flags);
+            }
+            for s in &c.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::Return(r) => {
+            if let Some(v) = &r.value {
+                scan_expr_introspection(v, interner, flags);
+            }
+        }
+        Stmt::Assign(a) => scan_expr_introspection(&a.value, interner, flags),
+        Stmt::AnnAssign(a) => {
+            if let Some(v) = &a.value {
+                scan_expr_introspection(v, interner, flags);
+            }
+        }
+        Stmt::AugAssign(a) => scan_expr_introspection(&a.value, interner, flags),
+        Stmt::Expr(e) => scan_expr_introspection(&e.value, interner, flags),
+        Stmt::Raise(r) => {
+            if let Some(e) = &r.exc {
+                scan_expr_introspection(e, interner, flags);
+            }
+            if let Some(c) = &r.cause {
+                scan_expr_introspection(c, interner, flags);
+            }
+        }
+        Stmt::Assert(a) => {
+            scan_expr_introspection(&a.test, interner, flags);
+            if let Some(m) = &a.msg {
+                scan_expr_introspection(m, interner, flags);
+            }
+        }
+        Stmt::If(i) => {
+            scan_expr_introspection(&i.test, interner, flags);
+            for s in &i.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+            for s in &i.orelse {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::While(w) => {
+            scan_expr_introspection(&w.test, interner, flags);
+            for s in &w.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+            for s in &w.orelse {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::For(f) => {
+            scan_expr_introspection(&f.iter, interner, flags);
+            for s in &f.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+            for s in &f.orelse {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::With(w) => {
+            for item in &w.items {
+                scan_expr_introspection(&item.context_expr, interner, flags);
+            }
+            for s in &w.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::Try(t) => {
+            for s in &t.body {
+                scan_stmt_introspection(s, interner, flags);
+            }
+            for h in &t.handlers {
+                for s in &h.body {
+                    scan_stmt_introspection(s, interner, flags);
+                }
+            }
+            for s in &t.orelse {
+                scan_stmt_introspection(s, interner, flags);
+            }
+            for s in &t.finalbody {
+                scan_stmt_introspection(s, interner, flags);
+            }
+        }
+        Stmt::Match(m) => {
+            scan_expr_introspection(&m.subject, interner, flags);
+            for c in &m.cases {
+                if let Some(g) = &c.guard {
+                    scan_expr_introspection(g, interner, flags);
+                }
+                for s in &c.body {
+                    scan_stmt_introspection(s, interner, flags);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_expr_introspection(expr: &Expr, interner: &Interner, flags: &mut IntrospectionFlags) {
+    match expr {
+        Expr::Name(n) => match interner.resolve(n.id) {
+            "settrace" | "setprofile" | "monitoring" => {
+                flags.uses_tracing = true;
+                flags.needs_frame_locals = true;
+            }
+            "_getframe" | "currentframe" => {
+                flags.uses_frame_introspection = true;
+                flags.needs_frame_locals = true;
+            }
+            "locals" | "eval" | "exec" => {
+                flags.needs_frame_locals = true;
+            }
+            _ => {}
+        },
+        Expr::Attribute(a) => {
+            let attr = interner.resolve(a.attr);
+            match attr {
+                "settrace" | "setprofile" | "monitoring" => {
+                    flags.uses_tracing = true;
+                    flags.needs_frame_locals = true;
+                }
+                "_getframe" | "currentframe" => {
+                    flags.uses_frame_introspection = true;
+                    flags.needs_frame_locals = true;
+                }
+                "stack" | "trace"
+                    if flags.imports_inspect
+                        || matches!(&*a.value, Expr::Name(n) if interner.resolve(n.id) == "inspect") =>
+                {
+                    flags.uses_frame_introspection = true;
+                    flags.needs_frame_locals = true;
+                }
+                _ => {}
+            }
+            scan_expr_introspection(&a.value, interner, flags);
+        }
+        Expr::Call(c) => {
+            if let Expr::Name(n) = &*c.func
+                && interner.resolve(n.id) == "vars"
+                && c.args.is_empty()
+            {
+                flags.needs_frame_locals = true;
+            }
+            scan_expr_introspection(&c.func, interner, flags);
+            for a in &c.args {
+                scan_expr_introspection(a, interner, flags);
+            }
+            for k in &c.keywords {
+                scan_expr_introspection(&k.value, interner, flags);
+            }
+        }
+        Expr::BinOp(e) => {
+            scan_expr_introspection(&e.left, interner, flags);
+            scan_expr_introspection(&e.right, interner, flags);
+        }
+        Expr::UnaryOp(e) => scan_expr_introspection(&e.operand, interner, flags),
+        Expr::BoolOp(e) => {
+            for v in &e.values {
+                scan_expr_introspection(v, interner, flags);
+            }
+        }
+        Expr::Compare(e) => {
+            scan_expr_introspection(&e.left, interner, flags);
+            for c in &e.comparators {
+                scan_expr_introspection(c, interner, flags);
+            }
+        }
+        Expr::IfExp(e) => {
+            scan_expr_introspection(&e.test, interner, flags);
+            scan_expr_introspection(&e.body, interner, flags);
+            scan_expr_introspection(&e.orelse, interner, flags);
+        }
+        Expr::Lambda(e) => scan_expr_introspection(&e.body, interner, flags),
+        Expr::NamedExpr(e) => scan_expr_introspection(&e.value, interner, flags),
+        Expr::List(e) => {
+            for x in &e.elts {
+                scan_expr_introspection(x, interner, flags);
+            }
+        }
+        Expr::Tuple(e) => {
+            for x in &e.elts {
+                scan_expr_introspection(x, interner, flags);
+            }
+        }
+        Expr::Set(e) => {
+            for x in &e.elts {
+                scan_expr_introspection(x, interner, flags);
+            }
+        }
+        Expr::Dict(e) => {
+            for k in e.keys.iter().flatten() {
+                scan_expr_introspection(k, interner, flags);
+            }
+            for v in &e.values {
+                scan_expr_introspection(v, interner, flags);
+            }
+        }
+        Expr::ListComp(e) => {
+            scan_expr_introspection(&e.elt, interner, flags);
+            for g in &e.generators {
+                scan_expr_introspection(&g.iter, interner, flags);
+                for i in &g.ifs {
+                    scan_expr_introspection(i, interner, flags);
+                }
+            }
+        }
+        Expr::SetComp(e) => {
+            scan_expr_introspection(&e.elt, interner, flags);
+            for g in &e.generators {
+                scan_expr_introspection(&g.iter, interner, flags);
+                for i in &g.ifs {
+                    scan_expr_introspection(i, interner, flags);
+                }
+            }
+        }
+        Expr::GeneratorExp(e) => {
+            scan_expr_introspection(&e.elt, interner, flags);
+            for g in &e.generators {
+                scan_expr_introspection(&g.iter, interner, flags);
+                for i in &g.ifs {
+                    scan_expr_introspection(i, interner, flags);
+                }
+            }
+        }
+        Expr::DictComp(e) => {
+            scan_expr_introspection(&e.key, interner, flags);
+            scan_expr_introspection(&e.value, interner, flags);
+            for g in &e.generators {
+                scan_expr_introspection(&g.iter, interner, flags);
+                for i in &g.ifs {
+                    scan_expr_introspection(i, interner, flags);
+                }
+            }
+        }
+        Expr::Subscript(e) => {
+            scan_expr_introspection(&e.value, interner, flags);
+            scan_expr_introspection(&e.slice, interner, flags);
+        }
+        Expr::Slice(e) => {
+            if let Some(x) = &e.lower {
+                scan_expr_introspection(x, interner, flags);
+            }
+            if let Some(x) = &e.upper {
+                scan_expr_introspection(x, interner, flags);
+            }
+            if let Some(x) = &e.step {
+                scan_expr_introspection(x, interner, flags);
+            }
+        }
+        Expr::Await(e) => scan_expr_introspection(&e.value, interner, flags),
+        Expr::Yield(e) => {
+            if let Some(v) = &e.value {
+                scan_expr_introspection(v, interner, flags);
+            }
+        }
+        Expr::YieldFrom(e) => scan_expr_introspection(&e.value, interner, flags),
+        Expr::JoinedStr(e) => {
+            for v in &e.values {
+                scan_expr_introspection(v, interner, flags);
+            }
+        }
+        Expr::FormattedValue(e) => {
+            scan_expr_introspection(&e.value, interner, flags);
+            if let Some(s) = &e.format_spec {
+                scan_expr_introspection(s, interner, flags);
+            }
+        }
+        Expr::Starred(e) => scan_expr_introspection(&e.value, interner, flags),
+        _ => {}
     }
 }
 
@@ -628,6 +1021,8 @@ struct FnBuilder<'m, 'a> {
     loop_stack: Vec<LoopTarget>,
     exc_stack: Vec<BlockId>,
     finally_stack: Vec<&'a [Stmt]>,
+    handled_exc_depth: usize,
+    track_frame_locals: bool,
     temp_counter: u32,
     last_line: u32,
     inline_loop_vars: FxHashMap<SymbolId, LocalId>,
@@ -657,6 +1052,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             global_name: None,
             is_pure: false,
             source_line: 1,
+            frame_layout: None,
+            no_inline: false,
             branch_weights: Vec::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
@@ -681,6 +1078,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             loop_stack: Vec::new(),
             exc_stack: Vec::new(),
             finally_stack: Vec::new(),
+            handled_exc_depth: 0,
+            track_frame_locals: false,
             temp_counter: 0,
             last_line: 0,
             inline_loop_vars: FxHashMap::default(),
@@ -691,6 +1090,20 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if !self.is_terminated() {
             let none = self.emit(IrType::Dyn, IrOp::ConstNone);
             self.terminate(Terminator::Return(none));
+        }
+        if self.track_frame_locals {
+            let locals: Vec<FrameLocalDesc> = self
+                .func
+                .locals
+                .iter()
+                .filter(|d| !d.name.starts_with("__"))
+                .map(|d| FrameLocalDesc {
+                    local_id: d.id,
+                    name: d.name.clone(),
+                    is_cell: d.is_cell,
+                })
+                .collect();
+            self.func.frame_layout = Some(FrameLayout { locals });
         }
         self.func
     }
@@ -804,7 +1217,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.func.param_names.push(name.clone());
             let loc = self
                 .func
-                .new_local(name, IrType::Dyn, *ann_ty, true, is_cell);
+                .new_local(name.clone(), IrType::Dyn, *ann_ty, true, is_cell);
             let pval = self.emit(
                 IrType::Dyn,
                 IrOp::Param(u32::try_from(idx).unwrap_or(u32::MAX)),
@@ -812,8 +1225,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             if is_cell {
                 let cell = self.emit(IrType::Dyn, IrOp::MakeCell(pval));
                 self.emit(IrType::Dyn, IrOp::StoreLocal(loc, cell));
+                if self.track_frame_locals {
+                    self.emit(IrType::Dyn, IrOp::FrameSetLocal(name, cell));
+                }
             } else {
                 self.emit(IrType::Dyn, IrOp::StoreLocal(loc, pval));
+                if self.track_frame_locals {
+                    self.emit(IrType::Dyn, IrOp::FrameSetLocal(name, pval));
+                }
             }
             self.sym_locals.insert(*sym, (loc, is_cell));
             param_set.insert(*sym);
@@ -836,10 +1255,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     }
                     VarClassification::Cell => {
                         let name = self.mod_lowerer.interner.resolve(sym).to_owned();
-                        let loc = self.func.new_local(name, IrType::Dyn, None, false, true);
+                        let loc = self
+                            .func
+                            .new_local(name.clone(), IrType::Dyn, None, false, true);
                         let none = self.emit_none();
                         let cell = self.emit(IrType::Dyn, IrOp::MakeCell(none));
                         self.emit(IrType::Dyn, IrOp::StoreLocal(loc, cell));
+                        if self.track_frame_locals {
+                            self.emit(IrType::Dyn, IrOp::FrameSetLocal(name, cell));
+                        }
                         self.sym_locals.insert(sym, (loc, true));
                     }
                     VarClassification::ClassAttr => {
@@ -918,6 +1342,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.emit(IrType::Dyn, IrOp::StoreCell(cell, val));
                     } else {
                         self.emit(IrType::Dyn, IrOp::StoreLocal(loc, val));
+                        if self.track_frame_locals {
+                            let name = self.mod_lowerer.interner.resolve(sym).to_owned();
+                            self.emit(IrType::Dyn, IrOp::FrameSetLocal(name, val));
+                        }
                     }
                     return;
                 }
@@ -1049,10 +1477,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     self.emit(IrType::Dyn, IrOp::StoreLocal(ret_loc, val));
                     self.run_finally_blocks(0);
                     if !self.is_terminated() {
+                        for _ in 0..self.handled_exc_depth {
+                            self.emit(IrType::Dyn, IrOp::PopHandledExc);
+                        }
                         let final_val = self.emit(IrType::Dyn, IrOp::LoadLocal(ret_loc));
                         self.terminate(Terminator::Return(final_val));
                     }
                 } else if !self.is_terminated() {
+                    for _ in 0..self.handled_exc_depth {
+                        self.emit(IrType::Dyn, IrOp::PopHandledExc);
+                    }
                     self.terminate(Terminator::Return(val));
                 }
             }
@@ -1134,20 +1568,24 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 });
 
                 self.cur_bb = then_bb;
+                self.last_line = 0;
                 self.lower_stmts(&i.body);
                 if !self.is_terminated() {
                     self.terminate(Terminator::Jump(merge_bb));
                 }
 
                 self.cur_bb = else_bb;
+                self.last_line = 0;
                 self.lower_stmts(&i.orelse);
                 if !self.is_terminated() {
                     self.terminate(Terminator::Jump(merge_bb));
                 }
 
                 self.cur_bb = merge_bb;
+                self.last_line = 0;
             }
             Stmt::While(w) => {
+                let while_line = self.mod_lowerer.line_of(w.range);
                 let head_bb = self.new_block();
                 let body_bb = self.new_block();
                 let else_bb = self.new_block();
@@ -1156,6 +1594,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.terminate(Terminator::Jump(head_bb));
 
                 self.cur_bb = head_bb;
+                if self.mod_lowerer.uses_tracing && while_line > 0 {
+                    self.emit(IrType::Dyn, IrOp::SetLine(while_line));
+                    self.last_line = while_line;
+                }
                 let test_v = self.lower_expr(&w.test);
                 let cond = self.emit(IrType::Bool, IrOp::DynTruthy(test_v));
                 self.terminate(Terminator::Branch {
@@ -1168,6 +1610,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     break_bb: exit_bb,
                     continue_bb: head_bb,
                     finally_depth: self.finally_stack.len(),
+                    handled_exc_depth: self.handled_exc_depth,
                 });
                 self.cur_bb = body_bb;
                 self.lower_stmts(&w.body);
@@ -1177,18 +1620,23 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.loop_stack.pop();
 
                 self.cur_bb = else_bb;
+                self.last_line = 0;
                 self.lower_stmts(&w.orelse);
                 if !self.is_terminated() {
                     self.terminate(Terminator::Jump(exit_bb));
                 }
 
                 self.cur_bb = exit_bb;
+                self.last_line = 0;
             }
             Stmt::For(f) => self.lower_for(f),
             Stmt::Break(_) => {
                 if let Some(target) = self.loop_stack.last().copied() {
                     self.run_finally_blocks(target.finally_depth);
                     if !self.is_terminated() {
+                        for _ in target.handled_exc_depth..self.handled_exc_depth {
+                            self.emit(IrType::Dyn, IrOp::PopHandledExc);
+                        }
                         self.terminate(Terminator::Jump(target.break_bb));
                     }
                 }
@@ -1197,6 +1645,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 if let Some(target) = self.loop_stack.last().copied() {
                     self.run_finally_blocks(target.finally_depth);
                     if !self.is_terminated() {
+                        for _ in target.handled_exc_depth..self.handled_exc_depth {
+                            self.emit(IrType::Dyn, IrOp::PopHandledExc);
+                        }
                         self.terminate(Terminator::Jump(target.continue_bb));
                     }
                 }
@@ -1206,7 +1657,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Stmt::Match(m) => self.lower_match(m),
             Stmt::Raise(r) => {
                 let exc_val = r.exc.as_deref().map(|e| self.lower_expr(e));
-                self.emit(IrType::Dyn, IrOp::Raise(exc_val));
+                if let Some(cause_expr) = &r.cause {
+                    let cause_val = self.lower_expr(cause_expr);
+                    let ev = exc_val.unwrap_or_else(|| self.emit_none());
+                    self.emit(IrType::Dyn, IrOp::RaiseFrom(ev, cause_val));
+                } else {
+                    self.emit(IrType::Dyn, IrOp::Raise(exc_val));
+                }
                 let target = self.active_exc_target();
                 if !self.is_terminated() {
                     self.terminate(Terminator::Jump(target));
@@ -1373,6 +1830,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         };
         let child_prefix = format!("{qualname}.<locals>");
 
+        let fn_flags = scan_stmts_introspection(&f.body, self.mod_lowerer.interner);
+        let fn_needs_locals = fn_flags.needs_frame_locals
+            || self.mod_lowerer.uses_tracing
+            || self.mod_lowerer.uses_frame_introspection
+            || self.mod_lowerer.trace_enabled;
+        let fn_no_inline = fn_needs_locals;
+
         let has_yield = stmt_slice_contains_yield(&f.body);
         let is_coro_or_gen = has_yield || f.is_async;
 
@@ -1391,7 +1855,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     FnBuilder::new(self.mod_lowerer, resume_fn_id, fn_name.clone(), fn_scope_id);
                 sub.qualname_prefix = child_prefix;
                 sub.in_coro = true;
+                sub.track_frame_locals = fn_needs_locals;
                 sub.func.annotated_return = ret_hint;
+                sub.func.no_inline = fn_no_inline;
                 sub.init_scope_locals(Some(&f.args));
                 sub.lower_stmts(&f.body);
                 let ubb = sub.unwind_bb;
@@ -1426,6 +1892,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 global_name: None,
                 is_pure: false,
                 source_line: def_line,
+                frame_layout: None,
+                no_inline: fn_no_inline,
                 branch_weights: Vec::new(),
                 locals: Vec::new(),
                 blocks: Vec::new(),
@@ -1466,8 +1934,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let compiled_fn = {
                 let mut sub = FnBuilder::new(self.mod_lowerer, fn_id, fn_name.clone(), fn_scope_id);
                 sub.qualname_prefix = child_prefix;
+                sub.track_frame_locals = fn_needs_locals;
                 sub.func.annotated_return = ret_hint;
                 sub.func.source_line = def_line;
+                sub.func.no_inline = fn_no_inline;
                 if is_top_direct {
                     sub.func.global_name = Some(fn_name.clone());
                 }
@@ -1767,6 +2237,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 break_bb: exit_bb,
                 continue_bb: head_bb,
                 finally_depth: self.finally_stack.len(),
+                handled_exc_depth: self.handled_exc_depth,
             });
             self.cur_bb = body_bb;
             let cur_item = self.emit(IrType::Dyn, IrOp::LoadLocal(item_loc));
@@ -1778,12 +2249,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.loop_stack.pop();
 
             self.cur_bb = else_bb;
+            self.last_line = 0;
             self.lower_stmts(&f.orelse);
             if !self.is_terminated() {
                 self.terminate(Terminator::Jump(exit_bb));
             }
 
             self.cur_bb = exit_bb;
+            self.last_line = 0;
             return;
         }
 
@@ -1793,6 +2266,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return;
         }
 
+        let for_line = self.mod_lowerer.line_of(f.range);
         let iter_src = self.lower_expr(&f.iter);
         let it_val = self.emit(IrType::Dyn, IrOp::GetIter(iter_src));
         self.check_exc();
@@ -1807,6 +2281,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.terminate(Terminator::Jump(head_bb));
 
         self.cur_bb = head_bb;
+        if self.mod_lowerer.uses_tracing && for_line > 0 {
+            self.emit(IrType::Dyn, IrOp::SetLine(for_line));
+            self.last_line = for_line;
+        }
         let it = self.emit(IrType::Dyn, IrOp::LoadLocal(it_loc));
         let next_v = self.emit(IrType::Dyn, IrOp::IterNext(it));
         self.check_exc();
@@ -1821,6 +2299,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             break_bb: exit_bb,
             continue_bb: head_bb,
             finally_depth: self.finally_stack.len(),
+            handled_exc_depth: self.handled_exc_depth,
         });
         self.cur_bb = body_bb;
         self.lower_assign_target(&f.target, next_v);
@@ -1831,12 +2310,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.loop_stack.pop();
 
         self.cur_bb = else_bb;
+        self.last_line = 0;
         self.lower_stmts(&f.orelse);
         if !self.is_terminated() {
             self.terminate(Terminator::Jump(exit_bb));
         }
 
         self.cur_bb = exit_bb;
+        self.last_line = 0;
     }
 
     fn try_lower_for_range(&mut self, f: &'a StmtFor) -> bool {
@@ -1946,6 +2427,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             (None, None)
         };
 
+        let for_line = self.mod_lowerer.line_of(f.range);
         let head_bb = self.new_block();
         let body_bb = self.new_block();
         let step_bb = self.new_block();
@@ -1955,6 +2437,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.terminate(Terminator::Jump(head_bb));
 
         self.cur_bb = head_bb;
+        if self.mod_lowerer.uses_tracing && for_line > 0 {
+            self.emit(IrType::Dyn, IrOp::SetLine(for_line));
+            self.last_line = for_line;
+        }
         let cur = self.emit(IrType::Dyn, IrOp::LoadLocal(cur_loc));
         let stop = self.emit(IrType::Dyn, IrOp::LoadLocal(stop_loc));
         if let Some(step_const) = step_const_opt {
@@ -2006,6 +2492,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             break_bb: exit_bb,
             continue_bb: step_bb,
             finally_depth: self.finally_stack.len(),
+            handled_exc_depth: self.handled_exc_depth,
         });
         self.cur_bb = body_bb;
         let cur_for_body = self.emit(IrType::Dyn, IrOp::LoadLocal(cur_loc));
@@ -2030,12 +2517,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.terminate(Terminator::Jump(head_bb));
 
         self.cur_bb = else_bb;
+        self.last_line = 0;
         self.lower_stmts(&f.orelse);
         if !self.is_terminated() {
             self.terminate(Terminator::Jump(exit_bb));
         }
 
         self.cur_bb = exit_bb;
+        self.last_line = 0;
         true
     }
 
@@ -2143,20 +2632,26 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         });
 
                         self.cur_bb = run_bb;
+                        self.last_line = 0;
+                        let mv0 = self.emit(IrType::Dyn, IrOp::LoadLocal(matched_loc));
+                        self.emit(IrType::Dyn, IrOp::PushHandledExc(mv0));
                         if let Some(name) = handler.name {
-                            let mv = self.emit(IrType::Dyn, IrOp::LoadLocal(matched_loc));
-                            self.store_symbol(name, mv);
+                            self.store_symbol(name, mv0);
                         }
                         self.exc_stack.push(handler_exc_bb);
+                        self.handled_exc_depth += 1;
                         self.lower_stmts(&handler.body);
+                        self.handled_exc_depth -= 1;
                         self.exc_stack.pop();
                         if !self.is_terminated() {
+                            self.emit(IrType::Dyn, IrOp::PopHandledExc);
                             self.terminate(Terminator::Jump(next_bb));
                         }
 
                         self.cur_bb = handler_exc_bb;
                         let new_e = self.emit(IrType::Dyn, IrOp::GetExc);
                         self.emit(IrType::Dyn, IrOp::ClearExc);
+                        self.emit(IrType::Dyn, IrOp::PopHandledExc);
                         let rl = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
                         self.emit(IrType::Dyn, IrOp::ListAppend(rl, new_e));
                         self.terminate(Terminator::Jump(next_bb));
@@ -2249,7 +2744,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.terminate(Terminator::Jump(target));
             } else {
                 for handler in &t.handlers {
+                    let h_line = self.mod_lowerer.line_of(handler.range);
+                    if h_line > 0 {
+                        self.emit(IrType::Dyn, IrOp::SetLine(h_line));
+                        self.last_line = h_line;
+                    }
                     let handler_bb = self.new_block();
+                    let handler_pop_exc_bb = self.new_block();
                     let next_bb = self.new_block();
                     if let Some(ty_expr) = &handler.type_ {
                         let ty_val = self.lower_expr(ty_expr);
@@ -2264,15 +2765,27 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.terminate(Terminator::Jump(handler_bb));
                     }
 
+                    let outer_exc_target = self.active_exc_target();
                     self.cur_bb = handler_bb;
+                    let cur_exc = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
+                    self.emit(IrType::Dyn, IrOp::PushHandledExc(cur_exc));
                     if let Some(name) = handler.name {
-                        let cur_exc = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
                         self.store_symbol(name, cur_exc);
                     }
+                    self.exc_stack.push(handler_pop_exc_bb);
+                    self.handled_exc_depth += 1;
+                    self.last_line = 0;
                     self.lower_stmts(&handler.body);
+                    self.handled_exc_depth -= 1;
+                    self.exc_stack.pop();
                     if !self.is_terminated() {
+                        self.emit(IrType::Dyn, IrOp::PopHandledExc);
                         self.terminate(Terminator::Jump(finally_normal_bb));
                     }
+
+                    self.cur_bb = handler_pop_exc_bb;
+                    self.emit(IrType::Dyn, IrOp::PopHandledExc);
+                    self.terminate(Terminator::Jump(outer_exc_target));
 
                     self.cur_bb = next_bb;
                 }
@@ -2298,6 +2811,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
             // Normal `finally` path.
             self.cur_bb = finally_normal_bb;
+            self.last_line = 0;
             self.lower_stmts(&t.finalbody);
             if !self.is_terminated() {
                 self.terminate(Terminator::Jump(after_bb));
@@ -2305,6 +2819,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
             // Exception `finally` path: save pending exc, run `finalbody`, re-raise if still active.
             self.cur_bb = finally_exc_bb;
+            self.last_line = 0;
             let saved = self.emit(IrType::Dyn, IrOp::GetExc);
             let exc_loc = self.new_temp_local("fin_exc");
             self.emit(IrType::Dyn, IrOp::StoreLocal(exc_loc, saved));
@@ -2322,6 +2837,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
 
         self.cur_bb = after_bb;
+        self.last_line = 0;
     }
 
     fn lower_with(&mut self, w: &'a StmtWith) {
