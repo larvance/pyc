@@ -796,8 +796,36 @@ fn compile_ir_function<M: Module>(
 
     let rpo = reachable_rpo(ir_fn);
     let mut clif_blocks: FxHashMap<BlockId, cranelift_codegen::ir::Block> = FxHashMap::default();
+    let mut val_map: FxHashMap<ValueId, Value> = FxHashMap::default();
+    let mut val_types: FxHashMap<ValueId, IrType> = FxHashMap::default();
     for &bid in &rpo {
-        clif_blocks.insert(bid, builder.create_block());
+        let cbb = builder.create_block();
+        for &(pv, pty) in &ir_fn.blocks[bid.index()].params {
+            let clif_v = builder.append_block_param(cbb, ir_to_clif_type(pty));
+            val_map.insert(pv, clif_v);
+            val_types.insert(pv, pty);
+        }
+        clif_blocks.insert(bid, cbb);
+    }
+
+    // Track which local slots are actually still referenced after `mem2reg` SSA promotion.
+    let mut used_locals: Vec<bool> = vec![false; ir_fn.locals.len()];
+    for bb in &ir_fn.blocks {
+        for inst in &bb.insts {
+            match inst.op {
+                IrOp::LoadLocal(loc) | IrOp::StoreLocal(loc, _) => {
+                    if let Some(slot) = used_locals.get_mut(loc.index()) {
+                        *slot = true;
+                    }
+                }
+                IrOp::PinBuffer { len_local, .. } => {
+                    if let Some(slot) = used_locals.get_mut(len_local.index()) {
+                        *slot = true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // Declare Cranelift variables for every local slot.
@@ -821,8 +849,6 @@ fn compile_ir_function<M: Module>(
 
     // Cache `FuncRef`s inside this function.
     let mut func_refs: FxHashMap<ClifFuncId, cranelift_codegen::ir::FuncRef> = FxHashMap::default();
-    let mut val_map: FxHashMap<ValueId, Value> = FxHashMap::default();
-    let mut val_types: FxHashMap<ValueId, IrType> = FxHashMap::default();
     for bb in &ir_fn.blocks {
         for inst in &bb.insts {
             val_types.insert(inst.result, inst.ty);
@@ -832,7 +858,11 @@ fn compile_ir_function<M: Module>(
     // Pure scalar functions (no `Dyn` values anywhere) skip RC frame bookkeeping completely!
     let uses_dyn = ir_fn.return_type == IrType::Dyn
         || ir_fn.param_types.contains(&IrType::Dyn)
-        || ir_fn.locals.iter().any(|l| l.ty == IrType::Dyn)
+        || ir_fn
+            .locals
+            .iter()
+            .enumerate()
+            .any(|(i, l)| used_locals[i] && l.ty == IrType::Dyn)
         || val_types.values().any(|&t| t == IrType::Dyn);
 
     let rpo_pos: FxHashMap<BlockId, usize> = rpo
@@ -854,15 +884,9 @@ fn compile_ir_function<M: Module>(
                 *use_counts.entry(u).or_insert(0) += 1;
             });
         }
-        match bb.terminator {
-            Terminator::Branch { cond, .. } => {
-                *use_counts.entry(cond).or_insert(0) += 1;
-            }
-            Terminator::Return(rv) => {
-                *use_counts.entry(rv).or_insert(0) += 1;
-            }
-            Terminator::Jump(_) | Terminator::Unreachable => {}
-        }
+        bb.terminator.for_each_use(|u| {
+            *use_counts.entry(u).or_insert(0) += 1;
+        });
     }
 
     // Pure specialized functions emit hardware overflow-checked i64 ops branching to a shared cold `deopt_bb`.
@@ -1152,8 +1176,8 @@ fn compile_ir_function<M: Module>(
             inst_idx += 1;
         }
 
-        match bb.terminator {
-            Terminator::Jump(target) => {
+        match &bb.terminator {
+            Terminator::Jump(target, args) => {
                 let bb_may_alloc = bb.insts.iter().any(|i| {
                     op_can_observe_line(&i.op)
                         || matches!(
@@ -1165,10 +1189,14 @@ fn compile_ir_function<M: Module>(
                                 | IrOp::CheckedIntMul(_, _)
                         )
                 });
+                let edge_carries_dyn = args
+                    .iter()
+                    .any(|&a| val_types.get(&a) == Some(&IrType::Dyn));
                 if uses_dyn
                     && bb_may_alloc
-                    && rpo_pos.get(&target).is_some_and(|&tp| tp <= rpo_idx)
-                    && live_in.get(&target).is_some_and(FxHashSet::is_empty)
+                    && !edge_carries_dyn
+                    && rpo_pos.get(target).is_some_and(|&tp| tp <= rpo_idx)
+                    && live_in.get(target).is_some_and(FxHashSet::is_empty)
                 {
                     call_void_rt(
                         rt.drain_temps,
@@ -1178,8 +1206,17 @@ fn compile_ir_function<M: Module>(
                         &mut builder,
                     );
                 }
-                if let Some(&tbb) = clif_blocks.get(&target) {
-                    builder.ins().jump(tbb, &[]);
+                if let Some(&tbb) = clif_blocks.get(target) {
+                    let target_params = &ir_fn.blocks[target.index()].params;
+                    let clif_args: Vec<cranelift_codegen::ir::BlockArg> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &a)| {
+                            let expected = target_params.get(i).map_or(IrType::Dyn, |&(_, t)| t);
+                            lookup_val(a, expected, &val_map, &mut builder).into()
+                        })
+                        .collect();
+                    builder.ins().jump(tbb, &clif_args);
                 } else {
                     builder.ins().trap(TrapCode::unwrap_user(1));
                 }
@@ -1187,12 +1224,32 @@ fn compile_ir_function<M: Module>(
             Terminator::Branch {
                 cond,
                 then_bb,
+                then_args,
                 else_bb,
+                else_args,
             } => {
-                let cv = lookup_val(cond, IrType::Bool, &val_map, &mut builder);
-                match (clif_blocks.get(&then_bb), clif_blocks.get(&else_bb)) {
+                let cv = lookup_val(*cond, IrType::Bool, &val_map, &mut builder);
+                match (clif_blocks.get(then_bb), clif_blocks.get(else_bb)) {
                     (Some(&tb), Some(&eb)) => {
-                        builder.ins().brif(cv, tb, &[], eb, &[]);
+                        let tp = &ir_fn.blocks[then_bb.index()].params;
+                        let t_args: Vec<cranelift_codegen::ir::BlockArg> = then_args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &a)| {
+                                let expected = tp.get(i).map_or(IrType::Dyn, |&(_, t)| t);
+                                lookup_val(a, expected, &val_map, &mut builder).into()
+                            })
+                            .collect();
+                        let ep = &ir_fn.blocks[else_bb.index()].params;
+                        let e_args: Vec<cranelift_codegen::ir::BlockArg> = else_args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &a)| {
+                                let expected = ep.get(i).map_or(IrType::Dyn, |&(_, t)| t);
+                                lookup_val(a, expected, &val_map, &mut builder).into()
+                            })
+                            .collect();
+                        builder.ins().brif(cv, tb, &t_args, eb, &e_args);
                     }
                     _ => {
                         builder.ins().trap(TrapCode::unwrap_user(1));
@@ -1200,7 +1257,7 @@ fn compile_ir_function<M: Module>(
                 }
             }
             Terminator::Return(rv) => {
-                let v = lookup_val(rv, ir_fn.return_type, &val_map, &mut builder);
+                let v = lookup_val(*rv, ir_fn.return_type, &val_map, &mut builder);
                 if emit_tb {
                     let ret_boxed = match ir_fn.return_type {
                         IrType::Dyn => v,
@@ -1239,9 +1296,10 @@ fn compile_ir_function<M: Module>(
                     if ir_fn.return_type == IrType::Dyn {
                         call_void_rt(rt.inc_ref, &[v], obj_module, &mut func_refs, &mut builder);
                     }
-                    // 2. Release all Dyn local slots owned by this frame.
-                    for (decl, &var) in ir_fn.locals.iter().zip(local_vars.iter()) {
-                        if decl.ty == IrType::Dyn {
+                    // 2. Release all live Dyn local slots owned by this frame.
+                    for (li, (decl, &var)) in ir_fn.locals.iter().zip(local_vars.iter()).enumerate()
+                    {
+                        if used_locals[li] && decl.ty == IrType::Dyn {
                             let lv = builder.use_var(var);
                             call_void_rt(
                                 rt.dec_ref,
@@ -3318,20 +3376,20 @@ fn reachable_rpo(func: &IrFunction) -> Vec<BlockId> {
         }
         stack.push((bid, true));
         if let Some(bb) = func.blocks.get(bid.index()) {
-            match bb.terminator {
-                Terminator::Jump(t) => {
-                    if !visited.contains(&t) {
-                        stack.push((t, false));
+            match &bb.terminator {
+                Terminator::Jump(t, _) => {
+                    if !visited.contains(t) {
+                        stack.push((*t, false));
                     }
                 }
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {
-                    if !visited.contains(&else_bb) {
-                        stack.push((else_bb, false));
+                    if !visited.contains(else_bb) {
+                        stack.push((*else_bb, false));
                     }
-                    if !visited.contains(&then_bb) {
-                        stack.push((then_bb, false));
+                    if !visited.contains(then_bb) {
+                        stack.push((*then_bb, false));
                     }
                 }
                 Terminator::Return(_) | Terminator::Unreachable => {}
@@ -3395,7 +3453,68 @@ fn compute_dyn_liveness(
     FxHashMap<BlockId, FxHashSet<ValueId>>,
     FxHashMap<BlockId, Vec<bool>>,
 ) {
-    let is_dyn = |v: ValueId| val_types.get(&v).copied() == Some(IrType::Dyn);
+    // Identify `Dyn` SSA values that CANNOT be freed by `pyc_rt_drain_temps`:
+    // 1. Immediate / immortal constants (`ConstNone`, `BoxBool`, `BoxFloat`, `ConstStr`, etc.).
+    // 2. Values stored into a single-store `Dyn` local in the exact same block as their
+    //    definition (with no intervening `StoreLocal`/`StoreGlobal`), which pins them with `+1`
+    //    refcount for the remainder of the function!
+    let mut store_counts = vec![0usize; ir_fn.locals.len()];
+    let mut def_block: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
+    let mut pinned_dyn: FxHashSet<ValueId> = FxHashSet::default();
+
+    for &bid in rpo {
+        let bb = &ir_fn.blocks[bid.index()];
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            def_block.insert(inst.result, (bid, idx));
+            match inst.op {
+                IrOp::ConstNone | IrOp::BoxBool(_) | IrOp::BoxFloat(_) => {
+                    pinned_dyn.insert(inst.result);
+                }
+                IrOp::StoreLocal(loc, _) if loc.index() < store_counts.len() => {
+                    store_counts[loc.index()] += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    for &bid in rpo {
+        let bb = &ir_fn.blocks[bid.index()];
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if let IrOp::StoreLocal(loc, val) = inst.op
+                && loc.index() < ir_fn.locals.len()
+                && ir_fn.locals[loc.index()].ty == IrType::Dyn
+                && store_counts[loc.index()] == 1
+                && let Some(&(db, di)) = def_block.get(&val)
+                && db == bid
+                && di < idx
+                && !bb.insts[di + 1..idx].iter().any(|mid| {
+                    matches!(
+                        mid.op,
+                        IrOp::StoreLocal(_, _) | IrOp::StoreGlobal(_, _) | IrOp::DelGlobal(_)
+                    )
+                })
+            {
+                // Note: if `val` is used ONLY at or after `idx` (always true for mem2reg
+                // ForwardLoads locals since the store precedes every promoted LoadLocal),
+                // `val` is pinned by `local_slots[loc]` at every subsequent drain point!
+                let used_before_store = bb.insts[di + 1..idx].iter().any(|mid| {
+                    let mut hit = false;
+                    for_each_op_val(&mid.op, |u| {
+                        if u == val {
+                            hit = true;
+                        }
+                    });
+                    hit
+                });
+                if !used_before_store {
+                    pinned_dyn.insert(val);
+                }
+            }
+        }
+    }
+
+    let is_dyn =
+        |v: ValueId| val_types.get(&v).copied() == Some(IrType::Dyn) && !pinned_dyn.contains(&v);
 
     let mut block_uses: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
     let mut block_defs: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
@@ -3404,6 +3523,11 @@ fn compute_dyn_liveness(
         let bb = &ir_fn.blocks[bid.index()];
         let mut uses = FxHashSet::default();
         let mut defs = FxHashSet::default();
+        for &(pv, pty) in &bb.params {
+            if pty == IrType::Dyn {
+                defs.insert(pv);
+            }
+        }
         for inst in &bb.insts {
             for_each_op_val(&inst.op, |u| {
                 if is_dyn(u) && !defs.contains(&u) {
@@ -3414,13 +3538,11 @@ fn compute_dyn_liveness(
                 defs.insert(inst.result);
             }
         }
-        if let Terminator::Return(rv) = bb.terminator
-            && ir_fn.return_type == IrType::Dyn
-            && is_dyn(rv)
-            && !defs.contains(&rv)
-        {
-            uses.insert(rv);
-        }
+        bb.terminator.for_each_use(|u| {
+            if is_dyn(u) && !defs.contains(&u) {
+                uses.insert(u);
+            }
+        });
         block_uses.insert(bid, uses);
         block_defs.insert(bid, defs);
     }
@@ -3438,24 +3560,11 @@ fn compute_dyn_liveness(
         for &bid in rpo.iter().rev() {
             let bb = &ir_fn.blocks[bid.index()];
             let mut out = FxHashSet::default();
-            match bb.terminator {
-                Terminator::Jump(t) => {
-                    if let Some(s) = live_in.get(&t) {
-                        out.extend(s.iter().copied());
-                    }
+            bb.terminator.for_each_succ(|t| {
+                if let Some(s) = live_in.get(&t) {
+                    out.extend(s.iter().copied());
                 }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(s) = live_in.get(&then_bb) {
-                        out.extend(s.iter().copied());
-                    }
-                    if let Some(s) = live_in.get(&else_bb) {
-                        out.extend(s.iter().copied());
-                    }
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
 
             let defs = &block_defs[&bid];
             let mut new_in = block_uses[&bid].clone();
@@ -3477,12 +3586,11 @@ fn compute_dyn_liveness(
     for &bid in rpo {
         let bb = &ir_fn.blocks[bid.index()];
         let mut live = live_out[&bid].clone();
-        if let Terminator::Return(rv) = bb.terminator
-            && ir_fn.return_type == IrType::Dyn
-            && is_dyn(rv)
-        {
-            live.insert(rv);
-        }
+        bb.terminator.for_each_use(|u| {
+            if is_dyn(u) {
+                live.insert(u);
+            }
+        });
         let mut flags = vec![false; bb.insts.len()];
         for (idx, inst) in bb.insts.iter().enumerate().rev() {
             flags[idx] = live.is_empty();
@@ -3748,8 +3856,8 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
         let mut changed = false;
         for bi in (0..n).rev() {
             let bb = &ir_fn.blocks[bi];
-            let out = match bb.terminator {
-                Terminator::Jump(t) => live_in.get(t.index()).copied().unwrap_or(false),
+            let out = match &bb.terminator {
+                Terminator::Jump(t, _) => live_in.get(t.index()).copied().unwrap_or(false),
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {

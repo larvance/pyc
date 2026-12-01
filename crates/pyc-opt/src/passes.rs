@@ -192,15 +192,31 @@ fn peephole_and_const_fold(func: &mut IrFunction) -> bool {
             }
         }
 
-        // Fold constant conditional branches into unconditional jumps!
-        if let Terminator::Branch {
-            cond,
-            then_bb,
-            else_bb,
-        } = bb.terminator
-            && let Some(&b) = const_bools.get(&cond)
-        {
-            bb.terminator = Terminator::Jump(if b { then_bb } else { else_bb });
+        // Fold constant conditional branches (or identical-target/arg branches) into jumps!
+        let folded_term = match &bb.terminator {
+            Terminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                if let Some(&b) = const_bools.get(cond) {
+                    if b {
+                        Some(Terminator::Jump(*then_bb, then_args.clone()))
+                    } else {
+                        Some(Terminator::Jump(*else_bb, else_args.clone()))
+                    }
+                } else if then_bb == else_bb && then_args == else_args {
+                    Some(Terminator::Jump(*then_bb, then_args.clone()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(nt) = folded_term {
+            bb.terminator = nt;
             changed = true;
         }
     }
@@ -242,26 +258,221 @@ fn copy_propagate(func: &mut IrFunction) -> bool {
                 }
             });
         }
-        match &mut bb.terminator {
-            Terminator::Branch { cond, .. } => {
-                let r = resolve(*cond);
-                if r != *cond {
-                    *cond = r;
-                    changed = true;
-                }
+        bb.terminator.rewrite_uses(|v| {
+            let r = resolve(v);
+            if r != v {
+                changed = true;
             }
-            Terminator::Return(v) => {
-                let r = resolve(*v);
-                if r != *v {
-                    *v = r;
-                    changed = true;
-                }
-            }
-            Terminator::Jump(_) | Terminator::Unreachable => {}
-        }
+            r
+        });
     }
 
     changed
+}
+
+/// Removes unused block parameters and replaces trivial block parameters (where every incoming
+/// reachable edge supplies the same single value `v` or self) across `func`.
+pub(crate) fn simplify_block_params(func: &mut IrFunction) -> bool {
+    let has_any_params = func.blocks.iter().any(|bb| !bb.params.is_empty());
+    if !has_any_params {
+        return false;
+    }
+
+    // Collect reachable blocks so unreachable edges do not prevent simplification.
+    let mut reachable = FxHashSet::default();
+    let mut worklist = vec![BlockId(0)];
+    reachable.insert(BlockId(0));
+    while let Some(bid) = worklist.pop() {
+        if let Some(bb) = func.blocks.get(bid.index()) {
+            bb.terminator.for_each_succ(|s| {
+                if reachable.insert(s) {
+                    worklist.push(s);
+                }
+            });
+        }
+    }
+
+    // Gather non-self uses for every ValueId (ignoring self-forwarding edge args `bb_param[k] -> bb_param[k]`).
+    let mut used_vals: FxHashSet<ValueId> = FxHashSet::default();
+    // Gather incoming edge args per target block: incoming[target][param_idx] -> Vec<ValueId>.
+    let mut incoming: FxHashMap<BlockId, Vec<Vec<ValueId>>> = FxHashMap::default();
+    for bb in &func.blocks {
+        if !reachable.contains(&bb.id) {
+            continue;
+        }
+        for inst in &bb.insts {
+            visit_op_uses(&inst.op, |v| {
+                used_vals.insert(v);
+            });
+        }
+        match &bb.terminator {
+            Terminator::Jump(t, args) => {
+                let entry = incoming
+                    .entry(*t)
+                    .or_insert_with(|| vec![Vec::new(); args.len()]);
+                let t_params = func.blocks.get(t.index()).map(|b| b.params.as_slice());
+                for (k, &a) in args.iter().enumerate() {
+                    if let Some(slot) = entry.get_mut(k) {
+                        slot.push(a);
+                    }
+                    let is_self = t_params
+                        .and_then(|ps| ps.get(k))
+                        .is_some_and(|&(pv, _)| pv == a);
+                    if !is_self {
+                        used_vals.insert(a);
+                    }
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                used_vals.insert(*cond);
+                for (t, args) in [(*then_bb, then_args), (*else_bb, else_args)] {
+                    let entry = incoming
+                        .entry(t)
+                        .or_insert_with(|| vec![Vec::new(); args.len()]);
+                    let t_params = func.blocks.get(t.index()).map(|b| b.params.as_slice());
+                    for (k, &a) in args.iter().enumerate() {
+                        if let Some(slot) = entry.get_mut(k) {
+                            slot.push(a);
+                        }
+                        let is_self = t_params
+                            .and_then(|ps| ps.get(k))
+                            .is_some_and(|&(pv, _)| pv == a);
+                        if !is_self {
+                            used_vals.insert(a);
+                        }
+                    }
+                }
+            }
+            Terminator::Return(v) => {
+                used_vals.insert(*v);
+            }
+            Terminator::Unreachable => {}
+        }
+    }
+
+    let mut drop_indices: FxHashMap<BlockId, Vec<bool>> = FxHashMap::default();
+    let mut replace_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+
+    for bb in &func.blocks {
+        if !reachable.contains(&bb.id) || bb.params.is_empty() {
+            continue;
+        }
+        let mut keep = vec![true; bb.params.len()];
+        let mut any_drop = false;
+        let inc = incoming.get(&bb.id);
+        for (k, &(pv, _)) in bb.params.iter().enumerate() {
+            if !used_vals.contains(&pv) {
+                keep[k] = false;
+                any_drop = true;
+                continue;
+            }
+            if let Some(arg_lists) = inc
+                && let Some(vals) = arg_lists.get(k)
+            {
+                let mut unique: Option<ValueId> = None;
+                let mut trivial = true;
+                for &v in vals {
+                    if v == pv {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(v),
+                        Some(u) if u == v => {}
+                        Some(_) => {
+                            trivial = false;
+                            break;
+                        }
+                    }
+                }
+                if trivial && let Some(same) = unique {
+                    keep[k] = false;
+                    any_drop = true;
+                    replace_map.insert(pv, same);
+                }
+            }
+        }
+        if any_drop {
+            drop_indices.insert(bb.id, keep);
+        }
+    }
+
+    if drop_indices.is_empty() {
+        return false;
+    }
+
+    let resolve = |mut v: ValueId| -> ValueId {
+        for _ in 0..32 {
+            match replace_map.get(&v).copied() {
+                Some(next) if next != v => v = next,
+                _ => break,
+            }
+        }
+        v
+    };
+
+    for bb in &mut func.blocks {
+        if let Some(keep) = drop_indices.get(&bb.id) {
+            let mut idx = 0usize;
+            bb.params.retain(|_| {
+                let k = keep.get(idx).copied().unwrap_or(true);
+                idx += 1;
+                k
+            });
+        }
+        if !replace_map.is_empty() {
+            for inst in &mut bb.insts {
+                visit_op_uses_mut(&mut inst.op, |v| {
+                    *v = resolve(*v);
+                });
+            }
+            bb.terminator.rewrite_uses(resolve);
+        }
+        match &mut bb.terminator {
+            Terminator::Jump(t, args) => {
+                if let Some(keep) = drop_indices.get(t) {
+                    let mut idx = 0usize;
+                    args.retain(|_| {
+                        let k = keep.get(idx).copied().unwrap_or(true);
+                        idx += 1;
+                        k
+                    });
+                }
+            }
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if let Some(keep) = drop_indices.get(then_bb) {
+                    let mut idx = 0usize;
+                    then_args.retain(|_| {
+                        let k = keep.get(idx).copied().unwrap_or(true);
+                        idx += 1;
+                        k
+                    });
+                }
+                if let Some(keep) = drop_indices.get(else_bb) {
+                    let mut idx = 0usize;
+                    else_args.retain(|_| {
+                        let k = keep.get(idx).copied().unwrap_or(true);
+                        idx += 1;
+                        k
+                    });
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    true
 }
 
 fn dce(func: &mut IrFunction) -> bool {
@@ -275,15 +486,9 @@ fn dce(func: &mut IrFunction) -> bool {
                     uses.insert(v);
                 });
             }
-            match bb.terminator {
-                Terminator::Branch { cond, .. } => {
-                    uses.insert(cond);
-                }
-                Terminator::Return(v) => {
-                    uses.insert(v);
-                }
-                Terminator::Jump(_) | Terminator::Unreachable => {}
-            }
+            bb.terminator.for_each_use(|v| {
+                uses.insert(v);
+            });
         }
 
         let mut removed = false;
@@ -294,6 +499,10 @@ fn dce(func: &mut IrFunction) -> bool {
             if bb.insts.len() < before {
                 removed = true;
             }
+        }
+
+        if simplify_block_params(func) {
+            removed = true;
         }
 
         if removed {
@@ -320,45 +529,25 @@ fn cleanup_cfg(func: &mut IrFunction) -> bool {
         let Some(bb) = func.blocks.get(bid.index()) else {
             continue;
         };
-        match bb.terminator {
-            Terminator::Jump(t) => {
-                if reachable.insert(t) {
-                    worklist.push(t);
-                }
+        bb.terminator.for_each_succ(|t| {
+            if reachable.insert(t) {
+                worklist.push(t);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if reachable.insert(then_bb) {
-                    worklist.push(then_bb);
-                }
-                if reachable.insert(else_bb) {
-                    worklist.push(else_bb);
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     let mut changed = reachable.len() < orig_len;
 
     // 2. Linear block merging: if `A` jumps unconditionally to `B` and `B` has exactly 1 predecessor
-    //    (and `B != BlockId(0)` and `B != A`), merge `B` into `A`!
+    //    (and `B != BlockId(0)` and `B != A`), lower `B.params` into `Copy(arg)` and merge `B` into `A`!
     let mut pred_counts: FxHashMap<BlockId, usize> = FxHashMap::default();
     for bb in &func.blocks {
         if !reachable.contains(&bb.id) {
             continue;
         }
-        match bb.terminator {
-            Terminator::Jump(t) => *pred_counts.entry(t).or_insert(0) += 1,
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                *pred_counts.entry(then_bb).or_insert(0) += 1;
-                *pred_counts.entry(else_bb).or_insert(0) += 1;
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        bb.terminator.for_each_succ(|t| {
+            *pred_counts.entry(t).or_insert(0) += 1;
+        });
     }
 
     let mut merged_away: FxHashSet<BlockId> = FxHashSet::default();
@@ -367,7 +556,14 @@ fn cleanup_cfg(func: &mut IrFunction) -> bool {
         if !reachable.contains(&bid) || merged_away.contains(&bid) {
             continue;
         }
-        while let Terminator::Jump(next_id) = func.blocks[idx].terminator {
+        loop {
+            let next_info = match &func.blocks[idx].terminator {
+                Terminator::Jump(next_id, args) => Some((*next_id, args.clone())),
+                _ => None,
+            };
+            let Some((next_id, jump_args)) = next_info else {
+                break;
+            };
             if next_id == bid
                 || next_id == BlockId(0)
                 || !reachable.contains(&next_id)
@@ -376,8 +572,16 @@ fn cleanup_cfg(func: &mut IrFunction) -> bool {
             {
                 break;
             }
+            let next_params = std::mem::take(&mut func.blocks[next_id.index()].params);
             let next_insts = std::mem::take(&mut func.blocks[next_id.index()].insts);
             let next_term = func.blocks[next_id.index()].terminator.clone();
+            for ((pv, pty), arg) in next_params.into_iter().zip(jump_args) {
+                func.blocks[idx].insts.push(pyc_ir::IrInst {
+                    result: pv,
+                    ty: pty,
+                    op: IrOp::Copy(arg),
+                });
+            }
             func.blocks[idx].insts.extend(next_insts);
             func.blocks[idx].terminator = next_term;
             merged_away.insert(next_id);
@@ -398,6 +602,7 @@ fn cleanup_cfg(func: &mut IrFunction) -> bool {
             old_to_new.insert(bb.id, new_id);
             new_blocks.push(BasicBlock {
                 id: new_id,
+                params: bb.params,
                 insts: bb.insts,
                 terminator: bb.terminator,
             });
@@ -405,25 +610,17 @@ fn cleanup_cfg(func: &mut IrFunction) -> bool {
     }
 
     for bb in &mut new_blocks {
-        match &mut bb.terminator {
-            Terminator::Jump(t) => {
-                if let Some(&mapped) = old_to_new.get(t) {
-                    *t = mapped;
-                }
-            }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&mapped) = old_to_new.get(then_bb) {
-                    *then_bb = mapped;
-                }
-                if let Some(&mapped) = old_to_new.get(else_bb) {
-                    *else_bb = mapped;
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        bb.terminator
+            .remap_blocks(|t| old_to_new.get(&t).copied().unwrap_or(t));
     }
+    func.branch_weights.retain_mut(|(b, _, _)| {
+        if let Some(&mapped) = old_to_new.get(b) {
+            *b = mapped;
+            true
+        } else {
+            false
+        }
+    });
 
     func.blocks = new_blocks;
     true
@@ -510,7 +707,7 @@ fn eval_float_cmp(kind: CmpKind, x: f64, y: f64) -> Option<bool> {
     })
 }
 
-fn visit_op_uses(op: &IrOp, mut f: impl FnMut(ValueId)) {
+pub(crate) fn visit_op_uses(op: &IrOp, mut f: impl FnMut(ValueId)) {
     match op {
         IrOp::Copy(v)
         | IrOp::BoxInt(v)
@@ -754,7 +951,7 @@ fn visit_op_uses(op: &IrOp, mut f: impl FnMut(ValueId)) {
     }
 }
 
-fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
+pub(crate) fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
     match op {
         IrOp::Copy(v)
         | IrOp::BoxInt(v)

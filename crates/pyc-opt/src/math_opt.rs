@@ -115,7 +115,7 @@ fn is_math_opt_eligible(f: &IrFunction) -> bool {
     }
     // `bb0` must not be targeted by a loop back-edge.
     let bb0_targeted = f.blocks.iter().any(|bb| match bb.terminator {
-        Terminator::Jump(t) => t == BlockId(0),
+        Terminator::Jump(t, _) => t == BlockId(0),
         Terminator::Branch {
             then_bb, else_bb, ..
         } => then_bb == BlockId(0) || else_bb == BlockId(0),
@@ -311,6 +311,8 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: is_f,
                 then_bb: float_bb,
                 else_bb: chk_int_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
@@ -328,6 +330,8 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: neg_f,
                 then_bb: slow_bb,
                 else_bb: sqrt_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
@@ -338,6 +342,8 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: is_i,
                 then_bb: int_bb,
                 else_bb: slow_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
@@ -356,13 +362,15 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: neg_i,
                 then_bb: slow_bb,
                 else_bb: sqrt_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
         let lx = func.emit(sqrt_bb, IrType::Float64, IrOp::LoadLocal(arg_slot));
         let sq = func.emit(sqrt_bb, IrType::Float64, IrOp::FloatSqrt(lx));
         func.emit(sqrt_bb, IrType::Dyn, IrOp::StoreLocal(res_slot, sq));
-        func.terminate(sqrt_bb, Terminator::Jump(cont_bb));
+        func.terminate(sqrt_bb, Terminator::jump(cont_bb));
 
         // Cold fallback: invokes real `math.sqrt(arg)` for negative domain errors or custom `__float__`.
         let sm = func.emit(slow_bb, IrType::Dyn, IrOp::LoadGlobal("math".to_owned()));
@@ -373,6 +381,8 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: exc1,
                 then_bb: s.exc_bb,
                 else_bb: slow_attr_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
@@ -388,6 +398,8 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: exc2,
                 then_bb: s.exc_bb,
                 else_bb: slow_call_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
@@ -408,12 +420,14 @@ fn rewrite_math_sqrt_sites(func: &mut IrFunction, sites: &[SqrtSite]) -> bool {
                 cond: exc3,
                 then_bb: s.exc_bb,
                 else_bb: slow_ok_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
         let usr = func.emit(slow_ok_bb, IrType::Float64, IrOp::UnboxFloat(sr));
         func.emit(slow_ok_bb, IrType::Dyn, IrOp::StoreLocal(res_slot, usr));
-        func.terminate(slow_ok_bb, Terminator::Jump(cont_bb));
+        func.terminate(slow_ok_bb, Terminator::jump(cont_bb));
 
         // Continuation: load `f64` from `res_slot` and re-bind `orig_res` as `BoxFloat(rv)`.
         let rv = func.emit(cont_bb, IrType::Float64, IrOp::LoadLocal(res_slot));
@@ -476,6 +490,8 @@ fn install_epoch_entry_guard(orig: &mut IrFunction, fast_id: FuncId) {
             cond: ep,
             then_bb: fast_call_bb,
             else_bb: fallback_bb,
+            then_args: Vec::new(),
+            else_args: Vec::new(),
         },
     );
 }

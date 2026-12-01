@@ -259,7 +259,7 @@ pub fn apply_pgo_call_devirt(module: &mut IrModule, profile: &PgoProfile) {
 
         // Now insert hoisted `LoadGlobal` initialization in `bb0` right after initial `Param` ops!
         let bb0_targeted = func.blocks.iter().any(|bb| match bb.terminator {
-            Terminator::Jump(t) => t == BlockId(0),
+            Terminator::Jump(t, _) => t == BlockId(0),
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => then_bb == BlockId(0) || else_bb == BlockId(0),
@@ -296,6 +296,8 @@ pub fn apply_pgo_call_devirt(module: &mut IrModule, profile: &PgoProfile) {
                         cond: ep_ok,
                         then_bb: load_bb,
                         else_bb: next_bb,
+                        then_args: Vec::new(),
+                        else_args: Vec::new(),
                     },
                 );
 
@@ -307,18 +309,20 @@ pub fn apply_pgo_call_devirt(module: &mut IrModule, profile: &PgoProfile) {
                         cond: exc,
                         then_bb: clear_bb,
                         else_bb: store_bb,
+                        then_args: Vec::new(),
+                        else_args: Vec::new(),
                     },
                 );
 
                 func.emit(store_bb, IrType::Dyn, IrOp::StoreLocal(exp_loc, gv));
-                func.terminate(store_bb, Terminator::Jump(next_bb));
+                func.terminate(store_bb, Terminator::jump(next_bb));
 
                 func.emit(clear_bb, IrType::Dyn, IrOp::ClearExc);
-                func.terminate(clear_bb, Terminator::Jump(next_bb));
+                func.terminate(clear_bb, Terminator::jump(next_bb));
 
                 cur_bb = next_bb;
             }
-            func.terminate(cur_bb, Terminator::Jump(cont_entry));
+            func.terminate(cur_bb, Terminator::jump(cont_entry));
         }
     }
 }
@@ -360,6 +364,8 @@ fn devirt_call_site(
             cond: ep_ok,
             then_bb: chk_fn_bb,
             else_bb: slow_bb,
+            then_args: Vec::new(),
+            else_args: Vec::new(),
         },
     );
 
@@ -372,6 +378,8 @@ fn devirt_call_site(
             cond: eq,
             then_bb: fast_bb,
             else_bb: slow_bb,
+            then_args: Vec::new(),
+            else_args: Vec::new(),
         },
     );
 
@@ -385,12 +393,12 @@ fn devirt_call_site(
         },
     );
     func.emit(fast_bb, IrType::Dyn, IrOp::StoreLocal(res_slot, fast_res));
-    func.terminate(fast_bb, Terminator::Jump(cont_bb));
+    func.terminate(fast_bb, Terminator::jump(cont_bb));
 
     // `slow_bb`: untouched dynamic fallback
     let slow_res = func.emit(slow_bb, IrType::Dyn, call_inst.op);
     func.emit(slow_bb, IrType::Dyn, IrOp::StoreLocal(res_slot, slow_res));
-    func.terminate(slow_bb, Terminator::Jump(cont_bb));
+    func.terminate(slow_bb, Terminator::jump(cont_bb));
 
     // `cont_bb`: restore `orig_res = LoadLocal(res_slot)` + original tail instructions & terminator.
     func.blocks[cont_bb.index()].insts.push(IrInst {
@@ -451,7 +459,7 @@ pub(crate) fn param_guard_eligible(f: &IrFunction, entry_id: FuncId) -> bool {
     }
     // Only guard functions whose entry block `bb0` has no incoming backedge.
     let bb0_targeted = f.blocks.iter().any(|bb| match bb.terminator {
-        Terminator::Jump(t) => t == BlockId(0),
+        Terminator::Jump(t, _) => t == BlockId(0),
         Terminator::Branch {
             then_bb, else_bb, ..
         } => then_bb == BlockId(0) || else_bb == BlockId(0),
@@ -566,6 +574,8 @@ pub(crate) fn install_param_guard(
                 cond: ok,
                 then_bb: next_bb,
                 else_bb: slow_entry,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_bb = next_bb;

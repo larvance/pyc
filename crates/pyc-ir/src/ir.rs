@@ -562,23 +562,152 @@ pub enum IrOp {
     },
 }
 
-/// Basic block control-flow terminator.
+/// Basic block control-flow terminator with Cranelift/MLIR-style edge arguments.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum Terminator {
-    Jump(BlockId),
+    Jump(BlockId, Vec<ValueId>),
     Branch {
         cond: ValueId,
         then_bb: BlockId,
+        then_args: Vec<ValueId>,
         else_bb: BlockId,
+        else_args: Vec<ValueId>,
     },
     Return(ValueId),
     Unreachable,
+}
+
+impl Terminator {
+    /// Creates an unconditional jump with zero block arguments.
+    #[inline]
+    pub const fn jump(target: BlockId) -> Self {
+        Self::Jump(target, Vec::new())
+    }
+
+    /// Creates a conditional branch with zero block arguments on both edges.
+    #[inline]
+    pub const fn branch(cond: ValueId, then_bb: BlockId, else_bb: BlockId) -> Self {
+        Self::Branch {
+            cond,
+            then_bb,
+            then_args: Vec::new(),
+            else_bb,
+            else_args: Vec::new(),
+        }
+    }
+
+    /// Visits every [`ValueId`] read by this terminator (condition, return value, and edge args).
+    #[inline]
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::Jump(_, args) => {
+                for &a in args {
+                    f(a);
+                }
+            }
+            Self::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(*cond);
+                for &a in then_args {
+                    f(a);
+                }
+                for &a in else_args {
+                    f(a);
+                }
+            }
+            Self::Return(v) => f(*v),
+            Self::Unreachable => {}
+        }
+    }
+
+    /// Rewrites every [`ValueId`] read by this terminator using `f`.
+    #[inline]
+    pub fn rewrite_uses(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Self::Jump(_, args) => {
+                for a in args {
+                    *a = f(*a);
+                }
+            }
+            Self::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                *cond = f(*cond);
+                for a in then_args {
+                    *a = f(*a);
+                }
+                for a in else_args {
+                    *a = f(*a);
+                }
+            }
+            Self::Return(v) => *v = f(*v),
+            Self::Unreachable => {}
+        }
+    }
+
+    /// Visits every outgoing CFG successor `(target_block, edge_args)`.
+    #[inline]
+    pub fn for_each_edge<'a>(&'a self, mut f: impl FnMut(BlockId, &'a [ValueId])) {
+        match self {
+            Self::Jump(t, args) => f(*t, args),
+            Self::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                f(*then_bb, then_args);
+                f(*else_bb, else_args);
+            }
+            Self::Return(_) | Self::Unreachable => {}
+        }
+    }
+
+    /// Visits every outgoing CFG successor block ID.
+    #[inline]
+    pub fn for_each_succ(&self, mut f: impl FnMut(BlockId)) {
+        match self {
+            Self::Jump(t, _) => f(*t),
+            Self::Branch {
+                then_bb, else_bb, ..
+            } => {
+                f(*then_bb);
+                f(*else_bb);
+            }
+            Self::Return(_) | Self::Unreachable => {}
+        }
+    }
+
+    /// Remaps outgoing target block IDs in place using `f`.
+    #[inline]
+    pub fn remap_blocks(&mut self, mut f: impl FnMut(BlockId) -> BlockId) {
+        match self {
+            Self::Jump(t, _) => *t = f(*t),
+            Self::Branch {
+                then_bb, else_bb, ..
+            } => {
+                *then_bb = f(*then_bb);
+                *else_bb = f(*else_bb);
+            }
+            Self::Return(_) | Self::Unreachable => {}
+        }
+    }
 }
 
 /// Single basic block inside an [`IrFunction`].
 #[derive(Clone, PartialEq, Debug)]
 pub struct BasicBlock {
     pub id: BlockId,
+    /// SSA phi parameters received from incoming predecessor edges.
+    pub params: Vec<(ValueId, IrType)>,
     pub insts: Vec<IrInst>,
     pub terminator: Terminator,
 }
@@ -652,10 +781,21 @@ impl IrFunction {
         let id = BlockId(u32::try_from(self.blocks.len()).unwrap_or(u32::MAX));
         self.blocks.push(BasicBlock {
             id,
+            params: Vec::new(),
             insts: Vec::new(),
             terminator: Terminator::Unreachable,
         });
         id
+    }
+
+    /// Allocates a fresh SSA [`ValueId`] and appends it as a block parameter of `block`.
+    pub fn add_block_param(&mut self, block: BlockId, ty: IrType) -> ValueId {
+        let val = ValueId(self.next_value);
+        self.next_value = self.next_value.saturating_add(1);
+        if let Some(bb) = self.blocks.get_mut(block.index()) {
+            bb.params.push((val, ty));
+        }
+        val
     }
 
     /// Declares a new local variable slot.

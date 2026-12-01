@@ -1,8 +1,8 @@
 //! Structural SSA IR verifier ensuring every module is well-formed before optimization and codegen.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ir::{IrFunction, IrModule, IrOp, IrType, Terminator, ValueId};
+use crate::ir::{BlockId, IrFunction, IrModule, IrOp, IrType, Terminator, ValueId};
 
 /// Verifies every function, basic block, value reference, local slot, and type invariant in `module`.
 pub fn verify_module(module: &IrModule) -> Result<(), Vec<String>> {
@@ -26,22 +26,187 @@ pub fn verify_module(module: &IrModule) -> Result<(), Vec<String>> {
     }
 }
 
+struct VerifyDom {
+    reachable: Vec<bool>,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl VerifyDom {
+    fn build(func: &IrFunction) -> Self {
+        let n = func.blocks.len();
+        let mut reachable = vec![false; n];
+        let mut visited = FxHashSet::default();
+        let mut postorder = Vec::with_capacity(n);
+        if n > 0 {
+            let mut stack: Vec<(BlockId, bool)> = vec![(BlockId(0), false)];
+            while let Some((bid, exp)) = stack.pop() {
+                if exp {
+                    postorder.push(bid);
+                    continue;
+                }
+                if bid.index() >= n || !visited.insert(bid) {
+                    continue;
+                }
+                reachable[bid.index()] = true;
+                stack.push((bid, true));
+                match &func.blocks[bid.index()].terminator {
+                    Terminator::Jump(t, _) => {
+                        if t.index() < n && !visited.contains(t) {
+                            stack.push((*t, false));
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        if else_bb.index() < n && !visited.contains(else_bb) {
+                            stack.push((*else_bb, false));
+                        }
+                        if then_bb.index() < n && !visited.contains(then_bb) {
+                            stack.push((*then_bb, false));
+                        }
+                    }
+                    Terminator::Return(_) | Terminator::Unreachable => {}
+                }
+            }
+        }
+        postorder.reverse();
+        let rpo = postorder;
+
+        let mut rpo_num = vec![None; n];
+        for (i, &bid) in rpo.iter().enumerate() {
+            rpo_num[bid.index()] = Some(i);
+        }
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for &bid in &rpo {
+            func.blocks[bid.index()].terminator.for_each_succ(|s| {
+                if s.index() < n && reachable[s.index()] {
+                    preds[s.index()].push(bid);
+                }
+            });
+        }
+
+        let mut idom: Vec<Option<BlockId>> = vec![None; n];
+        if n > 0 {
+            idom[0] = Some(BlockId(0));
+        }
+        let intersect = |mut b1: BlockId, mut b2: BlockId, idom: &[Option<BlockId>]| -> BlockId {
+            while b1 != b2 {
+                let mut p1 = rpo_num[b1.index()].unwrap_or(0);
+                let mut p2 = rpo_num[b2.index()].unwrap_or(0);
+                while p1 > p2 {
+                    b1 = idom[b1.index()].unwrap_or(BlockId(0));
+                    p1 = rpo_num[b1.index()].unwrap_or(0);
+                }
+                while p2 > p1 {
+                    b2 = idom[b2.index()].unwrap_or(BlockId(0));
+                    p2 = rpo_num[b2.index()].unwrap_or(0);
+                }
+            }
+            b1
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new_idom: Option<BlockId> = None;
+                for &p in &preds[b.index()] {
+                    if idom[p.index()].is_some() {
+                        new_idom = Some(match new_idom {
+                            None => p,
+                            Some(cur) => intersect(p, cur, &idom),
+                        });
+                    }
+                }
+                if new_idom.is_some() && idom[b.index()] != new_idom {
+                    idom[b.index()] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut children: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for &b in rpo.iter().skip(1) {
+            if let Some(d) = idom[b.index()]
+                && d != b
+            {
+                children[d.index()].push(b);
+            }
+        }
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        if n > 0 {
+            let mut timer = 1u32;
+            let mut dfs = vec![(BlockId(0), false)];
+            while let Some((u, exit)) = dfs.pop() {
+                if exit {
+                    tout[u.index()] = timer;
+                    timer = timer.saturating_add(1);
+                } else {
+                    tin[u.index()] = timer;
+                    timer = timer.saturating_add(1);
+                    dfs.push((u, true));
+                    for &c in children[u.index()].iter().rev() {
+                        dfs.push((c, false));
+                    }
+                }
+            }
+        }
+        Self {
+            reachable,
+            tin,
+            tout,
+        }
+    }
+
+    #[inline]
+    fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        let (ai, bi) = (a.index(), b.index());
+        ai < self.tin.len()
+            && bi < self.tin.len()
+            && self.tin[ai] != 0
+            && self.tin[bi] != 0
+            && self.tin[ai] <= self.tin[bi]
+            && self.tout[bi] <= self.tout[ai]
+    }
+}
+
 fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String>) {
     if func.blocks.is_empty() {
         errors.push(format!("fn {}: has zero basic blocks", func.name));
         return;
     }
 
-    // Collect all defined ValueIds and their types.
+    let dom = VerifyDom::build(func);
+
+    // Collect all defined ValueIds (block parameters + instruction results), types, and def locations.
     let mut val_types: FxHashMap<ValueId, IrType> = FxHashMap::default();
+    let mut def_loc: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
+    if !func.blocks[0].params.is_empty() {
+        errors.push(format!(
+            "fn {}: entry block bb0 cannot have block parameters",
+            func.name
+        ));
+    }
     for bb in &func.blocks {
-        for inst in &bb.insts {
+        for &(pv, pty) in &bb.params {
+            if val_types.insert(pv, pty).is_some() {
+                errors.push(format!(
+                    "fn {}: duplicate SSA definition v{} (block param of bb{})",
+                    func.name, pv.0, bb.id.0
+                ));
+            }
+            def_loc.insert(pv, (bb.id, 0));
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
             if val_types.insert(inst.result, inst.ty).is_some() {
                 errors.push(format!(
                     "fn {}: duplicate SSA definition v{}",
                     func.name, inst.result.0
                 ));
             }
+            def_loc.insert(inst.result, (bb.id, ii + 1));
         }
     }
 
@@ -49,29 +214,55 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
     let bb_count = func.blocks.len();
     let local_count = func.locals.len();
 
-    let check_val =
-        |v: ValueId, expected: Option<IrType>, ctx: &str, errs: &mut Vec<String>| match val_types
-            .get(&v)
-            .copied()
-        {
-            None => errs.push(format!(
-                "fn {}: undefined value v{} in {ctx}",
-                func.name, v.0
-            )),
-            Some(actual) => {
-                if let Some(exp) = expected
-                    && actual != exp
-                {
+    let check_val_at = |use_bb: BlockId,
+                        use_pos: usize,
+                        v: ValueId,
+                        expected: Option<IrType>,
+                        ctx: &str,
+                        errs: &mut Vec<String>| match val_types
+        .get(&v)
+        .copied()
+    {
+        None => errs.push(format!(
+            "fn {}: undefined value v{} in {ctx}",
+            func.name, v.0
+        )),
+        Some(actual) => {
+            if let Some(exp) = expected
+                && actual != exp
+            {
+                errs.push(format!(
+                    "fn {}: type mismatch for v{} in {ctx}: expected {exp}, got {actual}",
+                    func.name, v.0
+                ));
+            }
+            if use_bb.index() < dom.reachable.len()
+                && dom.reachable[use_bb.index()]
+                && let Some(&(def_bb, def_pos)) = def_loc.get(&v)
+            {
+                let valid = if def_bb == use_bb {
+                    def_pos < use_pos
+                } else {
+                    dom.dominates(def_bb, use_bb)
+                };
+                if !valid {
                     errs.push(format!(
-                        "fn {}: type mismatch for v{} in {ctx}: expected {exp}, got {actual}",
-                        func.name, v.0
+                        "fn {}: SSA dominance violation for v{} in bb{} ({ctx}): def in bb{} pos {} does not dominate use at pos {}",
+                        func.name, v.0, use_bb.0, def_bb.0, def_pos, use_pos
                     ));
                 }
             }
-        };
+        }
+    };
 
     for bb in &func.blocks {
-        for inst in &bb.insts {
+        let cur_bb = bb.id;
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let cur_pos = ii + 1;
+            let check_val =
+                |v: ValueId, expected: Option<IrType>, ctx: &str, errs: &mut Vec<String>| {
+                    check_val_at(cur_bb, cur_pos, v, expected, ctx, errs);
+                };
             match &inst.op {
                 IrOp::Copy(v) => check_val(*v, Some(inst.ty), "Copy", errors),
                 IrOp::BoxInt(v) | IrOp::IntNeg(v) | IrOp::IntInvert(v) | IrOp::IntToFloat(v) => {
@@ -461,33 +652,56 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
             }
         }
 
-        match bb.terminator {
-            Terminator::Jump(target) => {
-                if target.index() >= bb_count {
-                    errors.push(format!("fn {}: Jump to invalid bb{}", func.name, target.0));
-                }
+        let term_pos = bb.insts.len() + 1;
+        let check_val =
+            |v: ValueId, expected: Option<IrType>, ctx: &str, errs: &mut Vec<String>| {
+                check_val_at(cur_bb, term_pos, v, expected, ctx, errs);
+            };
+        let verify_edge = |target: crate::ir::BlockId,
+                           args: &[ValueId],
+                           edge_kind: &str,
+                           errs: &mut Vec<String>| {
+            if target.index() >= bb_count {
+                errs.push(format!(
+                    "fn {}: {edge_kind} to invalid bb{}",
+                    func.name, target.0
+                ));
+                return;
+            }
+            let params = &func.blocks[target.index()].params;
+            if args.len() != params.len() {
+                errs.push(format!(
+                    "fn {}: bb{} {edge_kind} to bb{} arg count mismatch: expected {}, got {}",
+                    func.name,
+                    bb.id.0,
+                    target.0,
+                    params.len(),
+                    args.len()
+                ));
+            }
+            for (idx, (&arg, &(_, pty))) in args.iter().zip(params.iter()).enumerate() {
+                let ctx = format!("{edge_kind} edge arg #{idx} to bb{}", target.0);
+                check_val(arg, Some(pty), &ctx, errs);
+            }
+        };
+
+        match &bb.terminator {
+            Terminator::Jump(target, args) => {
+                verify_edge(*target, args, "Jump", errors);
             }
             Terminator::Branch {
                 cond,
                 then_bb,
+                then_args,
                 else_bb,
+                else_args,
             } => {
-                check_val(cond, Some(IrType::Bool), "Branch cond", errors);
-                if then_bb.index() >= bb_count {
-                    errors.push(format!(
-                        "fn {}: Branch to invalid then bb{}",
-                        func.name, then_bb.0
-                    ));
-                }
-                if else_bb.index() >= bb_count {
-                    errors.push(format!(
-                        "fn {}: Branch to invalid else bb{}",
-                        func.name, else_bb.0
-                    ));
-                }
+                check_val(*cond, Some(IrType::Bool), "Branch cond", errors);
+                verify_edge(*then_bb, then_args, "Branch then", errors);
+                verify_edge(*else_bb, else_args, "Branch else", errors);
             }
             Terminator::Return(v) => {
-                check_val(v, Some(func.return_type), "Return", errors);
+                check_val(*v, Some(func.return_type), "Return", errors);
             }
             Terminator::Unreachable => {}
         }

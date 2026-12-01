@@ -304,7 +304,7 @@ fn parse_simple_init(init_fn: &IrFunction) -> Option<Vec<String>> {
             }
         }
         match bb.terminator {
-            Terminator::Jump(t) => stack.push(t),
+            Terminator::Jump(t, _) => stack.push(t),
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
@@ -480,15 +480,18 @@ fn try_sroa_function(
             }
         }
         cloned.terminator = match cloned.terminator {
-            Terminator::Jump(t) => Terminator::Jump(BlockId(t.0 + orig_entry_offset)),
+            Terminator::Jump(t, _) => Terminator::jump(BlockId(t.0 + orig_entry_offset)),
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => Terminator::Branch {
                 cond: orig_val_map.get(&cond).copied().unwrap_or(cond),
                 then_bb: BlockId(then_bb.0 + orig_entry_offset),
                 else_bb: BlockId(else_bb.0 + orig_entry_offset),
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
             Terminator::Return(rv) => {
                 Terminator::Return(orig_val_map.get(&rv).copied().unwrap_or(rv))
@@ -506,7 +509,7 @@ fn try_sroa_function(
     for bb in &mut fast.blocks {
         bb.id = BlockId(bb.id.0 + guard_shift);
         match &mut bb.terminator {
-            Terminator::Jump(t) => *t = BlockId(t.0 + guard_shift),
+            Terminator::Jump(t, _) => *t = BlockId(t.0 + guard_shift),
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
@@ -524,29 +527,23 @@ fn try_sroa_function(
 
     let guard_bb0 = pyc_ir::BasicBlock {
         id: BlockId(0),
+        params: Vec::new(),
         insts: vec![IrInst {
             result: g_val,
             ty: IrType::Bool,
             op: IrOp::CheckGlobalEpoch,
         }],
-        terminator: Terminator::Branch {
-            cond: g_val,
-            then_bb: BlockId(1),
-            else_bb: orig_entry_bb,
-        },
+        terminator: Terminator::branch(g_val, BlockId(1), orig_entry_bb),
     };
     let guard_bb1 = pyc_ir::BasicBlock {
         id: BlockId(1),
+        params: Vec::new(),
         insts: vec![IrInst {
             result: t_val,
             ty: IrType::Bool,
             op: IrOp::CheckTypeEpoch,
         }],
-        terminator: Terminator::Branch {
-            cond: t_val,
-            then_bb: fast_entry_bb,
-            else_bb: orig_entry_bb,
-        },
+        terminator: Terminator::branch(t_val, fast_entry_bb, orig_entry_bb),
     };
 
     let mut final_blocks = Vec::with_capacity(fast.blocks.len() + 2);
@@ -835,7 +832,7 @@ fn splice_method_inline(
         }
         if let Some(bb) = callee.blocks.get(bid.index()) {
             match bb.terminator {
-                Terminator::Jump(t) => stack.push(t),
+                Terminator::Jump(t, _) => stack.push(t),
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {
@@ -885,7 +882,7 @@ fn splice_method_inline(
             && matches!(cbb.terminator, Terminator::Return(v) if v == cbb.insts[0].result);
         if is_unwind {
             if let Some(exc_bb) = caller_exc_target {
-                caller.blocks[target_bb.index()].terminator = Terminator::Jump(exc_bb);
+                caller.blocks[target_bb.index()].terminator = Terminator::jump(exc_bb);
             } else {
                 let none_v = caller.emit(target_bb, IrType::Dyn, IrOp::ConstNone);
                 caller.blocks[target_bb.index()].terminator = Terminator::Return(none_v);
@@ -919,20 +916,23 @@ fn splice_method_inline(
         }
         caller.blocks[target_bb.index()].insts = new_insts;
         let new_term = match cbb.terminator {
-            Terminator::Jump(t) => Terminator::Jump(bb_map[&t]),
+            Terminator::Jump(t, _) => Terminator::jump(bb_map[&t]),
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => Terminator::Branch {
                 cond: val_map.get(&cond).copied().unwrap_or(cond),
                 then_bb: bb_map[&then_bb],
                 else_bb: bb_map[&else_bb],
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
             Terminator::Return(rv) => {
                 let mrv = val_map.get(&rv).copied().unwrap_or(rv);
                 caller.emit(target_bb, IrType::Dyn, IrOp::StoreLocal(ret_slot, mrv));
-                Terminator::Jump(cont_bb)
+                Terminator::jump(cont_bb)
             }
             Terminator::Unreachable => Terminator::Unreachable,
         };
@@ -940,7 +940,7 @@ fn splice_method_inline(
     }
 
     let prefix_bb = BlockId(u32::try_from(bb_idx).unwrap_or(0));
-    caller.terminate(prefix_bb, Terminator::Jump(bb_map[&BlockId(0)]));
+    caller.terminate(prefix_bb, Terminator::jump(bb_map[&BlockId(0)]));
     caller.blocks[cont_bb.index()].insts.push(IrInst {
         result: orig_inst.result,
         ty: orig_inst.ty,
@@ -972,7 +972,7 @@ fn run_scalar_replacement(func: &mut IrFunction, classes: &FxHashMap<String, Val
             Terminator::Return(rv) => {
                 *use_counts.entry(rv).or_insert(0) += 1;
             }
-            Terminator::Jump(_) | Terminator::Unreachable => {}
+            Terminator::Jump(_, _) | Terminator::Unreachable => {}
         }
     }
 
@@ -1037,7 +1037,7 @@ fn run_scalar_replacement(func: &mut IrFunction, classes: &FxHashMap<String, Val
                     escaped_vals.insert(rv);
                 }
             }
-            Terminator::Jump(_) | Terminator::Unreachable => {}
+            Terminator::Jump(_, _) | Terminator::Unreachable => {}
         }
     }
 

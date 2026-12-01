@@ -1171,11 +1171,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let has_exc = self.emit(IrType::Bool, IrOp::CheckExc);
         let cont_bb = self.new_block();
         let target = self.active_exc_target();
-        self.terminate(Terminator::Branch {
-            cond: has_exc,
-            then_bb: target,
-            else_bb: cont_bb,
-        });
+        self.terminate(Terminator::branch(has_exc, target, cont_bb));
         self.cur_bb = cont_bb;
     }
 
@@ -1565,20 +1561,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     cond,
                     then_bb,
                     else_bb,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 });
 
                 self.cur_bb = then_bb;
                 self.last_line = 0;
                 self.lower_stmts(&i.body);
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(merge_bb));
+                    self.terminate(Terminator::jump(merge_bb));
                 }
 
                 self.cur_bb = else_bb;
                 self.last_line = 0;
                 self.lower_stmts(&i.orelse);
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(merge_bb));
+                    self.terminate(Terminator::jump(merge_bb));
                 }
 
                 self.cur_bb = merge_bb;
@@ -1591,7 +1589,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let else_bb = self.new_block();
                 let exit_bb = self.new_block();
 
-                self.terminate(Terminator::Jump(head_bb));
+                self.terminate(Terminator::jump(head_bb));
 
                 self.cur_bb = head_bb;
                 if self.mod_lowerer.uses_tracing && while_line > 0 {
@@ -1604,6 +1602,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     cond,
                     then_bb: body_bb,
                     else_bb,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 });
 
                 self.loop_stack.push(LoopTarget {
@@ -1615,7 +1615,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.cur_bb = body_bb;
                 self.lower_stmts(&w.body);
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(head_bb));
+                    self.terminate(Terminator::jump(head_bb));
                 }
                 self.loop_stack.pop();
 
@@ -1623,7 +1623,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.last_line = 0;
                 self.lower_stmts(&w.orelse);
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(exit_bb));
+                    self.terminate(Terminator::jump(exit_bb));
                 }
 
                 self.cur_bb = exit_bb;
@@ -1637,7 +1637,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         for _ in target.handled_exc_depth..self.handled_exc_depth {
                             self.emit(IrType::Dyn, IrOp::PopHandledExc);
                         }
-                        self.terminate(Terminator::Jump(target.break_bb));
+                        self.terminate(Terminator::jump(target.break_bb));
                     }
                 }
             }
@@ -1648,7 +1648,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         for _ in target.handled_exc_depth..self.handled_exc_depth {
                             self.emit(IrType::Dyn, IrOp::PopHandledExc);
                         }
-                        self.terminate(Terminator::Jump(target.continue_bb));
+                        self.terminate(Terminator::jump(target.continue_bb));
                     }
                 }
             }
@@ -1666,7 +1666,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
                 let target = self.active_exc_target();
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(target));
+                    self.terminate(Terminator::jump(target));
                 }
             }
             Stmt::Assert(a) => {
@@ -1677,18 +1677,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let ok = self.emit(IrType::Bool, IrOp::DynTruthy(test_v));
                 let ok_bb = self.new_block();
                 let fail_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: ok,
-                    then_bb: ok_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(ok, ok_bb, fail_bb));
 
                 self.cur_bb = fail_bb;
                 let msg_v = a.msg.as_deref().map(|m| self.lower_expr(m));
                 self.emit(IrType::Dyn, IrOp::AssertFail(msg_v));
                 let target = self.active_exc_target();
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(target));
+                    self.terminate(Terminator::jump(target));
                 }
 
                 self.cur_bb = ok_bb;
@@ -2186,7 +2182,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let else_bb = self.new_block();
             let exit_bb = self.new_block();
 
-            self.terminate(Terminator::Jump(head_bb));
+            self.terminate(Terminator::jump(head_bb));
 
             self.cur_bb = head_bb;
             self.exc_stack.push(catch_stop_bb);
@@ -2207,7 +2203,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.exc_stack.pop();
             self.emit(IrType::Dyn, IrOp::StoreLocal(item_loc, next_v));
             if !self.is_terminated() {
-                self.terminate(Terminator::Jump(body_bb));
+                self.terminate(Terminator::jump(body_bb));
             }
 
             self.cur_bb = catch_stop_bb;
@@ -2221,17 +2217,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             );
             let cur_e = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
             let is_stop = self.emit(IrType::Bool, IrOp::ExcMatches(cur_e, stop_cls));
-            self.terminate(Terminator::Branch {
-                cond: is_stop,
-                then_bb: else_bb,
-                else_bb: reraise_bb,
-            });
+            self.terminate(Terminator::branch(is_stop, else_bb, reraise_bb));
 
             self.cur_bb = reraise_bb;
             let orig_e = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
             self.emit(IrType::Dyn, IrOp::Raise(Some(orig_e)));
             let outer = self.active_exc_target();
-            self.terminate(Terminator::Jump(outer));
+            self.terminate(Terminator::jump(outer));
 
             self.loop_stack.push(LoopTarget {
                 break_bb: exit_bb,
@@ -2244,7 +2236,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.lower_assign_target(&f.target, cur_item);
             self.lower_stmts(&f.body);
             if !self.is_terminated() {
-                self.terminate(Terminator::Jump(head_bb));
+                self.terminate(Terminator::jump(head_bb));
             }
             self.loop_stack.pop();
 
@@ -2252,7 +2244,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.last_line = 0;
             self.lower_stmts(&f.orelse);
             if !self.is_terminated() {
-                self.terminate(Terminator::Jump(exit_bb));
+                self.terminate(Terminator::jump(exit_bb));
             }
 
             self.cur_bb = exit_bb;
@@ -2278,7 +2270,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let else_bb = self.new_block();
         let exit_bb = self.new_block();
 
-        self.terminate(Terminator::Jump(head_bb));
+        self.terminate(Terminator::jump(head_bb));
 
         self.cur_bb = head_bb;
         if self.mod_lowerer.uses_tracing && for_line > 0 {
@@ -2289,11 +2281,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let next_v = self.emit(IrType::Dyn, IrOp::IterNext(it));
         self.check_exc();
         let is_stop = self.emit(IrType::Bool, IrOp::IsStopIter(next_v));
-        self.terminate(Terminator::Branch {
-            cond: is_stop,
-            then_bb: else_bb,
-            else_bb: body_bb,
-        });
+        self.terminate(Terminator::branch(is_stop, else_bb, body_bb));
 
         self.loop_stack.push(LoopTarget {
             break_bb: exit_bb,
@@ -2305,7 +2293,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.lower_assign_target(&f.target, next_v);
         self.lower_stmts(&f.body);
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(head_bb));
+            self.terminate(Terminator::jump(head_bb));
         }
         self.loop_stack.pop();
 
@@ -2313,7 +2301,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.last_line = 0;
         self.lower_stmts(&f.orelse);
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(exit_bb));
+            self.terminate(Terminator::jump(exit_bb));
         }
 
         self.cur_bb = exit_bb;
@@ -2397,11 +2385,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let eq0 = self.emit(IrType::Bool, IrOp::DynTruthy(eq0_d));
             let err_bb = self.new_block();
             let ok_bb = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: eq0,
-                then_bb: err_bb,
-                else_bb: ok_bb,
-            });
+            self.terminate(Terminator::branch(eq0, err_bb, ok_bb));
             self.cur_bb = err_bb;
             let range_fn = self.emit(IrType::Dyn, IrOp::LoadGlobal("range".to_owned()));
             self.check_exc();
@@ -2415,7 +2399,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 },
             );
             self.check_exc();
-            self.terminate(Terminator::Jump(ok_bb));
+            self.terminate(Terminator::jump(ok_bb));
             self.cur_bb = ok_bb;
             let zero2 = self.emit_boxed_int(0);
             let gt0_d = self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Gt, sv, zero2));
@@ -2434,7 +2418,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let else_bb = self.new_block();
         let exit_bb = self.new_block();
 
-        self.terminate(Terminator::Jump(head_bb));
+        self.terminate(Terminator::jump(head_bb));
 
         self.cur_bb = head_bb;
         if self.mod_lowerer.uses_tracing && for_line > 0 {
@@ -2456,6 +2440,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 cond,
                 then_bb: body_bb,
                 else_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             });
         } else {
             let ploc = pos_loc_opt.unwrap_or(cur_loc);
@@ -2463,11 +2449,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let is_pos = self.emit(IrType::Bool, IrOp::DynTruthy(pv));
             let pos_cmp_bb = self.new_block();
             let neg_cmp_bb = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: is_pos,
-                then_bb: pos_cmp_bb,
-                else_bb: neg_cmp_bb,
-            });
+            self.terminate(Terminator::branch(is_pos, pos_cmp_bb, neg_cmp_bb));
             self.cur_bb = pos_cmp_bb;
             let cmp_lt = self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Lt, cur, stop));
             self.check_exc();
@@ -2476,6 +2458,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 cond: cond_lt,
                 then_bb: body_bb,
                 else_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             });
             self.cur_bb = neg_cmp_bb;
             let cmp_gt = self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Gt, cur, stop));
@@ -2485,6 +2469,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 cond: cond_gt,
                 then_bb: body_bb,
                 else_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             });
         }
 
@@ -2499,7 +2485,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.lower_assign_target(&f.target, cur_for_body);
         self.lower_stmts(&f.body);
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(step_bb));
+            self.terminate(Terminator::jump(step_bb));
         }
         self.loop_stack.pop();
 
@@ -2514,13 +2500,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let next = self.emit(IrType::Dyn, IrOp::DynBinOp(BinOpKind::Add, cur2, step_v));
         self.check_exc();
         self.emit(IrType::Dyn, IrOp::StoreLocal(cur_loc, next));
-        self.terminate(Terminator::Jump(head_bb));
+        self.terminate(Terminator::jump(head_bb));
 
         self.cur_bb = else_bb;
         self.last_line = 0;
         self.lower_stmts(&f.orelse);
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(exit_bb));
+            self.terminate(Terminator::jump(exit_bb));
         }
 
         self.cur_bb = exit_bb;
@@ -2554,7 +2540,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.exc_stack.pop();
 
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(orelse_bb));
+            self.terminate(Terminator::jump(orelse_bb));
         }
 
         // Normal `else:` clause (runs only if `try` body did not raise).
@@ -2567,7 +2553,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.exc_stack.pop();
         }
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(finally_normal_bb));
+            self.terminate(Terminator::jump(finally_normal_bb));
         }
 
         // Exception dispatch block (`except` clauses).
@@ -2603,11 +2589,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         IrOp::DynCmp(CmpKind::Is, cur_unhandled, none_v),
                     );
                     let is_none = self.emit(IrType::Bool, IrOp::DynTruthy(is_none_v));
-                    self.terminate(Terminator::Branch {
-                        cond: is_none,
-                        then_bb: after_handlers_bb,
-                        else_bb: check_bb,
-                    });
+                    self.terminate(Terminator::branch(is_none, after_handlers_bb, check_bb));
 
                     self.cur_bb = check_bb;
                     if let Some(ty_expr) = &handler.type_ {
@@ -2625,11 +2607,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         let m_is_none_v =
                             self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Is, matched, n2));
                         let m_is_none = self.emit(IrType::Bool, IrOp::DynTruthy(m_is_none_v));
-                        self.terminate(Terminator::Branch {
-                            cond: m_is_none,
-                            then_bb: next_bb,
-                            else_bb: run_bb,
-                        });
+                        self.terminate(Terminator::branch(m_is_none, next_bb, run_bb));
 
                         self.cur_bb = run_bb;
                         self.last_line = 0;
@@ -2645,7 +2623,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.exc_stack.pop();
                         if !self.is_terminated() {
                             self.emit(IrType::Dyn, IrOp::PopHandledExc);
-                            self.terminate(Terminator::Jump(next_bb));
+                            self.terminate(Terminator::jump(next_bb));
                         }
 
                         self.cur_bb = handler_exc_bb;
@@ -2654,16 +2632,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.emit(IrType::Dyn, IrOp::PopHandledExc);
                         let rl = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
                         self.emit(IrType::Dyn, IrOp::ListAppend(rl, new_e));
-                        self.terminate(Terminator::Jump(next_bb));
+                        self.terminate(Terminator::jump(next_bb));
                     } else {
-                        self.terminate(Terminator::Jump(next_bb));
+                        self.terminate(Terminator::jump(next_bb));
                     }
 
                     self.cur_bb = next_bb;
                 }
 
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(after_handlers_bb));
+                    self.terminate(Terminator::jump(after_handlers_bb));
                 }
 
                 self.cur_bb = after_handlers_bb;
@@ -2678,17 +2656,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let rem_is_none = self.emit(IrType::Bool, IrOp::DynTruthy(rem_is_none_v));
                 let add_rem_bb = self.new_block();
                 let check_raise_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: rem_is_none,
-                    then_bb: check_raise_bb,
-                    else_bb: add_rem_bb,
-                });
+                self.terminate(Terminator::branch(rem_is_none, check_raise_bb, add_rem_bb));
 
                 self.cur_bb = add_rem_bb;
                 let rl2 = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
                 let rem_u2 = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
                 self.emit(IrType::Dyn, IrOp::ListAppend(rl2, rem_u2));
-                self.terminate(Terminator::Jump(check_raise_bb));
+                self.terminate(Terminator::jump(check_raise_bb));
 
                 self.cur_bb = check_raise_bb;
                 let rl3 = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
@@ -2696,11 +2670,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let zero = self.emit(IrType::Int64, IrOp::ConstInt(0));
                 let is_empty = self.emit(IrType::Bool, IrOp::IntCmp(CmpKind::Eq, rlen, zero));
                 let do_raise_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: is_empty,
-                    then_bb: finally_normal_bb,
-                    else_bb: do_raise_bb,
-                });
+                self.terminate(Terminator::branch(is_empty, finally_normal_bb, do_raise_bb));
 
                 self.cur_bb = do_raise_bb;
                 let rl4 = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
@@ -2709,11 +2679,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let is_one = self.emit(IrType::Bool, IrOp::IntCmp(CmpKind::Eq, rlen2, one));
                 let raise_one_bb = self.new_block();
                 let raise_group_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: is_one,
-                    then_bb: raise_one_bb,
-                    else_bb: raise_group_bb,
-                });
+                self.terminate(Terminator::branch(is_one, raise_one_bb, raise_group_bb));
 
                 let target = if has_finally {
                     finally_exc_bb
@@ -2725,7 +2691,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let rl5 = self.emit(IrType::Dyn, IrOp::LoadLocal(raised_loc));
                 let only_exc = self.emit(IrType::Dyn, IrOp::UnpackGet(rl5, 0));
                 self.emit(IrType::Dyn, IrOp::Raise(Some(only_exc)));
-                self.terminate(Terminator::Jump(target));
+                self.terminate(Terminator::jump(target));
 
                 self.cur_bb = raise_group_bb;
                 let eg_cls = self.emit(IrType::Dyn, IrOp::LoadGlobal("ExceptionGroup".to_owned()));
@@ -2741,7 +2707,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     },
                 );
                 self.emit(IrType::Dyn, IrOp::Raise(Some(eg_obj)));
-                self.terminate(Terminator::Jump(target));
+                self.terminate(Terminator::jump(target));
             } else {
                 for handler in &t.handlers {
                     let h_line = self.mod_lowerer.line_of(handler.range);
@@ -2756,13 +2722,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         let ty_val = self.lower_expr(ty_expr);
                         let cur_exc = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
                         let matched = self.emit(IrType::Bool, IrOp::ExcMatches(cur_exc, ty_val));
-                        self.terminate(Terminator::Branch {
-                            cond: matched,
-                            then_bb: handler_bb,
-                            else_bb: next_bb,
-                        });
+                        self.terminate(Terminator::branch(matched, handler_bb, next_bb));
                     } else {
-                        self.terminate(Terminator::Jump(handler_bb));
+                        self.terminate(Terminator::jump(handler_bb));
                     }
 
                     let outer_exc_target = self.active_exc_target();
@@ -2780,12 +2742,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     self.exc_stack.pop();
                     if !self.is_terminated() {
                         self.emit(IrType::Dyn, IrOp::PopHandledExc);
-                        self.terminate(Terminator::Jump(finally_normal_bb));
+                        self.terminate(Terminator::jump(finally_normal_bb));
                     }
 
                     self.cur_bb = handler_pop_exc_bb;
                     self.emit(IrType::Dyn, IrOp::PopHandledExc);
-                    self.terminate(Terminator::Jump(outer_exc_target));
+                    self.terminate(Terminator::jump(outer_exc_target));
 
                     self.cur_bb = next_bb;
                 }
@@ -2802,7 +2764,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 } else {
                     self.active_exc_target()
                 };
-                self.terminate(Terminator::Jump(target));
+                self.terminate(Terminator::jump(target));
             }
         }
 
@@ -2814,7 +2776,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.last_line = 0;
             self.lower_stmts(&t.finalbody);
             if !self.is_terminated() {
-                self.terminate(Terminator::Jump(after_bb));
+                self.terminate(Terminator::jump(after_bb));
             }
 
             // Exception `finally` path: save pending exc, run `finalbody`, re-raise if still active.
@@ -2829,11 +2791,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let reraise_v = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
                 self.emit(IrType::Dyn, IrOp::Raise(Some(reraise_v)));
                 let outer = self.active_exc_target();
-                self.terminate(Terminator::Jump(outer));
+                self.terminate(Terminator::jump(outer));
             }
         } else {
             self.cur_bb = finally_normal_bb;
-            self.terminate(Terminator::Jump(after_bb));
+            self.terminate(Terminator::jump(after_bb));
         }
 
         self.cur_bb = after_bb;
@@ -2882,7 +2844,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.lower_stmts(&w.body);
         self.exc_stack.pop();
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(normal_exit_bb));
+            self.terminate(Terminator::jump(normal_exit_bb));
         }
 
         // Normal exit: call `__exit__`/`__aexit__(None, None, None)` in reverse order.
@@ -2909,7 +2871,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
         }
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(after_bb));
+            self.terminate(Terminator::jump(after_bb));
         }
 
         // Exception exit: call `__exit__`/`__aexit__(type(exc), exc, None)` in reverse order; suppress if truthy.
@@ -2954,32 +2916,24 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let is_sup = self.emit(IrType::Bool, IrOp::DynTruthy(res));
             let sup_bb = self.new_block();
             let cont_bb = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: is_sup,
-                then_bb: sup_bb,
-                else_bb: cont_bb,
-            });
+            self.terminate(Terminator::branch(is_sup, sup_bb, cont_bb));
             self.cur_bb = sup_bb;
             let t_val = self.emit_boxed_bool(true);
             self.emit(IrType::Dyn, IrOp::StoreLocal(suppressed_loc, t_val));
-            self.terminate(Terminator::Jump(cont_bb));
+            self.terminate(Terminator::jump(cont_bb));
             self.cur_bb = cont_bb;
         }
 
         let sup_v = self.emit(IrType::Dyn, IrOp::LoadLocal(suppressed_loc));
         let sup_b = self.emit(IrType::Bool, IrOp::DynTruthy(sup_v));
         let reraise_bb = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: sup_b,
-            then_bb: after_bb,
-            else_bb: reraise_bb,
-        });
+        self.terminate(Terminator::branch(sup_b, after_bb, reraise_bb));
 
         self.cur_bb = reraise_bb;
         let orig_exc = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
         self.emit(IrType::Dyn, IrOp::Raise(Some(orig_exc)));
         let outer = self.active_exc_target();
-        self.terminate(Terminator::Jump(outer));
+        self.terminate(Terminator::jump(outer));
 
         self.cur_bb = after_bb;
     }
@@ -2999,23 +2953,19 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let g_v = self.lower_expr(guard);
                 let g_ok = self.emit(IrType::Bool, IrOp::DynTruthy(g_v));
                 let body_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: g_ok,
-                    then_bb: body_bb,
-                    else_bb: next_case_bb,
-                });
+                self.terminate(Terminator::branch(g_ok, body_bb, next_case_bb));
                 self.cur_bb = body_bb;
             }
 
             self.lower_stmts(&case.body);
             if !self.is_terminated() {
-                self.terminate(Terminator::Jump(after_bb));
+                self.terminate(Terminator::jump(after_bb));
             }
             self.cur_bb = next_case_bb;
         }
 
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(after_bb));
+            self.terminate(Terminator::jump(after_bb));
         }
         self.cur_bb = after_bb;
     }
@@ -3031,11 +2981,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let eq = self.emit(IrType::Dyn, IrOp::DynCmp(CmpKind::Is, subj, target));
                 let ok = self.emit(IrType::Bool, IrOp::DynTruthy(eq));
                 let ok_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: ok,
-                    then_bb: ok_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(ok, ok_bb, fail_bb));
                 self.cur_bb = ok_bb;
             }
             Pattern::MatchValue(v) => {
@@ -3044,11 +2990,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.check_exc();
                 let ok = self.emit(IrType::Bool, IrOp::DynTruthy(eq));
                 let ok_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: ok,
-                    then_bb: ok_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(ok, ok_bb, fail_bb));
                 self.cur_bb = ok_bb;
             }
             Pattern::MatchAs(a) => {
@@ -3064,20 +3006,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 for sub in &o.patterns {
                     let try_next_bb = self.new_block();
                     self.lower_pattern(sub, subj, try_next_bb);
-                    self.terminate(Terminator::Jump(ok_bb));
+                    self.terminate(Terminator::jump(ok_bb));
                     self.cur_bb = try_next_bb;
                 }
-                self.terminate(Terminator::Jump(fail_bb));
+                self.terminate(Terminator::jump(fail_bb));
                 self.cur_bb = ok_bb;
             }
             Pattern::MatchSequence(seq) => {
                 let is_seq = self.emit(IrType::Bool, IrOp::IsSequence(subj));
                 let len_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: is_seq,
-                    then_bb: len_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(is_seq, len_bb, fail_bb));
                 self.cur_bb = len_bb;
 
                 let star_idx = seq
@@ -3096,11 +3034,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     IrOp::IntCmp(cmp_kind, actual_len, expected_len),
                 );
                 let elem_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: len_ok,
-                    then_bb: elem_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(len_ok, elem_bb, fail_bb));
                 self.cur_bb = elem_bb;
 
                 if let Some(si) = star_idx {
@@ -3135,11 +3069,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             Pattern::MatchMapping(map) => {
                 let is_map = self.emit(IrType::Bool, IrOp::IsMapping(subj));
                 let body_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: is_map,
-                    then_bb: body_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(is_map, body_bb, fail_bb));
                 self.cur_bb = body_bb;
 
                 let mut matched_keys = Vec::with_capacity(map.keys.len());
@@ -3150,11 +3080,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     self.check_exc();
                     let ok = self.emit(IrType::Bool, IrOp::DynTruthy(has_k));
                     let got_bb = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        cond: ok,
-                        then_bb: got_bb,
-                        else_bb: fail_bb,
-                    });
+                    self.terminate(Terminator::branch(ok, got_bb, fail_bb));
                     self.cur_bb = got_bb;
                     let item = self.emit(IrType::Dyn, IrOp::GetItem(subj, k_val));
                     self.check_exc();
@@ -3187,11 +3113,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 self.check_exc();
                 let ok = self.emit(IrType::Bool, IrOp::DynTruthy(is_inst));
                 let attrs_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: ok,
-                    then_bb: attrs_bb,
-                    else_bb: fail_bb,
-                });
+                self.terminate(Terminator::branch(ok, attrs_bb, fail_bb));
                 self.cur_bb = attrs_bb;
 
                 // Positional sub-patterns via `__match_args__` (when present) or builtin self-match.
@@ -3212,11 +3134,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     let with_ma_bb = self.new_block();
                     let self_match_bb = self.new_block();
                     let pos_done_bb = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        cond: has_ma_b,
-                        then_bb: with_ma_bb,
-                        else_bb: self_match_bb,
-                    });
+                    self.terminate(Terminator::branch(has_ma_b, with_ma_bb, self_match_bb));
 
                     self.cur_bb = with_ma_bb;
                     let ma = self.emit(
@@ -3230,11 +3148,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     let enough =
                         self.emit(IrType::Bool, IrOp::IntCmp(CmpKind::GtE, ma_len, need_len));
                     let pos_ok_bb = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        cond: enough,
-                        then_bb: pos_ok_bb,
-                        else_bb: fail_bb,
-                    });
+                    self.terminate(Terminator::branch(enough, pos_ok_bb, fail_bb));
                     self.cur_bb = pos_ok_bb;
                     for (i, p) in mc.patterns.iter().enumerate() {
                         let attr_name = self.emit(IrType::Dyn, IrOp::UnpackGet(ma, i as i64));
@@ -3252,14 +3166,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         self.check_exc();
                         self.lower_pattern(p, val, fail_bb);
                     }
-                    self.terminate(Terminator::Jump(pos_done_bb));
+                    self.terminate(Terminator::jump(pos_done_bb));
 
                     self.cur_bb = self_match_bb;
                     if mc.patterns.len() == 1 {
                         self.lower_pattern(&mc.patterns[0], subj, fail_bb);
-                        self.terminate(Terminator::Jump(pos_done_bb));
+                        self.terminate(Terminator::jump(pos_done_bb));
                     } else {
-                        self.terminate(Terminator::Jump(fail_bb));
+                        self.terminate(Terminator::jump(fail_bb));
                     }
 
                     self.cur_bb = pos_done_bb;
@@ -3280,11 +3194,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     );
                     let has_b = self.emit(IrType::Bool, IrOp::DynTruthy(has_a));
                     let get_bb = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        cond: has_b,
-                        then_bb: get_bb,
-                        else_bb: fail_bb,
-                    });
+                    self.terminate(Terminator::branch(has_b, get_bb, fail_bb));
                     self.cur_bb = get_bb;
                     let val = self.emit(IrType::Dyn, IrOp::GetAttr(subj, attr));
                     self.check_exc();
@@ -3502,21 +3412,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         let truthy = self.emit(IrType::Bool, IrOp::DynTruthy(v));
                         let next_bb = self.new_block();
                         if is_and {
-                            self.terminate(Terminator::Branch {
-                                cond: truthy,
-                                then_bb: next_bb,
-                                else_bb: merge_bb,
-                            });
+                            self.terminate(Terminator::branch(truthy, next_bb, merge_bb));
                         } else {
-                            self.terminate(Terminator::Branch {
-                                cond: truthy,
-                                then_bb: merge_bb,
-                                else_bb: next_bb,
-                            });
+                            self.terminate(Terminator::branch(truthy, merge_bb, next_bb));
                         }
                         self.cur_bb = next_bb;
                     } else {
-                        self.terminate(Terminator::Jump(merge_bb));
+                        self.terminate(Terminator::jump(merge_bb));
                     }
                 }
 
@@ -3546,15 +3448,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     if idx + 1 < c.ops.len() {
                         let ok = self.emit(IrType::Bool, IrOp::DynTruthy(cmp_v));
                         let next_bb = self.new_block();
-                        self.terminate(Terminator::Branch {
-                            cond: ok,
-                            then_bb: next_bb,
-                            else_bb: merge_bb,
-                        });
+                        self.terminate(Terminator::branch(ok, next_bb, merge_bb));
                         self.cur_bb = next_bb;
                         prev = rhs;
                     } else {
-                        self.terminate(Terminator::Jump(merge_bb));
+                        self.terminate(Terminator::jump(merge_bb));
                     }
                 }
 
@@ -3572,20 +3470,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     cond,
                     then_bb,
                     else_bb,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 });
 
                 self.cur_bb = then_bb;
                 let tv = self.lower_expr(&i.body);
                 self.emit(IrType::Dyn, IrOp::StoreLocal(res_loc, tv));
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(merge_bb));
+                    self.terminate(Terminator::jump(merge_bb));
                 }
 
                 self.cur_bb = else_bb;
                 let ev = self.lower_expr(&i.orelse);
                 self.emit(IrType::Dyn, IrOp::StoreLocal(res_loc, ev));
                 if !self.is_terminated() {
-                    self.terminate(Terminator::Jump(merge_bb));
+                    self.terminate(Terminator::jump(merge_bb));
                 }
 
                 self.cur_bb = merge_bb;
@@ -3855,7 +3755,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let done_bb = self.new_block();
         let after_bb = self.new_block();
 
-        self.terminate(Terminator::Jump(loop_bb));
+        self.terminate(Terminator::jump(loop_bb));
 
         self.cur_bb = loop_bb;
         let sub = self.emit(IrType::Dyn, IrOp::LoadLocal(sub_loc));
@@ -3863,11 +3763,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let val = self.emit(IrType::Dyn, IrOp::SubIterSend(sub, sent));
         self.check_exc();
         let is_stop = self.emit(IrType::Bool, IrOp::IsStopIter(val));
-        self.terminate(Terminator::Branch {
-            cond: is_stop,
-            then_bb: done_bb,
-            else_bb: yield_bb,
-        });
+        self.terminate(Terminator::branch(is_stop, done_bb, yield_bb));
 
         self.cur_bb = yield_bb;
         // Forwarding `.throw()`/`.close()` directly into `loop_bb` lets `SubIterSend` see
@@ -3881,12 +3777,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             },
         );
         self.emit(IrType::Dyn, IrOp::StoreLocal(sent_loc, next_sent));
-        self.terminate(Terminator::Jump(loop_bb));
+        self.terminate(Terminator::jump(loop_bb));
 
         self.cur_bb = done_bb;
         let ret = self.emit(IrType::Dyn, IrOp::LastStopValue);
         self.emit(IrType::Dyn, IrOp::StoreLocal(res_loc, ret));
-        self.terminate(Terminator::Jump(after_bb));
+        self.terminate(Terminator::jump(after_bb));
 
         self.cur_bb = after_bb;
         self.emit(IrType::Dyn, IrOp::LoadLocal(res_loc))
@@ -4027,7 +3923,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let step_bb = self.new_block();
         let exit_bb = self.new_block();
 
-        self.terminate(Terminator::Jump(head_bb));
+        self.terminate(Terminator::jump(head_bb));
 
         self.cur_bb = head_bb;
         let cur = self.emit(IrType::Dyn, IrOp::LoadLocal(cur_loc));
@@ -4044,6 +3940,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             cond,
             then_bb: body_bb,
             else_bb: exit_bb,
+            then_args: Vec::new(),
+            else_args: Vec::new(),
         });
 
         self.cur_bb = body_bb;
@@ -4052,11 +3950,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let cv = self.lower_expr(cond_expr);
             let truth = self.emit(IrType::Bool, IrOp::DynTruthy(cv));
             let pass_bb = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: truth,
-                then_bb: pass_bb,
-                else_bb: step_bb,
-            });
+            self.terminate(Terminator::branch(truth, pass_bb, step_bb));
             self.cur_bb = pass_bb;
         }
         let elem = self.lower_expr(&gexp.elt);
@@ -4068,7 +3962,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.emit(IrType::Dyn, IrOp::SumAddDyn(acc, elem));
         self.check_exc();
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(step_bb));
+            self.terminate(Terminator::jump(step_bb));
         }
 
         self.cur_bb = step_bb;
@@ -4076,7 +3970,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let step_v = self.emit_boxed_int(step_const);
         let next = self.emit(IrType::Dyn, IrOp::DynBinOp(BinOpKind::Add, cur2, step_v));
         self.emit(IrType::Dyn, IrOp::StoreLocal(cur_loc, next));
-        self.terminate(Terminator::Jump(head_bb));
+        self.terminate(Terminator::jump(head_bb));
 
         self.cur_bb = exit_bb;
         Some(self.emit(IrType::Dyn, IrOp::SumFinish(acc)))
@@ -4590,16 +4484,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             // `range(stop)` (raising its TypeError for non-int values) before the counted loop runs.
             let raw_stop = sub.emit(IrType::Dyn, IrOp::LoadLocal(iter0_loc));
             let is_int = sub.emit(IrType::Bool, IrOp::IsInt(raw_stop));
-            sub.terminate(Terminator::Branch {
-                cond: is_int,
-                then_bb: int_bb,
-                else_bb: conv_bb,
-            });
+            sub.terminate(Terminator::branch(is_int, int_bb, conv_bb));
 
             sub.cur_bb = int_bb;
             let int_stop = sub.emit(IrType::Dyn, IrOp::LoadLocal(iter0_loc));
             sub.emit(IrType::Dyn, IrOp::StoreLocal(raw_loc, int_stop));
-            sub.terminate(Terminator::Jump(join_bb));
+            sub.terminate(Terminator::jump(join_bb));
 
             sub.cur_bb = conv_bb;
             let range_fn = sub.emit(IrType::Dyn, IrOp::LoadGlobal("range".to_owned()));
@@ -4625,7 +4515,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             );
             sub.check_exc();
             sub.emit(IrType::Dyn, IrOp::StoreLocal(raw_loc, n_val));
-            sub.terminate(Terminator::Jump(join_bb));
+            sub.terminate(Terminator::jump(join_bb));
 
             // Join block mirrors `try_lower_for_range`'s pre-header shape (accumulator, `range_i = 0`,
             // `range_stop`) so Phase 16 `fuse_list_comprehensions` can pattern-match it.
@@ -4637,7 +4527,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             sub.emit(IrType::Dyn, IrOp::StoreLocal(cur_loc, start_v));
             let stop_v = sub.emit(IrType::Dyn, IrOp::LoadLocal(raw_loc));
             sub.emit(IrType::Dyn, IrOp::StoreLocal(stop_loc, stop_v));
-            sub.terminate(Terminator::Jump(head_bb));
+            sub.terminate(Terminator::jump(head_bb));
 
             sub.cur_bb = head_bb;
             let cur = sub.emit(IrType::Dyn, IrOp::LoadLocal(cur_loc));
@@ -4649,6 +4539,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 cond,
                 then_bb: body_bb,
                 else_bb: exit_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             });
 
             sub.cur_bb = body_bb;
@@ -4662,7 +4554,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let next = sub.emit(IrType::Dyn, IrOp::DynBinOp(BinOpKind::Add, cur2, one));
             sub.check_exc();
             sub.emit(IrType::Dyn, IrOp::StoreLocal(cur_loc, next));
-            sub.terminate(Terminator::Jump(head_bb));
+            sub.terminate(Terminator::jump(head_bb));
 
             sub.cur_bb = exit_bb;
             let acc_out = sub.emit(IrType::Dyn, IrOp::LoadLocal(acc_loc));
@@ -4792,7 +4684,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         let head_bb = self.new_block();
         let body_bb = self.new_block();
         let exit_bb = self.new_block();
-        self.terminate(Terminator::Jump(head_bb));
+        self.terminate(Terminator::jump(head_bb));
 
         if comp.is_async {
             let catch_stop_bb = self.new_block();
@@ -4818,7 +4710,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             self.exc_stack.pop();
             self.emit(IrType::Dyn, IrOp::StoreLocal(item_loc, item));
             if !self.is_terminated() {
-                self.terminate(Terminator::Jump(body_bb));
+                self.terminate(Terminator::jump(body_bb));
             }
 
             self.cur_bb = catch_stop_bb;
@@ -4832,17 +4724,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             );
             let cur_e = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
             let is_stop = self.emit(IrType::Bool, IrOp::ExcMatches(cur_e, stop_cls));
-            self.terminate(Terminator::Branch {
-                cond: is_stop,
-                then_bb: exit_bb,
-                else_bb: reraise_bb,
-            });
+            self.terminate(Terminator::branch(is_stop, exit_bb, reraise_bb));
 
             self.cur_bb = reraise_bb;
             let orig_e = self.emit(IrType::Dyn, IrOp::LoadLocal(exc_loc));
             self.emit(IrType::Dyn, IrOp::Raise(Some(orig_e)));
             let outer = self.active_exc_target();
-            self.terminate(Terminator::Jump(outer));
+            self.terminate(Terminator::jump(outer));
 
             self.cur_bb = body_bb;
             let cur_item = self.emit(IrType::Dyn, IrOp::LoadLocal(item_loc));
@@ -4853,11 +4741,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let item = self.emit(IrType::Dyn, IrOp::IterNext(it));
             self.check_exc();
             let stop = self.emit(IrType::Bool, IrOp::IsStopIter(item));
-            self.terminate(Terminator::Branch {
-                cond: stop,
-                then_bb: exit_bb,
-                else_bb: body_bb,
-            });
+            self.terminate(Terminator::branch(stop, exit_bb, body_bb));
 
             self.cur_bb = body_bb;
             self.lower_assign_target(&comp.target, item);
@@ -4867,17 +4751,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             let cv = self.lower_expr(cond_expr);
             let ok = self.emit(IrType::Bool, IrOp::DynTruthy(cv));
             let pass_bb = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: ok,
-                then_bb: pass_bb,
-                else_bb: head_bb,
-            });
+            self.terminate(Terminator::branch(ok, pass_bb, head_bb));
             self.cur_bb = pass_bb;
         }
 
         self.lower_comp_generators(generators, idx + 1, iter0_loc, acc_loc, kind);
         if !self.is_terminated() {
-            self.terminate(Terminator::Jump(head_bb));
+            self.terminate(Terminator::jump(head_bb));
         }
 
         self.cur_bb = exit_bb;

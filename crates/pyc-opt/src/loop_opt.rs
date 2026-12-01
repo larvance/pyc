@@ -210,7 +210,7 @@ fn find_natural_loops(func: &IrFunction) -> Vec<NaturalLoop> {
 
 fn block_succs(bb: &BasicBlock) -> Vec<BlockId> {
     match bb.terminator {
-        Terminator::Jump(t) => vec![t],
+        Terminator::Jump(t, _) => vec![t],
         Terminator::Branch {
             then_bb, else_bb, ..
         } => vec![then_bb, else_bb],
@@ -1009,6 +1009,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: ok,
                 then_bb: next_bb,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = next_bb;
@@ -1026,6 +1028,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: is_i,
                 then_bb: unbox_bb,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = unbox_bb;
@@ -1044,6 +1048,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: ge0,
                 then_bb: chk_hi,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = chk_hi;
@@ -1062,6 +1068,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: le_max,
                 then_bb: next_bb,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = next_bb;
@@ -1084,6 +1092,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: ok,
                 then_bb: unbox_bb,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = unbox_bb;
@@ -1111,6 +1121,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     cond: pos_v,
                     then_bb: next_bb,
                     else_bb: lp.header,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 },
             );
             cur_guard = next_bb;
@@ -1131,6 +1143,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: ge0,
                 then_bb: next_bb,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = next_bb;
@@ -1158,6 +1172,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     cond: in_len,
                     then_bb: next_bb2,
                     else_bb: lp.header,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 },
             );
             cur_guard = next_bb2;
@@ -1183,6 +1199,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: ge0,
                 then_bb: chk_hi,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = chk_hi;
@@ -1200,6 +1218,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond: le_max,
                 then_bb: chk_sq,
                 else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_guard = chk_sq;
@@ -1223,6 +1243,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     cond: in_len,
                     then_bb: next_bb2,
                     else_bb: lp.header,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 },
             );
             cur_guard = next_bb2;
@@ -1317,7 +1339,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
             };
             func.emit(tramp, IrType::Dyn, IrOp::StoreLocal(orig_loc, boxed));
         }
-        func.terminate(tramp, Terminator::Jump(orig_target));
+        func.terminate(tramp, Terminator::jump(orig_target));
         exit_trampolines.insert(orig_target, tramp);
         tramp
     };
@@ -1400,6 +1422,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => Some((cond, then_bb, else_bb)),
             _ => None,
         };
@@ -1672,6 +1695,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             cond: ge0,
                             then_bb: chk_hi_bb,
                             else_bb: slow_op_bb,
+                            then_args: Vec::new(),
+                            else_args: Vec::new(),
                         };
 
                         let lt_len = func.emit(
@@ -1685,6 +1710,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                                 cond: lt_len,
                                 then_bb: fast_op_bb,
                                 else_bb: slow_op_bb,
+                                then_args: Vec::new(),
+                                else_args: Vec::new(),
                             },
                         );
 
@@ -1698,7 +1725,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             IrOp::StoreLocal(res_slot, raw_fv),
                         );
                         func.blocks[fast_op_bb.index()].insts = f_insts;
-                        func.terminate(fast_op_bb, Terminator::Jump(cont_bb));
+                        func.terminate(fast_op_bb, Terminator::jump(cont_bb));
 
                         // slow_op_bb: sunk SetLine + sunk BoxInt(raw_idx) + GetItem + CheckExc -> unwind + Unbox*!
                         if let Some(ln) = last_line {
@@ -1717,6 +1744,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                                     cond: chk,
                                     then_bb: unwind_target,
                                     else_bb: unbox_bb,
+                                    then_args: Vec::new(),
+                                    else_args: Vec::new(),
                                 },
                             );
                             fold_next_check_exc = true;
@@ -1730,7 +1759,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             IrType::Dyn,
                             IrOp::StoreLocal(res_slot, raw_sv),
                         );
-                        func.terminate(slow_store_bb, Terminator::Jump(cont_bb));
+                        func.terminate(slow_store_bb, Terminator::jump(cont_bb));
 
                         // cont_bb: load typed scalar -> box -> `new_res` (enables full post-`unbox`!).
                         cur_fast_bb = cont_bb;
@@ -1825,6 +1854,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             cond: ge0,
                             then_bb: chk_hi_bb,
                             else_bb: slow_op_bb,
+                            then_args: Vec::new(),
+                            else_args: Vec::new(),
                         };
 
                         let lt_len = func.emit(
@@ -1838,6 +1869,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                                 cond: lt_len,
                                 then_bb: fast_op_bb,
                                 else_bb: slow_op_bb,
+                                then_args: Vec::new(),
+                                else_args: Vec::new(),
                             },
                         );
 
@@ -1846,7 +1879,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                         func.next_value = func.next_value.saturating_add(1);
                         emit_buf_store(func, &mut f_insts, dummy, kind, ptr_v, raw_idx, raw_val);
                         func.blocks[fast_op_bb.index()].insts = f_insts;
-                        func.terminate(fast_op_bb, Terminator::Jump(cont_bb));
+                        func.terminate(fast_op_bb, Terminator::jump(cont_bb));
 
                         if let Some(ln) = last_line {
                             func.emit(slow_op_bb, IrType::Dyn, IrOp::SetLine(ln));
@@ -1866,11 +1899,13 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                                     cond: chk,
                                     then_bb: unwind_target,
                                     else_bb: cont_bb,
+                                    then_args: Vec::new(),
+                                    else_args: Vec::new(),
                                 },
                             );
                             fold_next_check_exc = true;
                         } else {
-                            func.terminate(slow_op_bb, Terminator::Jump(cont_bb));
+                            func.terminate(slow_op_bb, Terminator::jump(cont_bb));
                         }
 
                         cur_fast_bb = cont_bb;
@@ -1901,11 +1936,12 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
 
         func.blocks[cur_fast_bb.index()].insts = cur_insts;
         let mapped_term = match obb.terminator {
-            Terminator::Jump(t) => Terminator::Jump(get_exit_target(func, t)),
+            Terminator::Jump(t, _) => Terminator::jump(get_exit_target(func, t)),
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => {
                 let tb = get_exit_target(func, then_bb);
                 let eb = get_exit_target(func, else_bb);
@@ -1913,6 +1949,8 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     cond: map_v(cond, &val_map),
                     then_bb: tb,
                     else_bb: eb,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 }
             }
             Terminator::Return(rv) => {
@@ -1927,12 +1965,12 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
 
     // Connect final guard block -> fast loop header!
     let fast_header = bb_map[&lp.header];
-    func.terminate(cur_guard, Terminator::Jump(fast_header));
+    func.terminate(cur_guard, Terminator::jump(fast_header));
 
     // Redirect all external predecessors of `lp.header` -> `guard_entry`!
     for &pred in &lp.outside_preds {
         match &mut func.blocks[pred.index()].terminator {
-            Terminator::Jump(t) => {
+            Terminator::Jump(t, _) => {
                 if *t == lp.header {
                     *t = guard_entry;
                 }
@@ -1978,7 +2016,7 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
     if leaked {
         for &pred in &lp.outside_preds {
             match &mut func.blocks[pred.index()].terminator {
-                Terminator::Jump(t) => {
+                Terminator::Jump(t, _) => {
                     if *t == guard_entry {
                         *t = lp.header;
                     }

@@ -1002,9 +1002,51 @@ impl ModuleEmitter {
             );
         }
 
+        // Track which local slots are actually still referenced after `mem2reg` SSA promotion.
+        let mut used_locals: Vec<bool> = vec![false; ir_fn.locals.len()];
+        for bb in &ir_fn.blocks {
+            for inst in &bb.insts {
+                match inst.op {
+                    IrOp::LoadLocal(loc) | IrOp::StoreLocal(loc, _) => {
+                        if let Some(slot) = used_locals.get_mut(loc.index()) {
+                            *slot = true;
+                        }
+                    }
+                    IrOp::PinBuffer { len_local, .. } => {
+                        if let Some(slot) = used_locals.get_mut(len_local.index()) {
+                            *slot = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let rpo = reachable_rpo(ir_fn);
+        let rpo_set: FxHashSet<BlockId> = rpo.iter().copied().collect();
+        let rpo_pos: FxHashMap<BlockId, usize> =
+            rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+
+        // Build value type table across all reachable block params + instructions.
+        let mut val_tys: FxHashMap<ValueId, IrType> = FxHashMap::default();
+        for &bid in &rpo {
+            let bb = &ir_fn.blocks[bid.index()];
+            for &(pv, pty) in &bb.params {
+                val_tys.insert(pv, pty);
+            }
+            for inst in &bb.insts {
+                val_tys.insert(inst.result, inst.ty);
+            }
+        }
+
         let uses_dyn = ir_fn.return_type == IrType::Dyn
-            || ir_fn.locals.iter().any(|l| l.ty == IrType::Dyn)
-            || ir_fn.param_types.contains(&IrType::Dyn);
+            || ir_fn.param_types.contains(&IrType::Dyn)
+            || ir_fn
+                .locals
+                .iter()
+                .enumerate()
+                .any(|(i, l)| used_locals[i] && l.ty == IrType::Dyn)
+            || val_tys.values().any(|&t| t == IrType::Dyn);
         let fn_can_raise = ir_fn.blocks.iter().any(|bb| {
             bb.insts.iter().any(|i| {
                 matches!(
@@ -1025,8 +1067,11 @@ impl ModuleEmitter {
             FxHashSet::default()
         };
 
-        // Pre-allocate all local slots + reusable scratch stack arrays in `entry`!
+        // Pre-allocate only referenced local slots + reusable scratch stack arrays in `entry`!
         for (i, decl) in ir_fn.locals.iter().enumerate() {
+            if !used_locals[i] {
+                continue;
+            }
             let lty = llvm_ty(decl.ty);
             let _ = writeln!(self.body, "  %loc_{i} = alloca {lty}, align 8");
             let init_val = default_llvm_val(decl.ty);
@@ -1069,19 +1114,6 @@ impl ModuleEmitter {
             && ir_fn.is_pure
             && ir_fn.deopt_fallback.is_some();
 
-        let rpo = reachable_rpo(ir_fn);
-        let rpo_set: FxHashSet<BlockId> = rpo.iter().copied().collect();
-        let rpo_pos: FxHashMap<BlockId, usize> =
-            rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-
-        // Build value type table across all reachable instructions so every operand lookup has exact type.
-        let mut val_tys: FxHashMap<ValueId, IrType> = FxHashMap::default();
-        for &bid in &rpo {
-            for inst in &ir_fn.blocks[bid.index()].insts {
-                val_tys.insert(inst.result, inst.ty);
-            }
-        }
-
         // Map PGO branch weights by `BlockId`.
         let branch_wt_map: FxHashMap<BlockId, (u64, u64)> = ir_fn
             .branch_weights
@@ -1095,9 +1127,17 @@ impl ModuleEmitter {
         let mut need_dead_unreachable = false;
         let mut cur_line = decl_line;
 
+        // Pass 1: emit each reachable block's instructions + terminator into its own buffer while
+        // recording exact LLVM predecessor exit labels for every incoming `BasicBlock.params` edge!
+        let saved_body = std::mem::take(&mut self.body);
+        let mut emitted_blocks: Vec<(BlockId, String)> = Vec::with_capacity(rpo.len());
+        let mut phi_incoming: FxHashMap<BlockId, Vec<(String, Vec<ValueId>)>> =
+            FxHashMap::default();
+        let mut trampolines = String::new();
+
         for (rpo_idx, &bid) in rpo.iter().enumerate() {
             let bb = &ir_fn.blocks[bid.index()];
-            let _ = writeln!(self.body, "bb_{}:", bid.0);
+            self.body.clear();
 
             for inst in &bb.insts {
                 if let IrOp::SetLine(ln) = inst.op
@@ -1124,8 +1164,12 @@ impl ModuleEmitter {
                 }
             }
 
-            match bb.terminator {
-                Terminator::Jump(target) => {
+            // Determine the exact LLVM basic block label active right before the terminator
+            // (instructions like BoxInt/IntAdd/CallDirect may have created internal sub-labels!).
+            let exit_label = last_llvm_label(&self.body, bid);
+
+            match &bb.terminator {
+                Terminator::Jump(target, args) => {
                     let bb_may_alloc = bb.insts.iter().any(|i| {
                         op_can_observe_line(&i.op)
                             || matches!(
@@ -1137,13 +1181,27 @@ impl ModuleEmitter {
                                     | IrOp::CheckedIntMul(_, _)
                             )
                     });
+                    let edge_carries_dyn =
+                        args.iter().any(|&a| val_tys.get(&a) == Some(&IrType::Dyn));
+                    let target_has_dyn_param = ir_fn
+                        .blocks
+                        .get(target.index())
+                        .is_some_and(|tb| tb.params.iter().any(|&(_, t)| t == IrType::Dyn));
                     if uses_dyn
                         && bb_may_alloc
-                        && rpo_pos.get(&target).is_some_and(|&tp| tp <= rpo_idx)
+                        && !edge_carries_dyn
+                        && !target_has_dyn_param
+                        && rpo_pos.get(target).is_some_and(|&tp| tp <= rpo_idx)
                     {
                         self.body.push_str("  call void @pyc_rt_drain_temps()\n");
                     }
-                    if rpo_set.contains(&target) {
+                    if rpo_set.contains(target) {
+                        if !args.is_empty() {
+                            phi_incoming
+                                .entry(*target)
+                                .or_default()
+                                .push((exit_label, args.clone()));
+                        }
                         let _ = writeln!(self.body, "  br label %bb_{}", target.0);
                     } else {
                         self.body.push_str("  unreachable\n");
@@ -1152,22 +1210,55 @@ impl ModuleEmitter {
                 Terminator::Branch {
                     cond,
                     then_bb,
+                    then_args,
                     else_bb,
+                    else_args,
                 } => {
-                    let cv = fmt_val(cond, IrType::Bool, &val_tys);
+                    let cv = fmt_val(*cond, IrType::Bool, &val_tys);
                     let t_id = next_tmp(&mut tmp_counter);
                     let _ = writeln!(self.body, "  %t{t_id} = icmp ne i8 {cv}, 0");
-                    let tb = if rpo_set.contains(&then_bb) {
+
+                    let need_tramp =
+                        then_bb == else_bb && !then_args.is_empty() && then_args != else_args;
+                    let tb = if !rpo_set.contains(then_bb) {
+                        need_dead_unreachable = true;
+                        "%dead_unreachable".to_owned()
+                    } else if need_tramp {
+                        let lbl = format!("br_t_{}_{t_id}", bid.0);
+                        let _ = writeln!(trampolines, "{lbl}:\n  br label %bb_{}", then_bb.0);
+                        phi_incoming
+                            .entry(*then_bb)
+                            .or_default()
+                            .push((lbl.clone(), then_args.clone()));
+                        format!("%{lbl}")
+                    } else {
+                        if !then_args.is_empty() {
+                            phi_incoming
+                                .entry(*then_bb)
+                                .or_default()
+                                .push((exit_label.clone(), then_args.clone()));
+                        }
                         format!("%bb_{}", then_bb.0)
-                    } else {
-                        need_dead_unreachable = true;
-                        "%dead_unreachable".to_owned()
                     };
-                    let eb = if rpo_set.contains(&else_bb) {
-                        format!("%bb_{}", else_bb.0)
-                    } else {
+                    let eb = if !rpo_set.contains(else_bb) {
                         need_dead_unreachable = true;
                         "%dead_unreachable".to_owned()
+                    } else if need_tramp {
+                        let lbl = format!("br_e_{}_{t_id}", bid.0);
+                        let _ = writeln!(trampolines, "{lbl}:\n  br label %bb_{}", else_bb.0);
+                        phi_incoming
+                            .entry(*else_bb)
+                            .or_default()
+                            .push((lbl.clone(), else_args.clone()));
+                        format!("%{lbl}")
+                    } else {
+                        if !else_args.is_empty() {
+                            phi_incoming
+                                .entry(*else_bb)
+                                .or_default()
+                                .push((exit_label, else_args.clone()));
+                        }
+                        format!("%bb_{}", else_bb.0)
                     };
                     if let Some(&(tw, fw)) = branch_wt_map.get(&bid) {
                         let md_id = self.alloc_prof_md(tw, fw);
@@ -1180,7 +1271,7 @@ impl ModuleEmitter {
                     }
                 }
                 Terminator::Return(rv) => {
-                    let v = fmt_val(rv, ir_fn.return_type, &val_tys);
+                    let v = fmt_val(*rv, ir_fn.return_type, &val_tys);
                     if emit_tb {
                         let ret_boxed = match ir_fn.return_type {
                             IrType::Dyn => v.clone(),
@@ -1217,7 +1308,7 @@ impl ModuleEmitter {
                             let _ = writeln!(self.body, "  call void @pyc_rt_inc_ref(i64 {v})");
                         }
                         for (li, decl) in ir_fn.locals.iter().enumerate() {
-                            if decl.ty == IrType::Dyn {
+                            if used_locals[li] && decl.ty == IrType::Dyn {
                                 let tid = next_tmp(&mut tmp_counter);
                                 let _ = writeln!(
                                     self.body,
@@ -1239,6 +1330,39 @@ impl ModuleEmitter {
                     self.body.push_str("  unreachable\n");
                 }
             }
+
+            emitted_blocks.push((bid, std::mem::take(&mut self.body)));
+        }
+
+        // Pass 2: assemble blocks with native LLVM `phi` nodes at the top of each parameterized block!
+        self.body = saved_body;
+        for (bid, chunk) in emitted_blocks {
+            let bb = &ir_fn.blocks[bid.index()];
+            let _ = writeln!(self.body, "bb_{}:", bid.0);
+            if !bb.params.is_empty() {
+                let incoming = phi_incoming.get(&bid);
+                for (pidx, &(pv, pty)) in bb.params.iter().enumerate() {
+                    let lty = llvm_ty(pty);
+                    let _ = write!(self.body, "  %v{} = phi {lty} ", pv.0);
+                    if let Some(edges) = incoming {
+                        for (eidx, (pred_lbl, args)) in edges.iter().enumerate() {
+                            if eidx > 0 {
+                                self.body.push_str(", ");
+                            }
+                            let arg_s = args
+                                .get(pidx)
+                                .map(|&a| fmt_val(a, pty, &val_tys))
+                                .unwrap_or_else(|| default_llvm_val(pty));
+                            let _ = write!(self.body, "[ {arg_s}, %{pred_lbl} ]");
+                        }
+                    }
+                    self.body.push('\n');
+                }
+            }
+            self.body.push_str(&chunk);
+        }
+        if !trampolines.is_empty() {
+            self.body.push_str(&trampolines);
         }
 
         if need_dead_unreachable {
@@ -1250,7 +1374,7 @@ impl ModuleEmitter {
             self.body.push_str("  call void @pyc_rt_signal_deopt()\n");
             if uses_dyn {
                 for (li, decl) in ir_fn.locals.iter().enumerate() {
-                    if decl.ty == IrType::Dyn {
+                    if used_locals[li] && decl.ty == IrType::Dyn {
                         let tid = next_tmp(&mut tmp_counter);
                         let _ = writeln!(
                             self.body,
@@ -3199,6 +3323,22 @@ fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
     m
 }
 
+/// Finds the final active LLVM basic-block label inside an emitted block chunk (accounting for
+/// synthetic sub-labels like `ok_N:`, `bi_done_N:`, `ci_done_N:` created inside `emit_inst`).
+fn last_llvm_label(chunk: &str, bid: BlockId) -> String {
+    for line in chunk.lines().rev() {
+        if !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.starts_with(';')
+            && let Some(lbl) = line.strip_suffix(':')
+            && !lbl.is_empty()
+        {
+            return lbl.to_owned();
+        }
+    }
+    format!("bb_{}", bid.0)
+}
+
 fn reachable_rpo(func: &IrFunction) -> Vec<BlockId> {
     let mut visited = FxHashSet::default();
     let mut postorder = Vec::with_capacity(func.blocks.len());
@@ -3213,20 +3353,20 @@ fn reachable_rpo(func: &IrFunction) -> Vec<BlockId> {
         }
         stack.push((bid, true));
         if let Some(bb) = func.blocks.get(bid.index()) {
-            match bb.terminator {
-                Terminator::Jump(t) => {
-                    if !visited.contains(&t) {
-                        stack.push((t, false));
+            match &bb.terminator {
+                Terminator::Jump(t, _) => {
+                    if !visited.contains(t) {
+                        stack.push((*t, false));
                     }
                 }
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {
-                    if !visited.contains(&else_bb) {
-                        stack.push((else_bb, false));
+                    if !visited.contains(else_bb) {
+                        stack.push((*else_bb, false));
                     }
-                    if !visited.contains(&then_bb) {
-                        stack.push((then_bb, false));
+                    if !visited.contains(then_bb) {
+                        stack.push((*then_bb, false));
                     }
                 }
                 Terminator::Return(_) | Terminator::Unreachable => {}
@@ -3245,8 +3385,8 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
         let mut changed = false;
         for bi in (0..n).rev() {
             let bb = &ir_fn.blocks[bi];
-            let out = match bb.terminator {
-                Terminator::Jump(t) => live_in.get(t.index()).copied().unwrap_or(false),
+            let out = match &bb.terminator {
+                Terminator::Jump(t, _) => live_in.get(t.index()).copied().unwrap_or(false),
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {

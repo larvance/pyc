@@ -928,7 +928,7 @@ pub(crate) fn compute_rpo(func: &IrFunction) -> Vec<BlockId> {
         stack.push((bb_id, true));
         if let Some(bb) = func.blocks.get(bb_id.index()) {
             match bb.terminator {
-                Terminator::Jump(t) => {
+                Terminator::Jump(t, _) => {
                     if !visited.contains(&t) {
                         stack.push((t, false));
                     }

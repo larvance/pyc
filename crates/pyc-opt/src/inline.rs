@@ -151,7 +151,7 @@ fn find_inline_site(
 fn has_loop(func: &IrFunction) -> bool {
     for bb in &func.blocks {
         match bb.terminator {
-            Terminator::Jump(t) if t.0 <= bb.id.0 => return true,
+            Terminator::Jump(t, _) if t.0 <= bb.id.0 => return true,
             Terminator::Branch {
                 then_bb, else_bb, ..
             } if then_bb.0 <= bb.id.0 || else_bb.0 <= bb.id.0 => return true,
@@ -170,7 +170,7 @@ fn reachable_blocks(func: &IrFunction) -> FxHashSet<BlockId> {
         }
         if let Some(bb) = func.blocks.get(bid.index()) {
             match bb.terminator {
-                Terminator::Jump(t) => stack.push(t),
+                Terminator::Jump(t, _) => stack.push(t),
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {
@@ -285,7 +285,7 @@ pub fn inline_at_site(
         let target_bb = bb_map[&cbb.id];
         if is_unwind_block(cbb) {
             if let Some(exc_bb) = caller_exc_target {
-                caller.blocks[target_bb.index()].terminator = Terminator::Jump(exc_bb);
+                caller.blocks[target_bb.index()].terminator = Terminator::jump(exc_bb);
             } else {
                 let none_v = caller.emit(target_bb, IrType::Dyn, IrOp::ConstNone);
                 caller.blocks[target_bb.index()].terminator = Terminator::Return(none_v);
@@ -320,15 +320,18 @@ pub fn inline_at_site(
         caller.blocks[target_bb.index()].insts = new_insts;
 
         let new_term = match cbb.terminator {
-            Terminator::Jump(t) => Terminator::Jump(bb_map[&t]),
+            Terminator::Jump(t, _) => Terminator::jump(bb_map[&t]),
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => Terminator::Branch {
                 cond: val_map.get(&cond).copied().unwrap_or(cond),
                 then_bb: bb_map[&then_bb],
                 else_bb: bb_map[&else_bb],
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
             Terminator::Return(rv) => {
                 let mapped_rv = val_map.get(&rv).copied().unwrap_or(rv);
@@ -337,7 +340,7 @@ pub fn inline_at_site(
                     IrType::Dyn,
                     IrOp::StoreLocal(ret_slot, mapped_rv),
                 );
-                Terminator::Jump(cont_bb)
+                Terminator::jump(cont_bb)
             }
             Terminator::Unreachable => Terminator::Unreachable,
         };
@@ -353,7 +356,7 @@ pub fn inline_at_site(
         let fallback_bb = caller.new_block();
         let fb_res = caller.emit(fallback_bb, orig_inst.ty, orig_call_op);
         caller.emit(fallback_bb, IrType::Dyn, IrOp::StoreLocal(ret_slot, fb_res));
-        caller.terminate(fallback_bb, Terminator::Jump(cont_bb));
+        caller.terminate(fallback_bb, Terminator::jump(cont_bb));
 
         let clean = caller.emit(prefix_bb, IrType::Bool, IrOp::CheckGlobalEpoch);
         caller.terminate(
@@ -362,10 +365,12 @@ pub fn inline_at_site(
                 cond: clean,
                 then_bb: inlined_entry,
                 else_bb: fallback_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
     } else {
-        caller.terminate(prefix_bb, Terminator::Jump(inlined_entry));
+        caller.terminate(prefix_bb, Terminator::jump(inlined_entry));
     }
 
     // Continuation block loads `ret_slot` directly into the original `orig_inst.result` ValueId!

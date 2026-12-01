@@ -147,11 +147,8 @@ pub fn split_coroutine(
             ty: IrType::Bool,
             op: IrOp::CheckExc,
         });
-        body_fn.blocks[resume_bb.index()].terminator = Terminator::Branch {
-            cond: has_exc,
-            then_bb: exc_target,
-            else_bb: cont_bb,
-        };
+        body_fn.blocks[resume_bb.index()].terminator =
+            Terminator::branch(has_exc, exc_target, cont_bb);
 
         // Continuation block: bind `suspend_res = Copy(sent_val)` and execute remaining instructions!
         body_fn.blocks[cont_bb.index()].insts.push(IrInst {
@@ -169,6 +166,9 @@ pub fn split_coroutine(
     //    so that jumping directly from `dispatch_bb` into ANY `resume_bb[k]` satisfies strict SSA dominance!
     let mut def_block: FxHashMap<ValueId, (usize, IrType)> = FxHashMap::default();
     for (bidx, bb) in body_fn.blocks.iter().enumerate() {
+        for &(pv, pty) in &bb.params {
+            def_block.insert(pv, (bidx, pty));
+        }
         for inst in &bb.insts {
             def_block.insert(inst.result, (bidx, inst.ty));
         }
@@ -189,11 +189,7 @@ pub fn split_coroutine(
         for inst in &bb.insts {
             visit_op_vals(&inst.op, &mut check_use);
         }
-        match bb.terminator {
-            Terminator::Branch { cond, .. } => check_use(cond),
-            Terminator::Return(rv) => check_use(rv),
-            Terminator::Jump(_) | Terminator::Unreachable => {}
-        }
+        bb.terminator.for_each_use(&mut check_use);
     }
 
     if !cross_block_vals.is_empty() {
@@ -273,11 +269,7 @@ pub fn split_coroutine(
             for inst in &bb.insts {
                 visit_op_vals(&inst.op, &mut record);
             }
-            match bb.terminator {
-                Terminator::Branch { cond, .. } => record(cond),
-                Terminator::Return(rv) => record(rv),
-                Terminator::Jump(_) | Terminator::Unreachable => {}
-            }
+            bb.terminator.for_each_use(&mut record);
             if needed.is_empty() {
                 continue;
             }
@@ -336,19 +328,8 @@ pub fn split_coroutine(
                     }
                 });
             }
-            match &mut bb.terminator {
-                Terminator::Branch { cond, .. } => {
-                    if let Some(&r) = remap.get(cond) {
-                        *cond = r;
-                    }
-                }
-                Terminator::Return(rv) => {
-                    if let Some(&r) = remap.get(rv) {
-                        *rv = r;
-                    }
-                }
-                Terminator::Jump(_) | Terminator::Unreachable => {}
-            }
+            bb.terminator
+                .rewrite_uses(|v| remap.get(&v).copied().unwrap_or(v));
 
             preload.append(&mut bb.insts);
             bb.insts = preload;
@@ -388,16 +369,7 @@ pub fn split_coroutine(
     let orig_entry_shifted = BlockId(shift);
     for mut bb in body_fn.blocks {
         bb.id = BlockId(bb.id.0 + shift);
-        match &mut bb.terminator {
-            Terminator::Jump(t) => t.0 += shift,
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                then_bb.0 += shift;
-                else_bb.0 += shift;
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        bb.terminator.remap_blocks(|t| BlockId(t.0 + shift));
         resume_fn.blocks.push(bb);
     }
 
@@ -442,11 +414,7 @@ pub fn split_coroutine(
         };
         resume_fn.terminate(
             cur_check_bb,
-            Terminator::Branch {
-                cond: eq,
-                then_bb: target_bb,
-                else_bb: next_check_bb,
-            },
+            Terminator::branch(eq, target_bb, next_check_bb),
         );
         cur_check_bb = next_check_bb;
     }

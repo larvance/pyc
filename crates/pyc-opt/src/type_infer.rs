@@ -101,7 +101,7 @@ pub fn find_unwind_blocks(func: &IrFunction) -> FxHashSet<BlockId> {
             }
         }
         match bb.terminator {
-            Terminator::Jump(t) => {
+            Terminator::Jump(t, _) => {
                 all_preds.entry(t).or_default().push(bb.id);
                 if ended_with_raise {
                     exc_edges.insert((bb.id, t));
@@ -111,6 +111,7 @@ pub fn find_unwind_blocks(func: &IrFunction) -> FxHashSet<BlockId> {
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => {
                 all_preds.entry(then_bb).or_default().push(bb.id);
                 all_preds.entry(else_bb).or_default().push(bb.id);

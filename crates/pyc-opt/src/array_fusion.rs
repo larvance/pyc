@@ -102,13 +102,14 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
             }
         }
         match bb.terminator {
-            Terminator::Jump(t) => {
+            Terminator::Jump(t, _) => {
                 *pred_count.entry(t).or_insert(0) += 1;
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
+                ..
             } => {
                 *use_count.entry(cond).or_insert(0) += 1;
                 *pred_count.entry(then_bb).or_insert(0) += 1;
@@ -152,7 +153,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
                 // `then_bb` is the slow fallback chain (when `IsStopIter` is true), `else_bb` is fast merge!
                 // Walk from `then_bb` until reaching `else_bb`'s successor merge block.
                 let stop_bb = match func.blocks[else_bb.index()].terminator {
-                    Terminator::Jump(t) => Some(t),
+                    Terminator::Jump(t, _) => Some(t),
                     _ => None,
                 };
                 stack.push(then_bb);
@@ -161,7 +162,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
                         continue;
                     }
                     match func.blocks[cur.index()].terminator {
-                        Terminator::Jump(t) => stack.push(t),
+                        Terminator::Jump(t, _) => stack.push(t),
                         Terminator::Branch {
                             then_bb: tb,
                             else_bb: eb,
@@ -303,7 +304,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
             }
             match func.blocks[cur.index()].terminator {
                 Terminator::Branch { else_bb, .. } => cur = else_bb,
-                Terminator::Jump(t) => cur = t,
+                Terminator::Jump(t, _) => cur = t,
                 _ => break,
             }
         }
@@ -433,6 +434,8 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
             cond: is_fb,
             then_bb: slow_entry_bb,
             else_bb: fast_store_bb,
+            then_args: Vec::new(),
+            else_args: Vec::new(),
         },
     );
 
@@ -442,7 +445,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         IrType::Dyn,
         IrOp::StoreLocal(res_slot, fused_v),
     );
-    func.terminate(fast_store_bb, Terminator::Jump(merge_bb));
+    func.terminate(fast_store_bb, Terminator::jump(merge_bb));
 
     // Rename `end_val`'s definition inside the slow chain (`actual_end_bb`) to a fresh `slow_end_v`
     // so `merge_bb` can define the original `end_val` SSA name via `LoadLocal(res_slot)`!
@@ -464,7 +467,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         Terminator::Branch { else_bb, .. } if *else_bb == after_bb => {
             *else_bb = slow_store_bb;
         }
-        Terminator::Jump(t) if *t == after_bb => {
+        Terminator::Jump(t, _) if *t == after_bb => {
             *t = slow_store_bb;
         }
         _ => return false,
@@ -476,7 +479,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         IrType::Dyn,
         IrOp::StoreLocal(res_slot, slow_end_v),
     );
-    func.terminate(slow_store_bb, Terminator::Jump(merge_bb));
+    func.terminate(slow_store_bb, Terminator::jump(merge_bb));
 
     // `merge_bb`: restore `end_val = LoadLocal(res_slot)` and jump `after_bb`!
     func.blocks[merge_bb.index()].insts.push(IrInst {
@@ -484,7 +487,7 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         ty: IrType::Dyn,
         op: IrOp::LoadLocal(res_slot),
     });
-    func.terminate(merge_bb, Terminator::Jump(after_bb));
+    func.terminate(merge_bb, Terminator::jump(after_bb));
 
     true
 }
@@ -783,7 +786,7 @@ fn verify_linear_chain(
                 succ_in_set.insert(bid, else_bb);
                 has_pred_in_set.insert(else_bb);
             }
-            Terminator::Jump(t) if set.contains(&t) => {
+            Terminator::Jump(t, _) if set.contains(&t) => {
                 succ_in_set.insert(bid, t);
                 has_pred_in_set.insert(t);
             }
@@ -852,7 +855,7 @@ fn verify_linear_chain(
         {
             *else_bb
         }
-        ([], Terminator::Jump(t)) => *t,
+        ([], Terminator::Jump(t, _)) => *t,
         _ => return None,
     };
 
@@ -903,7 +906,7 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
     let mut target_site: Option<CompSite> = None;
 
     for bb in &func.blocks {
-        let Terminator::Jump(header_bb) = bb.terminator else {
+        let Terminator::Jump(header_bb, _) = bb.terminator else {
             continue;
         };
         if header_bb == bb.id {
@@ -1064,6 +1067,8 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                     cond: is_i,
                     then_bb: ub,
                     else_bb: header_bb,
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 },
             );
             cur_g = ub;
@@ -1083,6 +1088,8 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                 cond: ge0,
                 then_bb: chk_hi,
                 else_bb: header_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
         cur_g = chk_hi;
@@ -1100,6 +1107,8 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                 cond: le_max,
                 then_bb: alloc_bb,
                 else_bb: header_bb,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
             },
         );
 
@@ -1222,15 +1231,18 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
             }
             func.blocks[nb.index()].insts = new_insts;
             func.blocks[nb.index()].terminator = match obb.terminator {
-                Terminator::Jump(t) => Terminator::Jump(bb_map.get(&t).copied().unwrap_or(t)),
+                Terminator::Jump(t, _) => Terminator::jump(bb_map.get(&t).copied().unwrap_or(t)),
                 Terminator::Branch {
                     cond,
                     then_bb,
                     else_bb,
+                    ..
                 } => Terminator::Branch {
                     cond: val_map.get(&cond).copied().unwrap_or(cond),
                     then_bb: bb_map.get(&then_bb).copied().unwrap_or(then_bb),
                     else_bb: bb_map.get(&else_bb).copied().unwrap_or(else_bb),
+                    then_args: Vec::new(),
+                    else_args: Vec::new(),
                 },
                 Terminator::Return(rv) => {
                     Terminator::Return(val_map.get(&rv).copied().unwrap_or(rv))
@@ -1240,8 +1252,8 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
         }
 
         let fast_header = bb_map[&header_bb];
-        func.terminate(alloc_bb, Terminator::Jump(fast_header));
-        func.terminate(pre_bb, Terminator::Jump(guard_bb));
+        func.terminate(alloc_bb, Terminator::jump(fast_header));
+        func.terminate(pre_bb, Terminator::jump(guard_bb));
         changed = true;
     }
 
@@ -1253,7 +1265,7 @@ fn collect_simple_loop_blocks(func: &IrFunction, header: BlockId) -> FxHashSet<B
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for bb in &func.blocks {
         match bb.terminator {
-            Terminator::Jump(t) if t.index() < n => preds[t.index()].push(bb.id),
+            Terminator::Jump(t, _) if t.index() < n => preds[t.index()].push(bb.id),
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
@@ -1273,7 +1285,7 @@ fn collect_simple_loop_blocks(func: &IrFunction, header: BlockId) -> FxHashSet<B
     reach.insert(header);
     while let Some(u) = st.pop() {
         match func.blocks[u.index()].terminator {
-            Terminator::Jump(t) if t != BlockId(1) && reach.insert(t) => st.push(t),
+            Terminator::Jump(t, _) if t != BlockId(1) && reach.insert(t) => st.push(t),
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
