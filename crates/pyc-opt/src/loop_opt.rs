@@ -17,6 +17,7 @@ use pyc_ir::{
 };
 
 use crate::passes::{visit_op_uses_mut_pub, visit_op_uses_pub};
+use crate::scev::{AccessBoundProof, FunctionScev};
 
 const BUF_KIND_BOOL: u8 = 0;
 const BUF_KIND_I64: u8 = 1;
@@ -385,9 +386,26 @@ fn try_specialize_loop(
                         invariant_int_locals.insert(src_loc);
                     }
                 }
-                IrOp::DynCmp(CmpKind::Lt | CmpKind::Gt, a, b) => {
+                IrOp::DynCmp(
+                    CmpKind::Lt
+                    | CmpKind::LtE
+                    | CmpKind::Gt
+                    | CmpKind::GtE
+                    | CmpKind::Eq
+                    | CmpKind::NotEq,
+                    a,
+                    b,
+                ) => {
                     if is_range_or_int_val(a, &def_map, func)
                         && let Some(loc) = load_local_of(b, &def_map)
+                        && !modified_locals.contains(&loc)
+                        && !func.locals[loc.index()].is_cell
+                        && func.locals[loc.index()].ty == IrType::Dyn
+                    {
+                        invariant_int_locals.insert(loc);
+                    }
+                    if is_range_or_int_val(b, &def_map, func)
+                        && let Some(loc) = load_local_of(a, &def_map)
                         && !modified_locals.contains(&loc)
                         && !func.locals[loc.index()].is_cell
                         && func.locals[loc.index()].ty == IrType::Dyn
@@ -423,19 +441,96 @@ fn try_specialize_loop(
     let mut getitem_res_to_key: FxHashMap<ValueId, ContainerKey> = FxHashMap::default();
     let mut setitem_val_to_key: Vec<(ValueId, ContainerKey)> = Vec::new();
 
-    // Seed integer-like locals inside `lp.body` (e.g., `row_i = i * n`).
+    // Pre-detect integer-typed containers (e.g., `list(range(n))`, `[0] * n`) so `k = perm[0]`
+    // and `j = k` are immediately recognized as integer-like index expressions in `while` loops!
+    let mut pre_i64_containers: FxHashSet<ContainerKey> = FxHashSet::default();
+    for &bid in &lp.body {
+        for inst in &func.blocks[bid.index()].insts {
+            let arr_opt = match inst.op {
+                IrOp::GetItem(arr, _) | IrOp::SetItem(arr, _, _) => Some(arr),
+                _ => None,
+            };
+            if let Some(arr) = arr_opt
+                && let Some(ckey) = resolve_container(arr)
+                && let ContainerKey::Local(cloc) = ckey
+                && infer_local_container_kind(func, cloc, &def_map) == Some(BUF_KIND_I64)
+            {
+                pre_i64_containers.insert(ckey);
+            }
+        }
+    }
+
+    // Seed integer-like locals function-wide (catches pre-loop `r = n`, `lo = 0`, `hi = len(a) - 1`,
+    // plus loop-body `k = perm[0]`, `j = k`, `mid = (lo + hi) // 2`, `row_i = i * n`).
     let mut int_like_locals: FxHashSet<LocalId> = invariant_int_locals.clone();
     for decl in &func.locals {
         if decl.ty == IrType::Int64 {
             int_like_locals.insert(decl.id);
         }
     }
-    for _pass in 0..3 {
-        for &bid in &lp.body {
-            for inst in &func.blocks[bid.index()].insts {
+    for _pass in 0..5 {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
                 if let IrOp::StoreLocal(loc, val) = inst.op
-                    && is_int_like_expr(val, &def_map, &int_like_locals, 4)
+                    && !func.locals[loc.index()].is_cell
+                    && is_int_like_expr(
+                        val,
+                        &def_map,
+                        &int_like_locals,
+                        &pre_i64_containers,
+                        &resolve_container,
+                        5,
+                    )
                 {
+                    int_like_locals.insert(loc);
+                }
+            }
+        }
+    }
+
+    // Also include `Dyn` locals compared against an `int_like` expression inside `lp.body` (e.g.
+    // `while i < n:` where `n` is a `Dyn` parameter in an unspecialized function).
+    for &bid in &lp.body {
+        for inst in &func.blocks[bid.index()].insts {
+            if let IrOp::DynCmp(
+                CmpKind::Lt
+                | CmpKind::LtE
+                | CmpKind::Gt
+                | CmpKind::GtE
+                | CmpKind::Eq
+                | CmpKind::NotEq,
+                a,
+                b,
+            ) = inst.op
+            {
+                if is_int_like_expr(
+                    a,
+                    &def_map,
+                    &int_like_locals,
+                    &pre_i64_containers,
+                    &resolve_container,
+                    4,
+                ) && let Some(loc) = load_local_of(b, &def_map)
+                    && !modified_locals.contains(&loc)
+                    && !func.locals[loc.index()].is_cell
+                    && func.locals[loc.index()].ty == IrType::Dyn
+                {
+                    invariant_int_locals.insert(loc);
+                    int_like_locals.insert(loc);
+                }
+                if is_int_like_expr(
+                    b,
+                    &def_map,
+                    &int_like_locals,
+                    &pre_i64_containers,
+                    &resolve_container,
+                    4,
+                ) && let Some(loc) = load_local_of(a, &def_map)
+                    && !modified_locals.contains(&loc)
+                    && !func.locals[loc.index()].is_cell
+                    && func.locals[loc.index()].ty == IrType::Dyn
+                {
+                    invariant_int_locals.insert(loc);
                     int_like_locals.insert(loc);
                 }
             }
@@ -447,7 +542,14 @@ fn try_specialize_loop(
             match inst.op {
                 IrOp::GetItem(arr, idx) => {
                     let key = resolve_container(arr)?;
-                    if !is_int_like_expr(idx, &def_map, &int_like_locals, 6) {
+                    if !is_int_like_expr(
+                        idx,
+                        &def_map,
+                        &int_like_locals,
+                        &pre_i64_containers,
+                        &resolve_container,
+                        6,
+                    ) {
                         return None;
                     }
                     containers.entry(key).or_insert((false, None));
@@ -455,7 +557,14 @@ fn try_specialize_loop(
                 }
                 IrOp::SetItem(arr, idx, val) => {
                     let key = resolve_container(arr)?;
-                    if !is_int_like_expr(idx, &def_map, &int_like_locals, 6) {
+                    if !is_int_like_expr(
+                        idx,
+                        &def_map,
+                        &int_like_locals,
+                        &pre_i64_containers,
+                        &resolve_container,
+                        6,
+                    ) {
                         return None;
                     }
                     let entry = containers.entry(key).or_insert((true, None));
@@ -706,11 +815,14 @@ fn try_specialize_loop(
     let live_in_locals = compute_loop_live_in(func, lp);
 
     // Classify `Dyn` modified locals into:
-    // - `private_dyn_locals`: NOT live-in, NOT live-out (e.g., `s`, `row_i`, `v`, inner `__range_stop_*`).
-    // - `guarded_live_in_locals`: live-in `Dyn` scalar accumulators (`acc`, `total`, `count`) with
-    //    known scalar kind (`I64` or `F64`) -> guarded in preheader + copied out on fast exit edges!
+    // - `private_dyn_locals`: NOT live-in, NOT live-out (e.g., `s`, `row_i`, `v`, `i`, `j`, `k`, `t`).
+    // - `guarded_live_in`: live-in `Float64` accumulators (`acc`, `total`, `vbv`, `vv`) — float never overflows to BigInt.
+    // - `priv_live_in_dyn`: live-in `Int64`-hinted locals (`r`, `checksum`, `perm_count`, `max_flips`, `count`)
+    //   privatized as `Dyn` (seeded via preheader `IsInt` + `BoxInt(UnboxInt(orig))` and copied back on exit)
+    //   so post-`loop_opt` `unbox`/`checked_i64` optimizes them with ZERO 64-bit BigInt truncation risk!
     let mut private_dyn_locals: Vec<(LocalId, bool)> = Vec::new(); // (orig_loc, is_safe_i64)
     let mut guarded_live_in: Vec<(LocalId, IrType)> = Vec::new();
+    let mut priv_live_in_dyn: Vec<LocalId> = Vec::new();
 
     // Detect `Dyn` locals in `lp.body` that only ever hold bounded index expressions (`row_i = i * n`).
     let bounded_i64_locals = find_bounded_index_locals(func, lp, &invariant_int_locals, &def_map);
@@ -727,13 +839,14 @@ fn try_specialize_loop(
         } else if is_in && let Some(&k) = local_kind_hints.get(&loc) {
             match k {
                 BUF_KIND_F64 => guarded_live_in.push((loc, IrType::Float64)),
-                BUF_KIND_I64 => guarded_live_in.push((loc, IrType::Int64)),
+                BUF_KIND_I64 => priv_live_in_dyn.push(loc),
                 _ => {}
             }
         }
     }
     private_dyn_locals.sort_by_key(|(l, _)| l.0);
     guarded_live_in.sort_by_key(|(l, _)| l.0);
+    priv_live_in_dyn.sort_by_key(|l| l.0);
 
     let mut inv_int_list: Vec<LocalId> = invariant_int_locals.into_iter().collect();
     inv_int_list.sort_by_key(|l| l.0);
@@ -1046,6 +1159,157 @@ fn try_specialize_loop(
         }
     }
 
+    // 6c. Phase 28 Generalized Loop SCEV & Per-Access Bounds Proof (`for` AND `while` loops)!
+    // Discover any invariant integer dim local (`n`, `__range_stop_*`) used as upper bound in
+    // inner loops of `lp.body`, check `0 <= dim <= len(c)` in the preheader, and prove Tier-2 BCE
+    // (`ProvenInBounds`) or Tier-1b (`ProvenNonNeg`) per-access + overflow-free SCEV IV steps!
+    let scev = FunctionScev::analyze(func);
+    let mut scev_nonneg_locals: FxHashSet<LocalId> = inv_int_set.clone();
+    let mut scev_len_ge_by_container: FxHashMap<ContainerKey, FxHashSet<LocalId>> =
+        FxHashMap::default();
+    let mut scev_dim_checks: Vec<(ContainerKey, LocalId)> = Vec::new();
+    {
+        // Candidate invariant dim locals that can be checked `0 <= dim <= len(c)` in preheader:
+        // include `inv_int_set` plus any invariant `IrType::Int64` local (like specialized `n: i64`).
+        let mut cand_dims: Vec<LocalId> = inv_int_list.clone();
+        for decl in &func.locals {
+            if decl.ty == IrType::Int64
+                && !modified_locals.contains(&decl.id)
+                && !decl.is_cell
+                && !cand_dims.contains(&decl.id)
+                && read_locals.contains(&decl.id)
+            {
+                cand_dims.push(decl.id);
+            }
+        }
+        // Also alias inner `__range_stop_*` locals assigned from a candidate dim local!
+        let mut dim_aliases: FxHashMap<LocalId, LocalId> = FxHashMap::default();
+        for &bid in &lp.body {
+            for inst in &func.blocks[bid.index()].insts {
+                if let IrOp::StoreLocal(dst, val) = inst.op
+                    && func.locals[dst.index()].name.starts_with("__range_stop_")
+                    && let Some(src_l) = load_local_of(val, &def_map)
+                    && cand_dims.contains(&src_l)
+                {
+                    dim_aliases.insert(dst, src_l);
+                }
+            }
+        }
+
+        // Only emit preheader `0 <= dim <= len(c)` if `dim` (or an alias) actually bounds a loop
+        // inside `lp.body` that indexes container `c` (so we never reject valid `n > len` loops that
+        // don't access `c` up to `n`!).
+        let mut needed_dim_checks: FxHashSet<(ContainerKey, LocalId)> = FxHashSet::default();
+        for inner_lp in &scev.loops {
+            if !lp.body.contains(&inner_lp.header) {
+                continue;
+            }
+            if let Some(ref g) = inner_lp.guard
+                && g.kind == CmpKind::Lt
+                && let crate::scev::ScevExpr::Local(ub_loc) = g.rhs
+            {
+                let canonical_dim = dim_aliases.get(&ub_loc).copied().unwrap_or(ub_loc);
+                if cand_dims.contains(&canonical_dim) {
+                    for &ib in &inner_lp.body {
+                        for inst in &func.blocks[ib.index()].insts {
+                            let c_idx = match inst.op {
+                                IrOp::GetItem(arr, idx) | IrOp::SetItem(arr, idx, _) => {
+                                    resolve_container(arr).map(|ck| (ck, idx))
+                                }
+                                _ => None,
+                            };
+                            if let Some((ck, idx)) = c_idx
+                                && load_local_of(idx, &def_map) == Some(g.lhs_local)
+                            {
+                                needed_dim_checks.insert((ck, canonical_dim));
+                                scev_len_ge_by_container
+                                    .entry(ck)
+                                    .or_default()
+                                    .insert(ub_loc);
+                                scev_len_ge_by_container
+                                    .entry(ck)
+                                    .or_default()
+                                    .insert(canonical_dim);
+                                scev_nonneg_locals.insert(canonical_dim);
+                                scev_nonneg_locals.insert(ub_loc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for pair in needed_dim_checks {
+            scev_dim_checks.push(pair);
+        }
+        scev_dim_checks.sort_by_key(|(ck, dl)| {
+            (
+                match *ck {
+                    ContainerKey::Local(l) => (0u8, l.0),
+                    ContainerKey::Val(v) => (1u8, v.0),
+                },
+                dl.0,
+            )
+        });
+    }
+
+    // Pre-compute per-access SCEV bounds proofs for every GetItem / SetItem in `lp.body`.
+    let mut access_proofs: FxHashMap<(BlockId, usize), AccessBoundProof> = FxHashMap::default();
+    let empty_loc_set: FxHashSet<LocalId> = FxHashSet::default();
+    for &bid in &lp.body {
+        for (i_idx, inst) in func.blocks[bid.index()].insts.iter().enumerate() {
+            let c_idx = match inst.op {
+                IrOp::GetItem(arr, idx) | IrOp::SetItem(arr, idx, _) => {
+                    resolve_container(arr).map(|ck| (ck, idx))
+                }
+                _ => None,
+            };
+            if let Some((ck, idx)) = c_idx {
+                let len_ge = scev_len_ge_by_container.get(&ck).unwrap_or(&empty_loc_set);
+                let proof =
+                    scev.prove_access_bound(bid, idx, &def_map, len_ge, &scev_nonneg_locals, false);
+                if proof != AccessBoundProof::Unknown {
+                    access_proofs.insert((bid, i_idx), proof);
+                }
+            }
+        }
+    }
+
+    // Pre-compute overflow-free SCEV IV step updates (`i += 1`, `j -= 1`) inside `lp.body`!
+    let mut scev_safe_steps: FxHashMap<(BlockId, usize), (LocalId, i64)> = FxHashMap::default();
+    for &bid in &lp.body {
+        for (i_idx, inst) in func.blocks[bid.index()].insts.iter().enumerate() {
+            let step_cand = match inst.op {
+                IrOp::DynBinOp(BinOpKind::Add, a, b)
+                | IrOp::DynInplaceBinOp(BinOpKind::Add, a, b) => {
+                    if let (Some(l), Some(c)) =
+                        (load_local_of(a, &def_map), const_i64_of(b, &def_map))
+                    {
+                        Some((l, c))
+                    } else {
+                        None
+                    }
+                }
+                IrOp::DynBinOp(BinOpKind::Sub, a, b)
+                | IrOp::DynInplaceBinOp(BinOpKind::Sub, a, b) => {
+                    if let (Some(l), Some(c)) =
+                        (load_local_of(a, &def_map), const_i64_of(b, &def_map))
+                    {
+                        c.checked_neg().map(|neg| (l, neg))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((loc, delta)) = step_cand
+                && local_kind_hints.get(&loc) == Some(&BUF_KIND_I64)
+                && scev.is_bounded_iv_step(bid, loc, delta, &scev_nonneg_locals)
+            {
+                scev_safe_steps.insert((bid, i_idx), (loc, delta));
+            }
+        }
+    }
+
     // End immutable borrow of `func` before mutating!
     let body_sorted: Vec<BlockId> = {
         let mut v: Vec<BlockId> = lp.body.iter().copied().collect();
@@ -1088,7 +1352,7 @@ fn try_specialize_loop(
         pin_int_map.insert(orig_loc, pin_loc);
     }
 
-    // Allocate private locals for `!live_in && !live_out` modified `Dyn` locals.
+    // Allocate private locals for `!live_in && !live_out` modified `Dyn` locals AND `priv_live_in_dyn`.
     let mut priv_local_map: FxHashMap<LocalId, LocalId> = FxHashMap::default();
     for &(orig_loc, is_safe_i64) in &private_dyn_locals {
         let tag = func.locals.len();
@@ -1098,6 +1362,17 @@ fn try_specialize_loop(
             format!("__fast_loc_{tag}")
         };
         let fl = func.new_local(name, IrType::Dyn, None, false, false);
+        priv_local_map.insert(orig_loc, fl);
+    }
+    for &orig_loc in &priv_live_in_dyn {
+        let tag = func.locals.len();
+        let fl = func.new_local(
+            format!("__fast_dyn_acc_{tag}"),
+            IrType::Dyn,
+            None,
+            false,
+            false,
+        );
         priv_local_map.insert(orig_loc, fl);
     }
 
@@ -1287,6 +1562,29 @@ fn try_specialize_loop(
         func.emit(cur_guard, IrType::Dyn, IrOp::StoreLocal(fast_loc, raw));
     }
 
+    // 7c2. Guard live-in `Int64`-hinted accumulators (`IsInt`) and copy into private `Dyn` locals
+    //      via `BoxInt(UnboxInt(v))` (int-seeded for `checked_i64` with ZERO BigInt truncation!).
+    for &orig_loc in &priv_live_in_dyn {
+        let priv_loc = priv_local_map[&orig_loc];
+        let dv = func.emit(cur_guard, IrType::Dyn, IrOp::LoadLocal(orig_loc));
+        let ok = func.emit(cur_guard, IrType::Bool, IrOp::IsInt(dv));
+        let seed_bb = func.new_block();
+        func.terminate(
+            cur_guard,
+            Terminator::Branch {
+                cond: ok,
+                then_bb: seed_bb,
+                else_bb: lp.header,
+                then_args: Vec::new(),
+                else_args: Vec::new(),
+            },
+        );
+        cur_guard = seed_bb;
+        let raw = func.emit(cur_guard, IrType::Int64, IrOp::UnboxInt(dv));
+        let boxed = func.emit(cur_guard, IrType::Dyn, IrOp::BoxInt(raw));
+        func.emit(cur_guard, IrType::Dyn, IrOp::StoreLocal(priv_loc, boxed));
+    }
+
     // 7d. Hoisted Preheader BCE checks for 1D range-indexed containers!
     let mut folded_pos_loc: Option<LocalId> = None;
     if let Some(ref rinfo) = range_info
@@ -1432,6 +1730,47 @@ fn try_specialize_loop(
         }
     }
 
+    // 7f. Phase 28 SCEV Preheader `0 <= dim <= SAFE_IDX_BOUND` and `dim <= len(c)` checks!
+    if !scev_dim_checks.is_empty() {
+        let mut checked_dims: FxHashSet<LocalId> = pin_int_map.keys().copied().collect();
+        for &(ckey, dim_loc) in &scev_dim_checks {
+            let dim_i64_loc = pin_int_map.get(&dim_loc).copied().unwrap_or(dim_loc);
+            let dim_v = func.emit(cur_guard, IrType::Int64, IrOp::LoadLocal(dim_i64_loc));
+            if checked_dims.insert(dim_loc) {
+                let zero = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(0));
+                let ge0 = func.emit(
+                    cur_guard,
+                    IrType::Bool,
+                    IrOp::IntCmp(CmpKind::GtE, dim_v, zero),
+                );
+                let chk_hi = func.new_block();
+                func.terminate(cur_guard, Terminator::branch(ge0, chk_hi, lp.header));
+                cur_guard = chk_hi;
+
+                let max_v = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(SAFE_IDX_BOUND));
+                let le_max = func.emit(
+                    cur_guard,
+                    IrType::Bool,
+                    IrOp::IntCmp(CmpKind::LtE, dim_v, max_v),
+                );
+                let next_bb = func.new_block();
+                func.terminate(cur_guard, Terminator::branch(le_max, next_bb, lp.header));
+                cur_guard = next_bb;
+            }
+            if let Some(&(_, len_loc, _)) = pin_locals.get(&ckey) {
+                let len_v = func.emit(cur_guard, IrType::Int64, IrOp::LoadLocal(len_loc));
+                let in_len = func.emit(
+                    cur_guard,
+                    IrType::Bool,
+                    IrOp::IntCmp(CmpKind::LtE, dim_v, len_v),
+                );
+                let next_bb = func.new_block();
+                func.terminate(cur_guard, Terminator::branch(in_len, next_bb, lp.header));
+                cur_guard = next_bb;
+            }
+        }
+    }
+
     // 8. Clone all blocks in `lp.body` into the fast loop!
     let mut bb_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
     for &orig_b in &body_sorted {
@@ -1496,13 +1835,14 @@ fn try_specialize_loop(
         vmap.get(&v).copied().unwrap_or(v)
     };
 
-    // Build exit trampoline cache: for any target outside `lp.body`, write back `guarded_live_in`!
+    // Build exit trampoline cache: for any target outside `lp.body`, write back `guarded_live_in`
+    // and `priv_live_in_dyn` locals!
     let mut exit_trampolines: FxHashMap<BlockId, BlockId> = FxHashMap::default();
     let mut get_exit_target = |func: &mut IrFunction, orig_target: BlockId| -> BlockId {
         if let Some(&mapped) = bb_map.get(&orig_target) {
             return mapped;
         }
-        if guarded_live_in.is_empty() {
+        if guarded_live_in.is_empty() && priv_live_in_dyn.is_empty() {
             return orig_target;
         }
         if let Some(&tramp) = exit_trampolines.get(&orig_target) {
@@ -1518,6 +1858,11 @@ fn try_specialize_loop(
                 func.emit(tramp, IrType::Dyn, IrOp::BoxInt(rv))
             };
             func.emit(tramp, IrType::Dyn, IrOp::StoreLocal(orig_loc, boxed));
+        }
+        for &orig_loc in &priv_live_in_dyn {
+            let priv_loc = priv_local_map[&orig_loc];
+            let dv = func.emit(tramp, IrType::Dyn, IrOp::LoadLocal(priv_loc));
+            func.emit(tramp, IrType::Dyn, IrOp::StoreLocal(orig_loc, dv));
         }
         func.terminate(tramp, Terminator::jump(orig_target));
         exit_trampolines.insert(orig_target, tramp);
@@ -1799,9 +2144,83 @@ fn try_specialize_loop(
                                 op: IrOp::BoxInt(raw),
                             });
                             fast_raw_i64.insert(new_res, (raw, rk));
+                            fold_next_check_exc = true;
                             continue;
                         }
                     }
+                    // Phase 28: SCEV-proven overflow-free IV step (`i += 1` / `j -= 1` inside `while i < j:` / `while i < r:`)!
+                    if let Some(&(_iv_loc, delta)) = scev_safe_steps.get(&(orig_b, i_idx)) {
+                        let raw_a = if let Some(&(ri, _)) = fast_raw_i64.get(&ma) {
+                            ri
+                        } else {
+                            emit_raw_i64_idx(
+                                func,
+                                &mut cur_insts,
+                                ma,
+                                *a,
+                                &orig_def_op,
+                                &orig_def_ty,
+                                &val_map,
+                            )
+                        };
+                        let dc = push_inst(
+                            func,
+                            &mut cur_insts,
+                            IrType::Int64,
+                            IrOp::ConstInt(delta.abs()),
+                        );
+                        let iop = if delta >= 0 {
+                            IrOp::IntAdd(raw_a, dc)
+                        } else {
+                            IrOp::IntSub(raw_a, dc)
+                        };
+                        let raw = push_inst(func, &mut cur_insts, IrType::Int64, iop);
+                        cur_insts.push(IrInst {
+                            result: new_res,
+                            ty: IrType::Dyn,
+                            op: IrOp::BoxInt(raw),
+                        });
+                        fold_next_check_exc = true;
+                        continue;
+                    }
+                }
+                IrOp::DynInplaceBinOp(BinOpKind::Add | BinOpKind::Sub, a, _b)
+                    if scev_safe_steps.contains_key(&(orig_b, i_idx)) =>
+                {
+                    let &(_iv_loc, delta) = &scev_safe_steps[&(orig_b, i_idx)];
+                    let ma = map_v(*a, &val_map);
+                    let raw_a = if let Some(&(ri, _)) = fast_raw_i64.get(&ma) {
+                        ri
+                    } else {
+                        emit_raw_i64_idx(
+                            func,
+                            &mut cur_insts,
+                            ma,
+                            *a,
+                            &orig_def_op,
+                            &orig_def_ty,
+                            &val_map,
+                        )
+                    };
+                    let dc = push_inst(
+                        func,
+                        &mut cur_insts,
+                        IrType::Int64,
+                        IrOp::ConstInt(delta.abs()),
+                    );
+                    let iop = if delta >= 0 {
+                        IrOp::IntAdd(raw_a, dc)
+                    } else {
+                        IrOp::IntSub(raw_a, dc)
+                    };
+                    let raw = push_inst(func, &mut cur_insts, IrType::Int64, iop);
+                    cur_insts.push(IrInst {
+                        result: new_res,
+                        ty: IrType::Dyn,
+                        op: IrOp::BoxInt(raw),
+                    });
+                    fold_next_check_exc = true;
+                    continue;
                 }
                 IrOp::GetItem(arr, idx) => {
                     if let Some(ckey) = resolve_orig_container(*arr)
@@ -1829,7 +2248,14 @@ fn try_specialize_loop(
                             IrOp::LoadLocal(ptr_loc),
                         );
 
-                        if bce_proved.contains(&ckey) {
+                        let proof = access_proofs
+                            .get(&(orig_b, i_idx))
+                            .copied()
+                            .unwrap_or(AccessBoundProof::Unknown);
+                        let is_bce =
+                            bce_proved.contains(&ckey) || proof == AccessBoundProof::ProvenInBounds;
+
+                        if is_bce {
                             emit_buf_load_boxed(
                                 func,
                                 &mut cur_insts,
@@ -1838,26 +2264,21 @@ fn try_specialize_loop(
                                 ptr_v,
                                 raw_idx,
                             );
+                            fold_next_check_exc = true;
                             continue;
                         }
 
-                        // Inline bounds check with TYPED `res_slot` + sunk `SetLine` in `slow_op_bb`!
+                        // Tier-1 Pinned Inline-Checked Access:
+                        // - Tier-1b (`ProvenNonNeg`): single `raw_idx < len_v` check -> `BufLoad*`
+                        // - Tier-1a (`Unknown`): inline negative wrap (`if idx < 0 { idx + len }`)
+                        //   + `0 <= eff_idx < len_v` -> `BufLoad*` (cold `slow_op_bb` ONLY on OOB!)
                         let len_v = push_inst(
                             func,
                             &mut cur_insts,
                             IrType::Int64,
                             IrOp::LoadLocal(len_loc),
                         );
-                        let zero_v =
-                            push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
-                        let ge0 = push_inst(
-                            func,
-                            &mut cur_insts,
-                            IrType::Bool,
-                            IrOp::IntCmp(CmpKind::GtE, raw_idx, zero_v),
-                        );
 
-                        let chk_hi_bb = func.new_block();
                         let fast_op_bb = func.new_block();
                         let slow_op_bb = func.new_block();
                         let cont_bb = func.new_block();
@@ -1870,34 +2291,74 @@ fn try_specialize_loop(
                             false,
                         );
 
-                        func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
-                        func.blocks[cur_fast_bb.index()].terminator = Terminator::Branch {
-                            cond: ge0,
-                            then_bb: chk_hi_bb,
-                            else_bb: slow_op_bb,
-                            then_args: Vec::new(),
-                            else_args: Vec::new(),
-                        };
+                        let eff_idx_for_fast = if proof == AccessBoundProof::ProvenNonNeg {
+                            let lt_len = push_inst(
+                                func,
+                                &mut cur_insts,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::Lt, raw_idx, len_v),
+                            );
+                            func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+                            func.blocks[cur_fast_bb.index()].terminator =
+                                Terminator::branch(lt_len, fast_op_bb, slow_op_bb);
+                            raw_idx
+                        } else {
+                            let eff_slot = func.new_local(
+                                format!("__eff_idx_{}", func.locals.len()),
+                                IrType::Int64,
+                                None,
+                                false,
+                                false,
+                            );
+                            let zero_v =
+                                push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
+                            let is_neg = push_inst(
+                                func,
+                                &mut cur_insts,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::Lt, raw_idx, zero_v),
+                            );
+                            let pos_bb = func.new_block();
+                            let neg_bb = func.new_block();
+                            let chk_hi_bb = func.new_block();
+                            func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+                            func.blocks[cur_fast_bb.index()].terminator =
+                                Terminator::branch(is_neg, neg_bb, pos_bb);
 
-                        let lt_len = func.emit(
-                            chk_hi_bb,
-                            IrType::Bool,
-                            IrOp::IntCmp(CmpKind::Lt, raw_idx, len_v),
-                        );
-                        func.terminate(
-                            chk_hi_bb,
-                            Terminator::Branch {
-                                cond: lt_len,
-                                then_bb: fast_op_bb,
-                                else_bb: slow_op_bb,
-                                then_args: Vec::new(),
-                                else_args: Vec::new(),
-                            },
-                        );
+                            func.emit(pos_bb, IrType::Dyn, IrOp::StoreLocal(eff_slot, raw_idx));
+                            func.terminate(pos_bb, Terminator::jump(chk_hi_bb));
+
+                            let wrapped =
+                                func.emit(neg_bb, IrType::Int64, IrOp::IntAdd(raw_idx, len_v));
+                            func.emit(neg_bb, IrType::Dyn, IrOp::StoreLocal(eff_slot, wrapped));
+                            let w_ge0 = func.emit(
+                                neg_bb,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::GtE, wrapped, zero_v),
+                            );
+                            func.terminate(
+                                neg_bb,
+                                Terminator::branch(w_ge0, chk_hi_bb, slow_op_bb),
+                            );
+
+                            let eff_v =
+                                func.emit(chk_hi_bb, IrType::Int64, IrOp::LoadLocal(eff_slot));
+                            let lt_len = func.emit(
+                                chk_hi_bb,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::Lt, eff_v, len_v),
+                            );
+                            func.terminate(
+                                chk_hi_bb,
+                                Terminator::branch(lt_len, fast_op_bb, slow_op_bb),
+                            );
+                            eff_v
+                        };
 
                         // fast_op_bb: direct raw BufLoad* -> store unboxed scalar to typed `res_slot`!
                         let mut f_insts = Vec::with_capacity(2);
-                        let raw_fv = emit_buf_load_raw(func, &mut f_insts, kind, ptr_v, raw_idx);
+                        let raw_fv =
+                            emit_buf_load_raw(func, &mut f_insts, kind, ptr_v, eff_idx_for_fast);
                         push_inst(
                             func,
                             &mut f_insts,
@@ -1978,16 +2439,21 @@ fn try_specialize_loop(
                                 &val_map,
                             )
                         };
-                        let raw_val = emit_raw_store_val(
-                            func,
-                            &mut cur_insts,
-                            kind,
-                            mapped_val,
-                            *val,
-                            &orig_def_op,
-                            &orig_def_ty,
-                            &val_map,
-                        );
+                        // Determine if storing into `BUF_KIND_I64` requires an inline `IsInt` guard
+                        // so a >48-bit BigInt / widened value safely triggers slow `SetItem` + OSR!
+                        let val_is_guaranteed_i64 = kind != BUF_KIND_I64
+                            || orig_def_ty.get(val) == Some(&IrType::Int64)
+                            || matches!(
+                                orig_def_op.get(val),
+                                Some(IrOp::BoxInt(_) | IrOp::ConstInt(_))
+                            )
+                            || matches!(
+                                orig_def_op.get(val),
+                                Some(IrOp::GetItem(src_arr, _))
+                                    if resolve_orig_container(*src_arr)
+                                        .and_then(|sk| pin_locals.get(&sk))
+                                        .is_some_and(|&(_, _, skind)| skind == BUF_KIND_I64)
+                            );
                         let ptr_v = push_inst(
                             func,
                             &mut cur_insts,
@@ -1995,7 +2461,24 @@ fn try_specialize_loop(
                             IrOp::LoadLocal(ptr_loc),
                         );
 
-                        if bce_proved.contains(&ckey) {
+                        let proof = access_proofs
+                            .get(&(orig_b, i_idx))
+                            .copied()
+                            .unwrap_or(AccessBoundProof::Unknown);
+                        let is_bce =
+                            bce_proved.contains(&ckey) || proof == AccessBoundProof::ProvenInBounds;
+
+                        if is_bce && val_is_guaranteed_i64 {
+                            let raw_val = emit_raw_store_val(
+                                func,
+                                &mut cur_insts,
+                                kind,
+                                mapped_val,
+                                *val,
+                                &orig_def_op,
+                                &orig_def_ty,
+                                &val_map,
+                            );
                             emit_buf_store(
                                 func,
                                 &mut cur_insts,
@@ -2005,59 +2488,129 @@ fn try_specialize_loop(
                                 raw_idx,
                                 raw_val,
                             );
+                            fold_next_check_exc = true;
                             continue;
                         }
 
-                        // Inline bounds check -> direct BufStore* on fast path, sunk SetLine + SetItem on slow!
+                        // Tier-1 Pinned Inline-Checked Store (+ inline `IsInt` guard when storing
+                        // potentially-overflowing `Dyn` ints into `ListStorage::Int64`!).
                         let len_v = push_inst(
                             func,
                             &mut cur_insts,
                             IrType::Int64,
                             IrOp::LoadLocal(len_loc),
                         );
-                        let zero_v =
-                            push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
-                        let ge0 = push_inst(
-                            func,
-                            &mut cur_insts,
-                            IrType::Bool,
-                            IrOp::IntCmp(CmpKind::GtE, raw_idx, zero_v),
-                        );
-
-                        let chk_hi_bb = func.new_block();
                         let fast_op_bb = func.new_block();
                         let slow_op_bb = func.new_block();
                         let cont_bb = func.new_block();
 
-                        func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
-                        func.blocks[cur_fast_bb.index()].terminator = Terminator::Branch {
-                            cond: ge0,
-                            then_bb: chk_hi_bb,
-                            else_bb: slow_op_bb,
-                            then_args: Vec::new(),
-                            else_args: Vec::new(),
+                        // If `!val_is_guaranteed_i64`, check `IsInt(mapped_val)` first; on failure
+                        // go to `slow_op_bb` so `SetItem` can widen storage and OSR-exit cleanly.
+                        if !val_is_guaranteed_i64 {
+                            let ok_val = push_inst(
+                                func,
+                                &mut cur_insts,
+                                IrType::Bool,
+                                IrOp::IsInt(mapped_val),
+                            );
+                            let idx_chk_bb = func.new_block();
+                            func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+                            func.blocks[cur_fast_bb.index()].terminator =
+                                Terminator::branch(ok_val, idx_chk_bb, slow_op_bb);
+                            cur_fast_bb = idx_chk_bb;
+                        }
+
+                        let eff_idx_for_fast = if is_bce {
+                            func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+                            func.blocks[cur_fast_bb.index()].terminator =
+                                Terminator::jump(fast_op_bb);
+                            raw_idx
+                        } else if proof == AccessBoundProof::ProvenNonNeg {
+                            let lt_len = push_inst(
+                                func,
+                                &mut cur_insts,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::Lt, raw_idx, len_v),
+                            );
+                            func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+                            func.blocks[cur_fast_bb.index()].terminator =
+                                Terminator::branch(lt_len, fast_op_bb, slow_op_bb);
+                            raw_idx
+                        } else {
+                            let eff_slot = func.new_local(
+                                format!("__eff_idx_{}", func.locals.len()),
+                                IrType::Int64,
+                                None,
+                                false,
+                                false,
+                            );
+                            let zero_v =
+                                push_inst(func, &mut cur_insts, IrType::Int64, IrOp::ConstInt(0));
+                            let is_neg = push_inst(
+                                func,
+                                &mut cur_insts,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::Lt, raw_idx, zero_v),
+                            );
+                            let pos_bb = func.new_block();
+                            let neg_bb = func.new_block();
+                            let chk_hi_bb = func.new_block();
+                            func.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+                            func.blocks[cur_fast_bb.index()].terminator =
+                                Terminator::branch(is_neg, neg_bb, pos_bb);
+
+                            func.emit(pos_bb, IrType::Dyn, IrOp::StoreLocal(eff_slot, raw_idx));
+                            func.terminate(pos_bb, Terminator::jump(chk_hi_bb));
+
+                            let wrapped =
+                                func.emit(neg_bb, IrType::Int64, IrOp::IntAdd(raw_idx, len_v));
+                            func.emit(neg_bb, IrType::Dyn, IrOp::StoreLocal(eff_slot, wrapped));
+                            let w_ge0 = func.emit(
+                                neg_bb,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::GtE, wrapped, zero_v),
+                            );
+                            func.terminate(
+                                neg_bb,
+                                Terminator::branch(w_ge0, chk_hi_bb, slow_op_bb),
+                            );
+
+                            let eff_v =
+                                func.emit(chk_hi_bb, IrType::Int64, IrOp::LoadLocal(eff_slot));
+                            let lt_len = func.emit(
+                                chk_hi_bb,
+                                IrType::Bool,
+                                IrOp::IntCmp(CmpKind::Lt, eff_v, len_v),
+                            );
+                            func.terminate(
+                                chk_hi_bb,
+                                Terminator::branch(lt_len, fast_op_bb, slow_op_bb),
+                            );
+                            eff_v
                         };
 
-                        let lt_len = func.emit(
-                            chk_hi_bb,
-                            IrType::Bool,
-                            IrOp::IntCmp(CmpKind::Lt, raw_idx, len_v),
+                        let mut f_insts = Vec::with_capacity(3);
+                        let raw_val = emit_raw_store_val(
+                            func,
+                            &mut f_insts,
+                            kind,
+                            mapped_val,
+                            *val,
+                            &orig_def_op,
+                            &orig_def_ty,
+                            &val_map,
                         );
-                        func.terminate(
-                            chk_hi_bb,
-                            Terminator::Branch {
-                                cond: lt_len,
-                                then_bb: fast_op_bb,
-                                else_bb: slow_op_bb,
-                                then_args: Vec::new(),
-                                else_args: Vec::new(),
-                            },
-                        );
-
-                        let mut f_insts = Vec::with_capacity(2);
                         let dummy = ValueId(func.next_value);
                         func.next_value = func.next_value.saturating_add(1);
-                        emit_buf_store(func, &mut f_insts, dummy, kind, ptr_v, raw_idx, raw_val);
+                        emit_buf_store(
+                            func,
+                            &mut f_insts,
+                            dummy,
+                            kind,
+                            ptr_v,
+                            eff_idx_for_fast,
+                            raw_val,
+                        );
                         func.blocks[fast_op_bb.index()].insts = f_insts;
                         func.terminate(fast_op_bb, Terminator::jump(cont_bb));
 
@@ -2070,6 +2623,33 @@ fn try_specialize_loop(
                             IrType::Dyn,
                             IrOp::SetItem(mapped_arr, slow_idx, mapped_val),
                         );
+
+                        // After cold slow `SetItem`: OSR-exit directly to `next_orig_bb` instead of
+                        // re-pinning and merging back into `cont_bb`, keeping `ptr_loc`/`len_loc`
+                        // 100% loop-invariant across all inner loops.
+                        let slow_after_exc_bb = if let Some((_, _, next_orig_bb)) = term_exc_branch
+                        {
+                            let osr_bb = func.new_block();
+                            for &(orig_loc, ty) in &guarded_live_in {
+                                let (fast_loc, _) = live_in_map[&orig_loc];
+                                let rv = func.emit(osr_bb, ty, IrOp::LoadLocal(fast_loc));
+                                let boxed = if ty == IrType::Float64 {
+                                    func.emit(osr_bb, IrType::Dyn, IrOp::BoxFloat(rv))
+                                } else {
+                                    func.emit(osr_bb, IrType::Dyn, IrOp::BoxInt(rv))
+                                };
+                                func.emit(osr_bb, IrType::Dyn, IrOp::StoreLocal(orig_loc, boxed));
+                            }
+                            for (&orig_loc, &priv_loc) in &priv_local_map {
+                                let dv = func.emit(osr_bb, IrType::Dyn, IrOp::LoadLocal(priv_loc));
+                                func.emit(osr_bb, IrType::Dyn, IrOp::StoreLocal(orig_loc, dv));
+                            }
+                            func.terminate(osr_bb, Terminator::jump(next_orig_bb));
+                            osr_bb
+                        } else {
+                            cont_bb
+                        };
+
                         if let Some(ub) = next_exc_unwind {
                             let chk = func.emit(slow_op_bb, IrType::Bool, IrOp::CheckExc);
                             let unwind_target = get_exit_target(func, ub);
@@ -2078,14 +2658,14 @@ fn try_specialize_loop(
                                 Terminator::Branch {
                                     cond: chk,
                                     then_bb: unwind_target,
-                                    else_bb: cont_bb,
+                                    else_bb: slow_after_exc_bb,
                                     then_args: Vec::new(),
                                     else_args: Vec::new(),
                                 },
                             );
                             fold_next_check_exc = true;
                         } else {
-                            func.terminate(slow_op_bb, Terminator::jump(cont_bb));
+                            func.terminate(slow_op_bb, Terminator::jump(slow_after_exc_bb));
                         }
 
                         cur_fast_bb = cont_bb;
@@ -2451,6 +3031,18 @@ fn load_local_of(mut v: ValueId, def_map: &FxHashMap<ValueId, &IrInst>) -> Optio
     None
 }
 
+fn const_i64_of(mut v: ValueId, def_map: &FxHashMap<ValueId, &IrInst>) -> Option<i64> {
+    for _ in 0..4 {
+        let inst = def_map.get(&v)?;
+        match inst.op {
+            IrOp::ConstInt(k) => return Some(k),
+            IrOp::Copy(s) | IrOp::BoxInt(s) | IrOp::UnboxInt(s) => v = s,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn is_range_or_int_val(
     v: ValueId,
     def_map: &FxHashMap<ValueId, &IrInst>,
@@ -2470,12 +3062,17 @@ fn is_range_or_int_val(
     }
 }
 
-fn is_int_like_expr(
+fn is_int_like_expr<F>(
     v: ValueId,
     def_map: &FxHashMap<ValueId, &IrInst>,
     int_locals: &FxHashSet<LocalId>,
+    i64_containers: &FxHashSet<ContainerKey>,
+    resolve_container: &F,
     depth: u8,
-) -> bool {
+) -> bool
+where
+    F: Fn(ValueId) -> Option<ContainerKey>,
+{
     if depth == 0 {
         return false;
     }
@@ -2485,17 +3082,76 @@ fn is_int_like_expr(
     if inst.ty == IrType::Int64 {
         return true;
     }
-    match inst.op {
+    match &inst.op {
         IrOp::BoxInt(_)
         | IrOp::ConstInt(_)
+        | IrOp::SeqLen(_)
         | IrOp::CheckedIntAdd(_, _)
         | IrOp::CheckedIntSub(_, _)
         | IrOp::CheckedIntMul(_, _) => true,
-        IrOp::Copy(s) => is_int_like_expr(s, def_map, int_locals, depth - 1),
-        IrOp::LoadLocal(loc) => int_locals.contains(&loc),
-        IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul, a, b) => {
-            is_int_like_expr(a, def_map, int_locals, depth - 1)
-                && is_int_like_expr(b, def_map, int_locals, depth - 1)
+        IrOp::Copy(s) | IrOp::DynUnaryOp(_, s) => is_int_like_expr(
+            *s,
+            def_map,
+            int_locals,
+            i64_containers,
+            resolve_container,
+            depth - 1,
+        ),
+        IrOp::LoadLocal(loc) => int_locals.contains(loc),
+        IrOp::GetItem(arr, _) => {
+            resolve_container(*arr).is_some_and(|k| i64_containers.contains(&k))
+        }
+        IrOp::CallDyn {
+            callee, kw_names, ..
+        } if kw_names.is_empty() => {
+            matches!(
+                def_map.get(callee).map(|i| &i.op),
+                Some(IrOp::LoadGlobal(name)) if name == "len" || name == "int"
+            )
+        }
+        IrOp::DynBinOp(
+            BinOpKind::Add
+            | BinOpKind::Sub
+            | BinOpKind::Mul
+            | BinOpKind::FloorDiv
+            | BinOpKind::Mod
+            | BinOpKind::BitAnd
+            | BinOpKind::BitOr
+            | BinOpKind::BitXor
+            | BinOpKind::LShift
+            | BinOpKind::RShift,
+            a,
+            b,
+        )
+        | IrOp::DynInplaceBinOp(
+            BinOpKind::Add
+            | BinOpKind::Sub
+            | BinOpKind::Mul
+            | BinOpKind::FloorDiv
+            | BinOpKind::Mod
+            | BinOpKind::BitAnd
+            | BinOpKind::BitOr
+            | BinOpKind::BitXor
+            | BinOpKind::LShift
+            | BinOpKind::RShift,
+            a,
+            b,
+        ) => {
+            is_int_like_expr(
+                *a,
+                def_map,
+                int_locals,
+                i64_containers,
+                resolve_container,
+                depth - 1,
+            ) && is_int_like_expr(
+                *b,
+                def_map,
+                int_locals,
+                i64_containers,
+                resolve_container,
+                depth - 1,
+            )
         }
         _ => false,
     }
@@ -2555,6 +3211,25 @@ fn infer_local_container_kind(
                             {
                                 return infer_direct_scalar_kind(items[0], def_map, func);
                             }
+                        }
+                    }
+                    // Recognize `list(range(...))` -> `BUF_KIND_I64`!
+                    IrOp::CallDyn {
+                        callee,
+                        args,
+                        kw_names,
+                        ..
+                    } if kw_names.is_empty() && args.len() == 1 => {
+                        if let Some(cdef) = def_map.get(callee)
+                            && matches!(&cdef.op, IrOp::LoadGlobal(name) if name == "list")
+                            && let Some(adef) = def_map.get(&args[0])
+                            && let IrOp::CallDyn {
+                                callee: inner_c, ..
+                            } = &adef.op
+                            && let Some(icdef) = def_map.get(inner_c)
+                            && matches!(&icdef.op, IrOp::LoadGlobal(name) if name == "range")
+                        {
+                            return Some(BUF_KIND_I64);
                         }
                     }
                     _ => {}

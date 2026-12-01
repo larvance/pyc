@@ -1126,6 +1126,32 @@ impl ModuleEmitter {
         } else {
             FxHashSet::default()
         };
+        let (live_in, _safe_drain_after) = if uses_dyn {
+            pyc_ir::compute_dyn_liveness(ir_fn, &rpo, &val_tys)
+        } else {
+            (FxHashMap::default(), FxHashMap::default())
+        };
+        let backedge_may_alloc = if uses_dyn {
+            let block_may_alloc: Vec<bool> = ir_fn
+                .blocks
+                .iter()
+                .map(|bb| {
+                    bb.insts.iter().any(|i| {
+                        op_can_observe_line(&i.op, &nonzero_floats)
+                            || matches!(
+                                i.op,
+                                IrOp::BoxInt(_)
+                                    | IrOp::CheckedIntAdd(_, _)
+                                    | IrOp::CheckedIntSub(_, _)
+                                    | IrOp::CheckedIntMul(_, _)
+                            )
+                    })
+                })
+                .collect();
+            pyc_ir::compute_backedge_loop_may_alloc(ir_fn, &rpo, &block_may_alloc)
+        } else {
+            FxHashSet::default()
+        };
 
         // Pre-allocate only referenced local slots + reusable scratch stack arrays in `entry`!
         for (i, decl) in ir_fn.locals.iter().enumerate() {
@@ -1281,16 +1307,6 @@ impl ModuleEmitter {
 
             match &bb.terminator {
                 Terminator::Jump(target, args) => {
-                    let bb_may_alloc = bb.insts.iter().any(|i| {
-                        op_can_observe_line(&i.op, &nonzero_floats)
-                            || matches!(
-                                i.op,
-                                IrOp::BoxInt(_)
-                                    | IrOp::CheckedIntAdd(_, _)
-                                    | IrOp::CheckedIntSub(_, _)
-                                    | IrOp::CheckedIntMul(_, _)
-                            )
-                    });
                     let edge_carries_dyn =
                         args.iter().any(|&a| val_tys.get(&a) == Some(&IrType::Dyn));
                     let target_has_dyn_param = ir_fn
@@ -1298,10 +1314,11 @@ impl ModuleEmitter {
                         .get(target.index())
                         .is_some_and(|tb| tb.params.iter().any(|&(_, t)| t == IrType::Dyn));
                     if uses_dyn
-                        && bb_may_alloc
+                        && backedge_may_alloc.contains(&(bid, *target))
                         && !edge_carries_dyn
                         && !target_has_dyn_param
                         && rpo_pos.get(target).is_some_and(|&tp| tp <= rpo_idx)
+                        && live_in.get(target).is_some_and(FxHashSet::is_empty)
                     {
                         self.body.push_str("  call void @pyc_rt_drain_temps()\n");
                     }
@@ -1982,7 +1999,16 @@ impl ModuleEmitter {
                     let _ = writeln!(
                         self.body,
                         "  %old_{id} = load i64, ptr %loc_{}, align 8\n\
-                         \x20 call void @pyc_rt_store_local_rc(i64 %old_{id}, i64 {val})",
+                         \x20 %rc_om_{id} = and i64 %old_{id}, -281474976710656\n\
+                         \x20 %rc_oo_{id} = icmp eq i64 %rc_om_{id}, -1407374883553280\n\
+                         \x20 %rc_nm_{id} = and i64 {val}, -281474976710656\n\
+                         \x20 %rc_no_{id} = icmp eq i64 %rc_nm_{id}, -1407374883553280\n\
+                         \x20 %rc_need_{id} = or i1 %rc_oo_{id}, %rc_no_{id}\n\
+                         \x20 br i1 %rc_need_{id}, label %rc_slow_{id}, label %rc_done_{id}\n\
+                         rc_slow_{id}:\n\
+                         \x20 call void @pyc_rt_store_local_rc(i64 %old_{id}, i64 {val})\n\
+                         \x20 br label %rc_done_{id}\n\
+                         rc_done_{id}:",
                         loc.0
                     );
                 }

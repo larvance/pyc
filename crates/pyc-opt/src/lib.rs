@@ -10,6 +10,7 @@ pub mod mem2reg;
 pub mod native_opt;
 pub mod passes;
 pub mod pgo_opt;
+pub mod scev;
 pub mod specialize;
 pub mod sroa;
 pub mod static_guard;

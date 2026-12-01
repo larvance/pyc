@@ -906,10 +906,11 @@ fn try_rewrite_bounded_dyn_binop(
     None
 }
 
-/// Pass 2: Lowers chained `CheckedInt*` consumers AND integer-seeded impure loop accumulators
-/// (`acc = 0; acc += rhs`) into inline `IsInt` + `UnboxInt` + `CheckedIntAdd/Sub/Mul` diamonds
-/// bypassing both `pyc_rt_dyn_binop` and `pyc_rt_check_exc` on the hot path, while preserving
-/// exact `BigInt` overflow and `TypeError` semantics on the cold `Dyn` fallback!
+/// Pass 2: Lowers chained `CheckedInt*` consumers AND integer-seeded impure loop accumulators/
+/// comparisons/pow2 mod & floordiv (`acc += rhs`, `flips > max_flips`, `perm_count % 2`,
+/// `(lo + hi) // 2`) into inline `IsInt` + `UnboxInt` + native/checked fast paths bypassing
+/// `pyc_rt_dyn_*` and `pyc_rt_check_exc`, while preserving exact `BigInt` overflow and `TypeError`
+/// semantics on the cold `Dyn` fallback!
 pub fn lower_checked_i64_chains(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() || func.is_pure {
         // Pure functions already lower all integer arithmetic to raw `Int*` with hardware deopt.
@@ -918,12 +919,9 @@ pub fn lower_checked_i64_chains(func: &mut IrFunction) -> bool {
 
     // Cap expansions per function to keep code size tightly bounded on large stdlib functions.
     let mut total_splits = 0usize;
-    let max_splits = 16usize;
+    let max_splits = 40usize;
 
-    for _round in 0..8 {
-        if total_splits >= max_splits {
-            break;
-        }
+    for _round in 0..max_splits {
         let Some(site) = find_checked_chain_site(func) else {
             break;
         };
@@ -934,32 +932,44 @@ pub fn lower_checked_i64_chains(func: &mut IrFunction) -> bool {
     total_splits > 0
 }
 
+#[derive(Copy, Clone, Debug)]
+enum CheckedChainOp {
+    Arith { is_inplace: bool, kind: BinOpKind },
+    Cmp(CmpKind),
+    Pow2Mod { mask: i64 },
+    Pow2FloorDiv { shift: i64 },
+}
+
 #[derive(Clone, Debug)]
 struct CheckedChainSite {
     bb_idx: usize,
     inst_idx: usize,
-    is_inplace: bool,
-    kind: BinOpKind,
+    op_kind: CheckedChainOp,
     lhs: ValueId,
     rhs: ValueId,
     lhs_raw_i64: Option<ValueId>,
     rhs_raw_i64: Option<ValueId>,
     /// If the immediately following instruction is `CheckExc` driving a `Branch`, record
-    /// `(check_exc_val, exc_bb, ok_bb, ok_args)` so the fast path skips `CheckExc` completely!
+    /// `(exc_bb, ok_bb, ok_args)` so the fast path skips `CheckExc` completely!
     tail_exc: Option<(BlockId, BlockId, Vec<ValueId>)>,
 }
 
 fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
-    // 1. Collect known `BoxInt(raw)` sources, `CheckedInt*` values, and integer-seeded locals.
+    // 1. Collect `ConstInt`, `BoxInt(raw)`, `CheckedInt*`, obviously non-int values, and int-seeded locals in O(N).
+    let mut const_ints: FxHashMap<ValueId, i64> = FxHashMap::default();
     let mut box_int_raw: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut int_likely_vals: FxHashSet<ValueId> = FxHashSet::default();
     let mut int_seeded_locals: FxHashSet<LocalId> = FxHashSet::default();
+    let mut non_int_vals: FxHashSet<ValueId> = FxHashSet::default();
     let mut non_int_locals: FxHashSet<LocalId> = FxHashSet::default();
-    let mut existing_is_int_checked: FxHashSet<ValueId> = FxHashSet::default();
+    let mut is_int_vals: FxHashSet<ValueId> = FxHashSet::default();
 
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst.op {
+                IrOp::ConstInt(k) => {
+                    const_ints.insert(inst.result, k);
+                }
                 IrOp::BoxInt(raw) => {
                     box_int_raw.insert(inst.result, raw);
                     int_likely_vals.insert(inst.result);
@@ -969,65 +979,33 @@ fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
                 | IrOp::CheckedIntMul(_, _) => {
                     int_likely_vals.insert(inst.result);
                 }
-                IrOp::IsInt(v) => {
-                    existing_is_int_checked.insert(v);
+                IrOp::IsInt(_) => {
+                    is_int_vals.insert(inst.result);
                 }
-                IrOp::StoreLocal(loc, val)
-                    if box_int_raw.contains_key(&val) || int_likely_vals.contains(&val) =>
-                {
-                    int_seeded_locals.insert(loc);
+                IrOp::ConstStr(_)
+                | IrOp::ConstBytes(_)
+                | IrOp::ConstNone
+                | IrOp::BoxFloat(_)
+                | IrOp::BoxBool(_)
+                | IrOp::MakeList(_)
+                | IrOp::MakeTuple(_)
+                | IrOp::MakeDict(_)
+                | IrOp::MakeSet(_)
+                | IrOp::StrConcat(_) => {
+                    non_int_vals.insert(inst.result);
                 }
                 _ => {}
             }
         }
     }
-    // Check if any block already belongs to a `slow_bb` (predecessor branched on `IsInt`).
-    let mut slow_blocks: FxHashSet<BlockId> = FxHashSet::default();
-    let mut is_int_vals: FxHashSet<ValueId> = FxHashSet::default();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if matches!(inst.op, IrOp::IsInt(_)) {
-                is_int_vals.insert(inst.result);
-            }
-        }
-        if let Terminator::Branch {
-            cond,
-            then_bb,
-            else_bb,
-            ..
-        } = bb.terminator
-            && is_int_vals.contains(&cond)
-        {
-            slow_blocks.insert(else_bb);
-            // Also mark a chained `IsInt` second check's else target.
-            let _ = then_bb;
-        }
-    }
 
-    // Disqualify locals that receive obvious non-int values (str, float, list, dict, tuple, None).
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let IrOp::StoreLocal(loc, val) = inst.op {
-                let is_obviously_non_int = func.blocks.iter().any(|b| {
-                    b.insts.iter().any(|i| {
-                        i.result == val
-                            && matches!(
-                                i.op,
-                                IrOp::ConstStr(_)
-                                    | IrOp::ConstBytes(_)
-                                    | IrOp::ConstNone
-                                    | IrOp::BoxFloat(_)
-                                    | IrOp::BoxBool(_)
-                                    | IrOp::MakeList(_)
-                                    | IrOp::MakeTuple(_)
-                                    | IrOp::MakeDict(_)
-                                    | IrOp::MakeSet(_)
-                                    | IrOp::StrConcat(_)
-                            )
-                    })
-                });
-                if is_obviously_non_int {
+                if non_int_vals.contains(&val) {
                     non_int_locals.insert(loc);
+                } else if box_int_raw.contains_key(&val) || int_likely_vals.contains(&val) {
+                    int_seeded_locals.insert(loc);
                 }
             }
         }
@@ -1036,8 +1014,17 @@ fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
         int_seeded_locals.remove(&loc);
     }
 
-    // Propagate `int_likely_vals` through `Copy`, `LoadLocal(int_seeded_local)`, and block params
-    // whose incoming edges include a `CheckedInt*` / `BoxInt`!
+    // Mark blocks that already belong to an `IsInt` slow fallback path so we never re-split them.
+    let mut slow_blocks: FxHashSet<BlockId> = FxHashSet::default();
+    for bb in &func.blocks {
+        if let Terminator::Branch { cond, else_bb, .. } = bb.terminator
+            && is_int_vals.contains(&cond)
+        {
+            slow_blocks.insert(else_bb);
+        }
+    }
+
+    // Propagate `int_likely_vals` through `Copy`, `LoadLocal(int_seeded_local)`, and block params.
     for _ in 0..3 {
         for bb in &func.blocks {
             for inst in &bb.insts {
@@ -1063,22 +1050,73 @@ fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
         }
     }
 
-    // Find the first eligible `DynBinOp` / `DynInplaceBinOp` (`Add | Sub | Mul`) NOT in a slow block.
+    // Find the first eligible integer-likely op NOT in a slow block.
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         if slow_blocks.contains(&bb.id) {
             continue;
         }
-        // Only split blocks whose predecessor didn't already guard this exact op.
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
-            let (is_inplace, kind, lhs, rhs) = match inst.op {
-                IrOp::DynBinOp(k @ (BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul), a, b) => {
-                    (false, k, a, b)
-                }
+            let (op_kind, lhs, rhs) = match inst.op {
+                IrOp::DynBinOp(k @ (BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul), a, b) => (
+                    CheckedChainOp::Arith {
+                        is_inplace: false,
+                        kind: k,
+                    },
+                    a,
+                    b,
+                ),
                 IrOp::DynInplaceBinOp(
                     k @ (BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul),
                     a,
                     b,
-                ) => (true, k, a, b),
+                ) => (
+                    CheckedChainOp::Arith {
+                        is_inplace: true,
+                        kind: k,
+                    },
+                    a,
+                    b,
+                ),
+                IrOp::DynCmp(
+                    k @ (CmpKind::Eq
+                    | CmpKind::NotEq
+                    | CmpKind::Lt
+                    | CmpKind::LtE
+                    | CmpKind::Gt
+                    | CmpKind::GtE),
+                    a,
+                    b,
+                ) => (CheckedChainOp::Cmp(k), a, b),
+                IrOp::DynBinOp(BinOpKind::Mod, a, b) => {
+                    let Some(&raw_b) = box_int_raw.get(&b) else {
+                        continue;
+                    };
+                    let Some(&d) = const_ints.get(&raw_b) else {
+                        continue;
+                    };
+                    if d <= 0 || (d & (d - 1)) != 0 {
+                        continue;
+                    }
+                    (CheckedChainOp::Pow2Mod { mask: d - 1 }, a, b)
+                }
+                IrOp::DynBinOp(BinOpKind::FloorDiv, a, b) => {
+                    let Some(&raw_b) = box_int_raw.get(&b) else {
+                        continue;
+                    };
+                    let Some(&d) = const_ints.get(&raw_b) else {
+                        continue;
+                    };
+                    if d <= 1 || (d & (d - 1)) != 0 || d > (1i64 << 62) {
+                        continue;
+                    }
+                    (
+                        CheckedChainOp::Pow2FloorDiv {
+                            shift: i64::from(d.trailing_zeros()),
+                        },
+                        a,
+                        b,
+                    )
+                }
                 _ => continue,
             };
 
@@ -1087,18 +1125,18 @@ fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
             let lhs_likely = int_likely_vals.contains(&lhs);
             let rhs_likely = int_likely_vals.contains(&rhs);
 
-            // Require at least one operand to be a `CheckedInt*` / `int_seeded_local` / int-param AND
-            // the other to also be int-likely (or a `BoxInt` / merged return value into an int accumulator!).
-            let eligible = (lhs_likely && rhs_likely)
-                || (lhs_likely
-                    && is_inplace
-                    && kind == BinOpKind::Add
-                    && !matches_obviously_non_int(func, rhs));
+            let eligible = match op_kind {
+                CheckedChainOp::Arith { is_inplace, kind } => {
+                    (lhs_likely && rhs_likely)
+                        || (lhs_likely
+                            && is_inplace
+                            && kind == BinOpKind::Add
+                            && !non_int_vals.contains(&rhs))
+                }
+                CheckedChainOp::Cmp(_) => lhs_likely && rhs_likely,
+                CheckedChainOp::Pow2Mod { .. } | CheckedChainOp::Pow2FloorDiv { .. } => lhs_likely,
+            };
             if !eligible {
-                continue;
-            }
-            // If BOTH are already `BoxInt`, `unbox.rs` already lowered it to `CheckedInt*`.
-            if lhs_raw.is_some() && rhs_raw.is_some() {
                 continue;
             }
 
@@ -1123,8 +1161,7 @@ fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
             return Some(CheckedChainSite {
                 bb_idx,
                 inst_idx,
-                is_inplace,
-                kind,
+                op_kind,
                 lhs,
                 rhs,
                 lhs_raw_i64: lhs_raw,
@@ -1137,33 +1174,97 @@ fn find_checked_chain_site(func: &IrFunction) -> Option<CheckedChainSite> {
     None
 }
 
-fn matches_obviously_non_int(func: &IrFunction, v: ValueId) -> bool {
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if inst.result == v {
-                return matches!(
-                    inst.op,
-                    IrOp::ConstStr(_)
-                        | IrOp::ConstBytes(_)
-                        | IrOp::ConstNone
-                        | IrOp::BoxFloat(_)
-                        | IrOp::BoxBool(_)
-                        | IrOp::MakeList(_)
-                        | IrOp::MakeTuple(_)
-                        | IrOp::MakeDict(_)
-                        | IrOp::MakeSet(_)
-                        | IrOp::StrConcat(_)
-                );
-            }
-        }
-    }
-    false
-}
-
 fn apply_checked_chain_split(func: &mut IrFunction, site: CheckedChainSite) {
     let orig_bb_id = func.blocks[site.bb_idx].id;
     let orig_inst = func.blocks[site.bb_idx].insts[site.inst_idx].clone();
     let orig_res = orig_inst.result;
+
+    // Fast non-splitting rewrite when BOTH operands are already `BoxInt`!
+    if let (Some(ua), Some(ub)) = (site.lhs_raw_i64, site.rhs_raw_i64) {
+        let mut repl: Vec<IrInst> = Vec::with_capacity(3);
+        match site.op_kind {
+            CheckedChainOp::Arith { kind, .. } => {
+                let cop = match kind {
+                    BinOpKind::Add => IrOp::CheckedIntAdd(ua, ub),
+                    BinOpKind::Sub => IrOp::CheckedIntSub(ua, ub),
+                    _ => IrOp::CheckedIntMul(ua, ub),
+                };
+                repl.push(IrInst {
+                    result: orig_res,
+                    ty: IrType::Dyn,
+                    op: cop,
+                });
+            }
+            CheckedChainOp::Cmp(ck) => {
+                let raw = ValueId(func.next_value);
+                func.next_value = func.next_value.saturating_add(1);
+                repl.push(IrInst {
+                    result: raw,
+                    ty: IrType::Bool,
+                    op: IrOp::IntCmp(ck, ua, ub),
+                });
+                repl.push(IrInst {
+                    result: orig_res,
+                    ty: IrType::Dyn,
+                    op: IrOp::BoxBool(raw),
+                });
+            }
+            CheckedChainOp::Pow2Mod { mask } => {
+                let mv = ValueId(func.next_value);
+                func.next_value = func.next_value.saturating_add(1);
+                let raw = ValueId(func.next_value);
+                func.next_value = func.next_value.saturating_add(1);
+                repl.push(IrInst {
+                    result: mv,
+                    ty: IrType::Int64,
+                    op: IrOp::ConstInt(mask),
+                });
+                repl.push(IrInst {
+                    result: raw,
+                    ty: IrType::Int64,
+                    op: IrOp::IntBitAnd(ua, mv),
+                });
+                repl.push(IrInst {
+                    result: orig_res,
+                    ty: IrType::Dyn,
+                    op: IrOp::BoxInt(raw),
+                });
+            }
+            CheckedChainOp::Pow2FloorDiv { shift } => {
+                let sv = ValueId(func.next_value);
+                func.next_value = func.next_value.saturating_add(1);
+                let raw = ValueId(func.next_value);
+                func.next_value = func.next_value.saturating_add(1);
+                repl.push(IrInst {
+                    result: sv,
+                    ty: IrType::Int64,
+                    op: IrOp::ConstInt(shift),
+                });
+                repl.push(IrInst {
+                    result: raw,
+                    ty: IrType::Int64,
+                    op: IrOp::IntShr(ua, sv),
+                });
+                repl.push(IrInst {
+                    result: orig_res,
+                    ty: IrType::Dyn,
+                    op: IrOp::BoxInt(raw),
+                });
+            }
+        }
+        let bb = &mut func.blocks[site.bb_idx];
+        if let Some((_, ok_bb, ok_args)) = site.tail_exc {
+            bb.insts.truncate(site.inst_idx);
+            bb.insts.extend(repl);
+            bb.terminator = Terminator::Jump(ok_bb, ok_args);
+        } else {
+            let tail = bb.insts.split_off(site.inst_idx + 1);
+            bb.insts.pop();
+            bb.insts.extend(repl);
+            bb.insts.extend(tail);
+        }
+        return;
+    }
 
     // Split instructions of `orig_bb` around `site.inst_idx`.
     let tail_insts: Vec<IrInst> = func.blocks[site.bb_idx].insts.split_off(site.inst_idx + 1);
@@ -1199,28 +1300,60 @@ fn apply_checked_chain_split(func: &mut IrFunction, site: CheckedChainSite) {
         }
     }
 
-    // Fast path: UnboxInt (only for non-BoxInt operands) + CheckedIntAdd/Sub/Mul -> Jump(merge_bb, [fast_res]).
+    // Fast path: UnboxInt (only for non-BoxInt operands) + CheckedInt / IntCmp / BitAnd / Shr -> merge_bb.
     let ua = match site.lhs_raw_i64 {
         Some(raw) => raw,
         None => func.emit(fast_bb, IrType::Int64, IrOp::UnboxInt(site.lhs)),
     };
-    let ub = match site.rhs_raw_i64 {
-        Some(raw) => raw,
-        None => func.emit(fast_bb, IrType::Int64, IrOp::UnboxInt(site.rhs)),
+    let fast_res = match site.op_kind {
+        CheckedChainOp::Arith { kind, .. } => {
+            let ub = match site.rhs_raw_i64 {
+                Some(raw) => raw,
+                None => func.emit(fast_bb, IrType::Int64, IrOp::UnboxInt(site.rhs)),
+            };
+            let checked_op = match kind {
+                BinOpKind::Add => IrOp::CheckedIntAdd(ua, ub),
+                BinOpKind::Sub => IrOp::CheckedIntSub(ua, ub),
+                _ => IrOp::CheckedIntMul(ua, ub),
+            };
+            func.emit(fast_bb, IrType::Dyn, checked_op)
+        }
+        CheckedChainOp::Cmp(ck) => {
+            let ub = match site.rhs_raw_i64 {
+                Some(raw) => raw,
+                None => func.emit(fast_bb, IrType::Int64, IrOp::UnboxInt(site.rhs)),
+            };
+            let raw = func.emit(fast_bb, IrType::Bool, IrOp::IntCmp(ck, ua, ub));
+            func.emit(fast_bb, IrType::Dyn, IrOp::BoxBool(raw))
+        }
+        CheckedChainOp::Pow2Mod { mask } => {
+            let mv = func.emit(fast_bb, IrType::Int64, IrOp::ConstInt(mask));
+            let raw = func.emit(fast_bb, IrType::Int64, IrOp::IntBitAnd(ua, mv));
+            func.emit(fast_bb, IrType::Dyn, IrOp::BoxInt(raw))
+        }
+        CheckedChainOp::Pow2FloorDiv { shift } => {
+            let sv = func.emit(fast_bb, IrType::Int64, IrOp::ConstInt(shift));
+            let raw = func.emit(fast_bb, IrType::Int64, IrOp::IntShr(ua, sv));
+            func.emit(fast_bb, IrType::Dyn, IrOp::BoxInt(raw))
+        }
     };
-    let checked_op = match site.kind {
-        BinOpKind::Add => IrOp::CheckedIntAdd(ua, ub),
-        BinOpKind::Sub => IrOp::CheckedIntSub(ua, ub),
-        _ => IrOp::CheckedIntMul(ua, ub),
-    };
-    let fast_res = func.emit(fast_bb, IrType::Dyn, checked_op);
     func.terminate(fast_bb, Terminator::Jump(merge_bb, vec![fast_res]));
 
-    // Slow path: original `DynBinOp` / `DynInplaceBinOp` (+ `CheckExc` if `tail_exc` matched!).
-    let slow_op = if site.is_inplace {
-        IrOp::DynInplaceBinOp(site.kind, site.lhs, site.rhs)
-    } else {
-        IrOp::DynBinOp(site.kind, site.lhs, site.rhs)
+    // Slow path: original dynamic op (+ `CheckExc` if `tail_exc` matched!).
+    let slow_op = match site.op_kind {
+        CheckedChainOp::Arith {
+            is_inplace: true,
+            kind,
+        } => IrOp::DynInplaceBinOp(kind, site.lhs, site.rhs),
+        CheckedChainOp::Arith {
+            is_inplace: false,
+            kind,
+        } => IrOp::DynBinOp(kind, site.lhs, site.rhs),
+        CheckedChainOp::Cmp(ck) => IrOp::DynCmp(ck, site.lhs, site.rhs),
+        CheckedChainOp::Pow2Mod { .. } => IrOp::DynBinOp(BinOpKind::Mod, site.lhs, site.rhs),
+        CheckedChainOp::Pow2FloorDiv { .. } => {
+            IrOp::DynBinOp(BinOpKind::FloorDiv, site.lhs, site.rhs)
+        }
     };
     let slow_res = func.emit(slow_bb, IrType::Dyn, slow_op);
 

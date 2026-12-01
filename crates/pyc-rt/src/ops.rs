@@ -1582,6 +1582,35 @@ pub fn py_cmp(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
 }
 
 /// Adjusts Python slice `(start, stop, step)` against sequence length `len` matching CPython exactly.
+/// Resolves Python `a[start:stop]` (`step == 1`) slice bounds in O(1) without index allocation.
+#[inline]
+pub fn resolve_unit_slice_bounds(
+    len: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+) -> (usize, usize) {
+    let ilen = len as i64;
+    let s = match start {
+        Some(mut v) => {
+            if v < 0 {
+                v += ilen;
+            }
+            v.clamp(0, ilen) as usize
+        }
+        None => 0,
+    };
+    let e = match stop {
+        Some(mut v) => {
+            if v < 0 {
+                v += ilen;
+            }
+            v.clamp(0, ilen) as usize
+        }
+        None => len,
+    };
+    if s >= e { (s, s) } else { (s, e) }
+}
+
 pub fn compute_slice_indices(
     len: usize,
     start: Option<i64>,
@@ -1696,9 +1725,14 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
         _ => Pre::Res(match o {
             PyObject::List(xs) => {
                 if let Some((s, e, st)) = slice_spec {
-                    match compute_slice_indices(xs.len(), s, e, st) {
-                        Ok(idxs) => GetRes::Alloc(PyObject::List(xs.slice_by_indices(&idxs))),
-                        Err(msg) => GetRes::Err("ValueError", msg),
+                    if st.unwrap_or(1) == 1 {
+                        let (lo, hi) = resolve_unit_slice_bounds(xs.len(), s, e);
+                        GetRes::Alloc(PyObject::List(xs.slice_contiguous(lo, hi)))
+                    } else {
+                        match compute_slice_indices(xs.len(), s, e, st) {
+                            Ok(idxs) => GetRes::Alloc(PyObject::List(xs.slice_by_indices(&idxs))),
+                            Err(msg) => GetRes::Err("ValueError", msg),
+                        }
                     }
                 } else if let Some(mut i) = int_idx {
                     if i < 0 {
@@ -1719,12 +1753,17 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
             }
             PyObject::Tuple(xs) => {
                 if let Some((s, e, st)) = slice_spec {
-                    match compute_slice_indices(xs.len(), s, e, st) {
-                        Ok(idxs) => {
-                            let sliced: Vec<PyVal> = idxs.into_iter().map(|i| xs[i]).collect();
-                            GetRes::Alloc(PyObject::Tuple(sliced))
+                    if st.unwrap_or(1) == 1 {
+                        let (lo, hi) = resolve_unit_slice_bounds(xs.len(), s, e);
+                        GetRes::Alloc(PyObject::Tuple(xs[lo..hi].to_vec()))
+                    } else {
+                        match compute_slice_indices(xs.len(), s, e, st) {
+                            Ok(idxs) => {
+                                let sliced: Vec<PyVal> = idxs.into_iter().map(|i| xs[i]).collect();
+                                GetRes::Alloc(PyObject::Tuple(sliced))
+                            }
+                            Err(msg) => GetRes::Err("ValueError", msg),
                         }
-                        Err(msg) => GetRes::Err("ValueError", msg),
                     }
                 } else if let Some(mut i) = int_idx {
                     if i < 0 {
@@ -1768,12 +1807,17 @@ pub fn py_getitem(obj: PyVal, key: PyVal) -> PyVal {
             }
             PyObject::Bytes(bs) => {
                 if let Some((lo, hi, st)) = slice_spec {
-                    match compute_slice_indices(bs.len(), lo, hi, st) {
-                        Ok(idxs) => {
-                            let sliced: Vec<u8> = idxs.into_iter().map(|i| bs[i]).collect();
-                            GetRes::Alloc(PyObject::Bytes(sliced))
+                    if st.unwrap_or(1) == 1 {
+                        let (s_idx, e_idx) = resolve_unit_slice_bounds(bs.len(), lo, hi);
+                        GetRes::Alloc(PyObject::Bytes(bs[s_idx..e_idx].to_vec()))
+                    } else {
+                        match compute_slice_indices(bs.len(), lo, hi, st) {
+                            Ok(idxs) => {
+                                let sliced: Vec<u8> = idxs.into_iter().map(|i| bs[i]).collect();
+                                GetRes::Alloc(PyObject::Bytes(sliced))
+                            }
+                            Err(msg) => GetRes::Err("ValueError", msg),
                         }
-                        Err(msg) => GetRes::Err("ValueError", msg),
                     }
                 } else if let Some(mut i) = int_idx {
                     if i < 0 {
@@ -1917,8 +1961,217 @@ pub fn py_setitem(obj: PyVal, key: PyVal, val: PyVal) {
                     return;
                 }
                 crate::heap::raise_msg("IndexError", "list assignment index out of range");
+            } else if let Some((s, e, st)) = key.as_obj().and_then(|kid| {
+                crate::arena::with_obj(kid, |o| match o {
+                    PyObject::Slice { start, stop, step } => Some((*start, *stop, *step)),
+                    _ => None,
+                })
+                .flatten()
+            }) {
+                // Fast homogeneous contiguous slice assignment (`a[lo:hi] = b` when both are same-kind PyList).
+                if st.unwrap_or(1) == 1
+                    && let Some(void) = val.as_obj()
+                {
+                    enum HomogRhs {
+                        Int64(Vec<i64>),
+                        Float64(Vec<f64>),
+                        Bool(Vec<u8>),
+                        Empty,
+                        Other,
+                    }
+                    let rhs_kind = crate::arena::with_obj(void, |o| match o {
+                        PyObject::List(pl) => match &pl.storage {
+                            crate::list_storage::ListStorage::Int64(v) => {
+                                HomogRhs::Int64(v.clone())
+                            }
+                            crate::list_storage::ListStorage::Float64(v) => {
+                                HomogRhs::Float64(v.clone())
+                            }
+                            crate::list_storage::ListStorage::Bool(v) => HomogRhs::Bool(v.clone()),
+                            crate::list_storage::ListStorage::Empty => HomogRhs::Empty,
+                            crate::list_storage::ListStorage::Dyn(_) => HomogRhs::Other,
+                        },
+                        _ => HomogRhs::Other,
+                    })
+                    .unwrap_or(HomogRhs::Other);
+                    let fast_done = match rhs_kind {
+                        HomogRhs::Int64(src) => crate::arena::with_obj_mut(oid, |o| {
+                            if let PyObject::List(dst) = o {
+                                let (lo, hi) = resolve_unit_slice_bounds(dst.len(), s, e);
+                                match &mut dst.storage {
+                                    crate::list_storage::ListStorage::Int64(dv) => {
+                                        if hi - lo == src.len() {
+                                            dv[lo..hi].copy_from_slice(&src);
+                                        } else {
+                                            dv.splice(lo..hi, src);
+                                        }
+                                        return true;
+                                    }
+                                    crate::list_storage::ListStorage::Empty => {
+                                        dst.storage = crate::list_storage::ListStorage::Int64(src);
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            false
+                        })
+                        .unwrap_or(false),
+                        HomogRhs::Float64(src) => crate::arena::with_obj_mut(oid, |o| {
+                            if let PyObject::List(dst) = o {
+                                let (lo, hi) = resolve_unit_slice_bounds(dst.len(), s, e);
+                                match &mut dst.storage {
+                                    crate::list_storage::ListStorage::Float64(dv) => {
+                                        if hi - lo == src.len() {
+                                            dv[lo..hi].copy_from_slice(&src);
+                                        } else {
+                                            dv.splice(lo..hi, src);
+                                        }
+                                        return true;
+                                    }
+                                    crate::list_storage::ListStorage::Empty => {
+                                        dst.storage =
+                                            crate::list_storage::ListStorage::Float64(src);
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            false
+                        })
+                        .unwrap_or(false),
+                        HomogRhs::Bool(src) => crate::arena::with_obj_mut(oid, |o| {
+                            if let PyObject::List(dst) = o {
+                                let (lo, hi) = resolve_unit_slice_bounds(dst.len(), s, e);
+                                match &mut dst.storage {
+                                    crate::list_storage::ListStorage::Bool(dv) => {
+                                        if hi - lo == src.len() {
+                                            dv[lo..hi].copy_from_slice(&src);
+                                        } else {
+                                            dv.splice(lo..hi, src);
+                                        }
+                                        return true;
+                                    }
+                                    crate::list_storage::ListStorage::Empty => {
+                                        dst.storage = crate::list_storage::ListStorage::Bool(src);
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            false
+                        })
+                        .unwrap_or(false),
+                        HomogRhs::Empty | HomogRhs::Other => false,
+                    };
+                    if fast_done {
+                        return;
+                    }
+                }
+
+                // General slice assignment for any iterable RHS (unit or extended step).
+                let iter = py_get_iter(val);
+                if has_exc() {
+                    return;
+                }
+                let mut rhs_vals = Vec::new();
+                loop {
+                    let item = py_iter_next(iter);
+                    if has_exc() {
+                        return;
+                    }
+                    if item == PyVal::STOP_ITER {
+                        break;
+                    }
+                    rhs_vals.push(item);
+                }
+                let step = st.unwrap_or(1);
+                if step == 0 {
+                    crate::heap::raise_msg("ValueError", "slice step cannot be zero");
+                    return;
+                }
+                let mut old_vals = Vec::new();
+                if step == 1 {
+                    let (lo, hi) = resolve_unit_slice_bounds(len, s, e);
+                    for &v in &rhs_vals {
+                        if v.as_obj().is_some() {
+                            crate::heap::inc_ref(v);
+                        }
+                    }
+                    let mut handled = false;
+                    let mut bigints_to_alloc = Vec::new();
+                    let _ = crate::arena::with_obj_mut(oid, |o| {
+                        if let PyObject::List(dst) = o {
+                            if matches!(
+                                dst.storage,
+                                crate::list_storage::ListStorage::Int64(_)
+                                    | crate::list_storage::ListStorage::Float64(_)
+                                    | crate::list_storage::ListStorage::Bool(_)
+                                    | crate::list_storage::ListStorage::Empty
+                            ) && let Ok(mut cur) = dst.try_to_vals_inline()
+                            {
+                                old_vals.extend(cur.splice(lo..hi, rhs_vals.iter().copied()));
+                                dst.storage = crate::list_storage::PyList::from_vals(cur).storage;
+                                handled = true;
+                                return;
+                            }
+                            if let crate::list_storage::ListStorage::Int64(v) = &dst.storage {
+                                bigints_to_alloc = v.clone();
+                            } else if let crate::list_storage::ListStorage::Dyn(dv) =
+                                &mut dst.storage
+                            {
+                                old_vals.extend(dv.splice(lo..hi, rhs_vals.iter().copied()));
+                                handled = true;
+                            }
+                        }
+                    });
+                    if !handled && !bigints_to_alloc.is_empty() {
+                        let mut cur: Vec<PyVal> = bigints_to_alloc
+                            .into_iter()
+                            .map(crate::heap::make_int)
+                            .collect();
+                        old_vals.extend(cur.splice(lo..hi, rhs_vals.iter().copied()));
+                        let _ = crate::arena::with_obj_mut(oid, |o| {
+                            if let PyObject::List(dst) = o {
+                                dst.storage = crate::list_storage::ListStorage::Dyn(cur);
+                            }
+                        });
+                    }
+                } else {
+                    match compute_slice_indices(len, s, e, st) {
+                        Ok(idxs) => {
+                            if idxs.len() != rhs_vals.len() {
+                                crate::heap::raise_msg(
+                                    "ValueError",
+                                    format!(
+                                        "attempt to assign sequence of size {} to extended slice of size {}",
+                                        rhs_vals.len(),
+                                        idxs.len()
+                                    ),
+                                );
+                                return;
+                            }
+                            for (idx, v) in idxs.into_iter().zip(rhs_vals) {
+                                if let Some(old) = crate::heap::list_set(oid, idx, v)
+                                    && old.as_obj().is_some()
+                                {
+                                    old_vals.push(old);
+                                }
+                            }
+                        }
+                        Err(msg) => {
+                            crate::heap::raise_msg("ValueError", msg);
+                            return;
+                        }
+                    }
+                }
+                for old in old_vals {
+                    if old.as_obj().is_some() {
+                        dec_ref(old);
+                    }
+                }
             } else {
-                crate::heap::raise_msg("TypeError", "list indices must be integers");
+                crate::heap::raise_msg("TypeError", "list indices must be integers or slices");
             }
         }
         Kind::Native(None) | Kind::Other => {

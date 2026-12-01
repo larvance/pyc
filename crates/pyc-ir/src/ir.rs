@@ -863,3 +863,238 @@ pub struct IrModule {
     /// Entry function (`__main__` module initializer, always `FuncId(0)`).
     pub entry: FuncId,
 }
+
+impl IrOp {
+    /// Visits every [`ValueId`] operand read by this instruction.
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::ConstInt(_)
+            | Self::ConstFloat(_)
+            | Self::ConstBool(_)
+            | Self::ConstNone
+            | Self::ConstBigInt(_)
+            | Self::ConstStr(_)
+            | Self::ConstBytes(_)
+            | Self::ConstComplex(_)
+            | Self::Param(_)
+            | Self::LoadLocal(_)
+            | Self::LoadGlobal(_)
+            | Self::DelGlobal(_)
+            | Self::ImportModule(_)
+            | Self::LoadClosureEnv(_)
+            | Self::CheckExc
+            | Self::GetExc
+            | Self::ClearExc
+            | Self::PopHandledExc
+            | Self::LastStopValue
+            | Self::SetLine(_)
+            | Self::SumInit
+            | Self::CheckGlobalEpoch
+            | Self::CheckTypeEpoch
+            | Self::PgoInit(_) => {}
+
+            Self::Copy(a)
+            | Self::BoxInt(a)
+            | Self::UnboxInt(a)
+            | Self::BoxFloat(a)
+            | Self::UnboxFloat(a)
+            | Self::BoxBool(a)
+            | Self::UnboxBool(a)
+            | Self::IntToFloat(a)
+            | Self::IntNeg(a)
+            | Self::IntInvert(a)
+            | Self::FloatNeg(a)
+            | Self::FloatSqrt(a)
+            | Self::BoolNot(a)
+            | Self::DynUnaryOp(_, a)
+            | Self::DynTruthy(a)
+            | Self::StoreLocal(_, a)
+            | Self::StoreGlobal(_, a)
+            | Self::ImportFromAttr(a, _)
+            | Self::ImportStar(a)
+            | Self::MakeCell(a)
+            | Self::LoadCell(a)
+            | Self::SeqLen(a)
+            | Self::UnpackGet(a, _)
+            | Self::UnpackSlice(a, _, _)
+            | Self::IsSequence(a)
+            | Self::IsMapping(a)
+            | Self::GetIter(a)
+            | Self::IterNext(a)
+            | Self::IsStopIter(a)
+            | Self::GetAttr(a, _)
+            | Self::DelAttr(a, _)
+            | Self::PushHandledExc(a)
+            | Self::FrameSetLocal(_, a)
+            | Self::GenGetState(a)
+            | Self::GenSetState(a, _)
+            | Self::GenLoadSlot(a, _)
+            | Self::GetAwaitable(a)
+            | Self::SumFinish(a)
+            | Self::PinBuffer { container: a, .. }
+            | Self::GenSuspend { value: a, .. }
+            | Self::IsInt(a)
+            | Self::IsFloat(a)
+            | Self::IsBool(a)
+            | Self::BufAllocF64(a)
+            | Self::PgoRecordParam { val: a, .. }
+            | Self::PgoRecordBranch { taken: a, .. }
+            | Self::PgoRecordCall { callee: a, .. } => f(*a),
+
+            Self::IntAdd(a, b)
+            | Self::IntSub(a, b)
+            | Self::IntMul(a, b)
+            | Self::CheckedIntAdd(a, b)
+            | Self::CheckedIntSub(a, b)
+            | Self::CheckedIntMul(a, b)
+            | Self::SumAddI64(a, b)
+            | Self::SumAddDyn(a, b)
+            | Self::IntFloorDiv(a, b)
+            | Self::IntMod(a, b)
+            | Self::IntBitAnd(a, b)
+            | Self::IntBitOr(a, b)
+            | Self::IntBitXor(a, b)
+            | Self::IntShl(a, b)
+            | Self::IntShr(a, b)
+            | Self::IntCmp(_, a, b)
+            | Self::FloatAdd(a, b)
+            | Self::FloatSub(a, b)
+            | Self::FloatMul(a, b)
+            | Self::FloatDiv(a, b)
+            | Self::FloatCmp(_, a, b)
+            | Self::DynBinOp(_, a, b)
+            | Self::DynInplaceBinOp(_, a, b)
+            | Self::DynCmp(_, a, b)
+            | Self::StoreCell(a, b)
+            | Self::ListAppend(a, b)
+            | Self::ListExtend(a, b)
+            | Self::SetAdd(a, b)
+            | Self::SetUpdate(a, b)
+            | Self::DictUpdate(a, b)
+            | Self::GetItem(a, b)
+            | Self::DelItem(a, b)
+            | Self::SetAttr(a, _, b)
+            | Self::RaiseFrom(a, b)
+            | Self::ExcMatches(a, b)
+            | Self::ExcGroupSplit(a, b)
+            | Self::GenStoreSlot(a, _, b)
+            | Self::GenFinish(a, b)
+            | Self::SubIterSend(a, b)
+            | Self::BufLoadBool(a, b)
+            | Self::BufLoadI64(a, b)
+            | Self::BufLoadF64(a, b)
+            | Self::BufLoadU8(a, b)
+            | Self::ValEqBits(a, b)
+            | Self::FusedDotF64(a, b) => {
+                f(*a);
+                f(*b);
+            }
+
+            Self::DictSet(a, b, c)
+            | Self::SetItem(a, b, c)
+            | Self::MakeSlice(a, b, c)
+            | Self::BufStoreBool(a, b, c)
+            | Self::BufStoreI64(a, b, c)
+            | Self::BufStoreF64(a, b, c)
+            | Self::BufStoreU8(a, b, c)
+            | Self::FusedBufEval { a, b, c, .. }
+            | Self::CallDynEx {
+                callee: a,
+                args_list: b,
+                kwargs_dict: c,
+            } => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+
+            Self::FormatValue { value, spec, .. } => {
+                f(*value);
+                f(*spec);
+            }
+
+            Self::Raise(opt) | Self::AssertFail(opt) => {
+                if let Some(v) = opt {
+                    f(*v);
+                }
+            }
+
+            Self::MakeList(vs)
+            | Self::MakeTuple(vs)
+            | Self::MakeSet(vs)
+            | Self::StrConcat(vs)
+            | Self::CallDirect { args: vs, .. }
+            | Self::CallNative { args: vs, .. }
+            | Self::MakeGenerator { init_args: vs, .. } => {
+                for &v in vs {
+                    f(v);
+                }
+            }
+
+            Self::MakeDict(pairs) => {
+                for &(k, v) in pairs {
+                    f(k);
+                    f(v);
+                }
+            }
+
+            Self::MakeFunc {
+                captures,
+                defaults,
+                kw_defaults,
+                ..
+            } => {
+                for &v in captures {
+                    f(v);
+                }
+                for &v in defaults {
+                    f(v);
+                }
+                for &(_, v) in kw_defaults {
+                    f(v);
+                }
+            }
+
+            Self::CallDyn {
+                callee,
+                args,
+                kw_vals,
+                ..
+            } => {
+                f(*callee);
+                for &v in args {
+                    f(v);
+                }
+                for &v in kw_vals {
+                    f(v);
+                }
+            }
+
+            Self::PrepareClass {
+                bases, keywords, ..
+            } => {
+                for &b in bases {
+                    f(b);
+                }
+                for &(_, kv) in keywords {
+                    f(kv);
+                }
+            }
+
+            Self::MakeClass {
+                bases,
+                dict,
+                keywords,
+                ..
+            } => {
+                for &b in bases {
+                    f(b);
+                }
+                f(*dict);
+                for &(_, kv) in keywords {
+                    f(kv);
+                }
+            }
+        }
+    }
+}

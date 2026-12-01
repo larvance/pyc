@@ -941,9 +941,30 @@ fn compile_ir_function<M: Module>(
         .map(|(idx, &bid)| (bid, idx))
         .collect();
     let (live_in, safe_drain_after) = if uses_dyn {
-        compute_dyn_liveness(ir_fn, &rpo, &val_types)
+        pyc_ir::compute_dyn_liveness(ir_fn, &rpo, &val_types)
     } else {
         (FxHashMap::default(), FxHashMap::default())
+    };
+    let backedge_may_alloc = if uses_dyn {
+        let block_may_alloc: Vec<bool> = ir_fn
+            .blocks
+            .iter()
+            .map(|bb| {
+                bb.insts.iter().any(|i| {
+                    op_can_observe_line(&i.op, &nonzero_floats)
+                        || matches!(
+                            i.op,
+                            IrOp::BoxInt(_)
+                                | IrOp::CheckedIntAdd(_, _)
+                                | IrOp::CheckedIntSub(_, _)
+                                | IrOp::CheckedIntMul(_, _)
+                        )
+                })
+            })
+            .collect();
+        pyc_ir::compute_backedge_loop_may_alloc(ir_fn, &rpo, &block_may_alloc)
+    } else {
+        FxHashSet::default()
     };
 
     // Compute value use counts to safely fuse single-use `CheckedInt* -> SumAddDyn` and `CallDirect -> Box*`.
@@ -1251,22 +1272,17 @@ fn compile_ir_function<M: Module>(
 
         match &bb.terminator {
             Terminator::Jump(target, args) => {
-                let bb_may_alloc = bb.insts.iter().any(|i| {
-                    op_can_observe_line(&i.op, &nonzero_floats)
-                        || matches!(
-                            i.op,
-                            IrOp::BoxInt(_)
-                                | IrOp::CheckedIntAdd(_, _)
-                                | IrOp::CheckedIntSub(_, _)
-                                | IrOp::CheckedIntMul(_, _)
-                        )
-                });
                 let edge_carries_dyn = args
                     .iter()
                     .any(|&a| val_types.get(&a) == Some(&IrType::Dyn));
+                let target_has_dyn_param = ir_fn
+                    .blocks
+                    .get(target.index())
+                    .is_some_and(|tb| tb.params.iter().any(|&(_, t)| t == IrType::Dyn));
                 if uses_dyn
-                    && bb_may_alloc
+                    && backedge_may_alloc.contains(&(bid, *target))
                     && !edge_carries_dyn
+                    && !target_has_dyn_param
                     && rpo_pos.get(target).is_some_and(|&tp| tp <= rpo_idx)
                     && live_in.get(target).is_some_and(FxHashSet::is_empty)
                 {
@@ -2249,6 +2265,18 @@ fn emit_inst<M: Module>(
             let val = get(*v, builder);
             if ir_fn.locals[loc.index()].ty == IrType::Dyn {
                 let old = builder.use_var(local_vars[loc.index()]);
+                let tag_mask = builder.ins().iconst(types::I64, -281_474_976_710_656_i64);
+                let tag_obj = builder.ins().iconst(types::I64, -1_407_374_883_553_280_i64);
+                let old_m = builder.ins().band(old, tag_mask);
+                let old_is_obj = builder.ins().icmp(IntCC::Equal, old_m, tag_obj);
+                let new_m = builder.ins().band(val, tag_mask);
+                let new_is_obj = builder.ins().icmp(IntCC::Equal, new_m, tag_obj);
+                let need_rc = builder.ins().bor(old_is_obj, new_is_obj);
+                let slow_bb = builder.create_block();
+                let done_bb = builder.create_block();
+                builder.ins().brif(need_rc, slow_bb, &[], done_bb, &[]);
+                builder.switch_to_block(slow_bb);
+                builder.seal_block(slow_bb);
                 call_rt(
                     rt.store_local_rc,
                     &[old, val],
@@ -2256,6 +2284,9 @@ fn emit_inst<M: Module>(
                     func_refs,
                     builder,
                 );
+                builder.ins().jump(done_bb, &[]);
+                builder.switch_to_block(done_bb);
+                builder.seal_block(done_bb);
             }
             builder.def_var(local_vars[loc.index()], val);
             builder
@@ -3630,171 +3661,6 @@ fn encode_cmp(k: CmpKind) -> u8 {
         CmpKind::In => CMP_IN,
         CmpKind::NotIn => CMP_NOTIN,
     }
-}
-
-/// Computes exact backward liveness of `IrType::Dyn` SSA values across `ir_fn`.
-/// Returns `(live_in_by_block, safe_drain_after_inst_by_block)` where `safe_drain_after[bb][i]`
-/// is `true` iff zero `Dyn` SSA register values are live immediately after instruction `i`.
-fn compute_dyn_liveness(
-    ir_fn: &IrFunction,
-    rpo: &[BlockId],
-    val_types: &FxHashMap<ValueId, IrType>,
-) -> (
-    FxHashMap<BlockId, FxHashSet<ValueId>>,
-    FxHashMap<BlockId, Vec<bool>>,
-) {
-    // Identify `Dyn` SSA values that CANNOT be freed by `pyc_rt_drain_temps`:
-    // 1. Immediate / immortal constants (`ConstNone`, `BoxBool`, `BoxFloat`, `ConstStr`, etc.).
-    // 2. Values stored into a single-store `Dyn` local in the exact same block as their
-    //    definition (with no intervening `StoreLocal`/`StoreGlobal`), which pins them with `+1`
-    //    refcount for the remainder of the function!
-    let mut store_counts = vec![0usize; ir_fn.locals.len()];
-    let mut def_block: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
-    let mut pinned_dyn: FxHashSet<ValueId> = FxHashSet::default();
-
-    for &bid in rpo {
-        let bb = &ir_fn.blocks[bid.index()];
-        for (idx, inst) in bb.insts.iter().enumerate() {
-            def_block.insert(inst.result, (bid, idx));
-            match inst.op {
-                IrOp::ConstNone | IrOp::BoxBool(_) | IrOp::BoxFloat(_) => {
-                    pinned_dyn.insert(inst.result);
-                }
-                IrOp::StoreLocal(loc, _) if loc.index() < store_counts.len() => {
-                    store_counts[loc.index()] += 1;
-                }
-                _ => {}
-            }
-        }
-    }
-    for &bid in rpo {
-        let bb = &ir_fn.blocks[bid.index()];
-        for (idx, inst) in bb.insts.iter().enumerate() {
-            if let IrOp::StoreLocal(loc, val) = inst.op
-                && loc.index() < ir_fn.locals.len()
-                && ir_fn.locals[loc.index()].ty == IrType::Dyn
-                && store_counts[loc.index()] == 1
-                && let Some(&(db, di)) = def_block.get(&val)
-                && db == bid
-                && di < idx
-                && !bb.insts[di + 1..idx].iter().any(|mid| {
-                    matches!(
-                        mid.op,
-                        IrOp::StoreLocal(_, _) | IrOp::StoreGlobal(_, _) | IrOp::DelGlobal(_)
-                    )
-                })
-            {
-                // Note: if `val` is used ONLY at or after `idx` (always true for mem2reg
-                // ForwardLoads locals since the store precedes every promoted LoadLocal),
-                // `val` is pinned by `local_slots[loc]` at every subsequent drain point!
-                let used_before_store = bb.insts[di + 1..idx].iter().any(|mid| {
-                    let mut hit = false;
-                    for_each_op_val(&mid.op, |u| {
-                        if u == val {
-                            hit = true;
-                        }
-                    });
-                    hit
-                });
-                if !used_before_store {
-                    pinned_dyn.insert(val);
-                }
-            }
-        }
-    }
-
-    let is_dyn =
-        |v: ValueId| val_types.get(&v).copied() == Some(IrType::Dyn) && !pinned_dyn.contains(&v);
-
-    let mut block_uses: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
-    let mut block_defs: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
-
-    for &bid in rpo {
-        let bb = &ir_fn.blocks[bid.index()];
-        let mut uses = FxHashSet::default();
-        let mut defs = FxHashSet::default();
-        for &(pv, pty) in &bb.params {
-            if pty == IrType::Dyn {
-                defs.insert(pv);
-            }
-        }
-        for inst in &bb.insts {
-            for_each_op_val(&inst.op, |u| {
-                if is_dyn(u) && !defs.contains(&u) {
-                    uses.insert(u);
-                }
-            });
-            if inst.ty == IrType::Dyn {
-                defs.insert(inst.result);
-            }
-        }
-        bb.terminator.for_each_use(|u| {
-            if is_dyn(u) && !defs.contains(&u) {
-                uses.insert(u);
-            }
-        });
-        block_uses.insert(bid, uses);
-        block_defs.insert(bid, defs);
-    }
-
-    let mut live_in: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
-    let mut live_out: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
-    for &bid in rpo {
-        live_in.insert(bid, FxHashSet::default());
-        live_out.insert(bid, FxHashSet::default());
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &bid in rpo.iter().rev() {
-            let bb = &ir_fn.blocks[bid.index()];
-            let mut out = FxHashSet::default();
-            bb.terminator.for_each_succ(|t| {
-                if let Some(s) = live_in.get(&t) {
-                    out.extend(s.iter().copied());
-                }
-            });
-
-            let defs = &block_defs[&bid];
-            let mut new_in = block_uses[&bid].clone();
-            for &v in &out {
-                if !defs.contains(&v) {
-                    new_in.insert(v);
-                }
-            }
-
-            if new_in != live_in[&bid] || out != live_out[&bid] {
-                live_in.insert(bid, new_in);
-                live_out.insert(bid, out);
-                changed = true;
-            }
-        }
-    }
-
-    let mut safe_drain: FxHashMap<BlockId, Vec<bool>> = FxHashMap::default();
-    for &bid in rpo {
-        let bb = &ir_fn.blocks[bid.index()];
-        let mut live = live_out[&bid].clone();
-        bb.terminator.for_each_use(|u| {
-            if is_dyn(u) {
-                live.insert(u);
-            }
-        });
-        let mut flags = vec![false; bb.insts.len()];
-        for (idx, inst) in bb.insts.iter().enumerate().rev() {
-            flags[idx] = live.is_empty();
-            live.remove(&inst.result);
-            for_each_op_val(&inst.op, |u| {
-                if is_dyn(u) {
-                    live.insert(u);
-                }
-            });
-        }
-        safe_drain.insert(bid, flags);
-    }
-
-    (live_in, safe_drain)
 }
 
 fn for_each_op_val(op: &IrOp, mut f: impl FnMut(ValueId)) {

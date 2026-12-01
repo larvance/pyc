@@ -465,6 +465,29 @@ impl PyList {
         }
     }
 
+    /// Zero-index-buffer contiguous `step == 1` slice copy (`a[lo:hi]`) preserving homogeneous
+    /// storage via direct `memcpy` (`to_vec()`).
+    pub fn slice_contiguous(&self, start: usize, stop: usize) -> Self {
+        if start >= stop {
+            return Self::new();
+        }
+        match &self.storage {
+            ListStorage::Empty => Self::new(),
+            ListStorage::Bool(v) => Self {
+                storage: ListStorage::Bool(v[start..stop].to_vec()),
+            },
+            ListStorage::Int64(v) => Self {
+                storage: ListStorage::Int64(v[start..stop].to_vec()),
+            },
+            ListStorage::Float64(v) => Self {
+                storage: ListStorage::Float64(v[start..stop].to_vec()),
+            },
+            ListStorage::Dyn(v) => Self {
+                storage: ListStorage::Dyn(v[start..stop].to_vec()),
+            },
+        }
+    }
+
     /// Returns a direct raw mutable pointer + element count when backing storage matches `kind`.
     pub fn pin_raw(&mut self, kind: u8) -> Option<(usize, usize)> {
         match (&mut self.storage, kind) {

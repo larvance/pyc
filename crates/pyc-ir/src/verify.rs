@@ -1155,3 +1155,252 @@ pub fn compute_nonzero_floats(func: &IrFunction) -> FxHashSet<ValueId> {
 
     nonzero
 }
+
+/// Computes `Dyn` SSA value liveness and safe per-instruction temporary-drain positions.
+///
+/// Returns `(live_in_by_block, safe_drain_after_inst_by_block)` where `safe_drain_after[bb][i]`
+/// is `true` iff no unpinned `Dyn` SSA register is live immediately after instruction `i` of `bb`.
+/// Values stored into single-store non-cell `Dyn` locals (either in the defining block or in its
+/// unique normal successor across a `CheckExc` guard, dominating every other use) are recognized
+/// as `pinned_dyn` because the local slot owns a `+1` reference count until `frame_exit`.
+pub fn compute_dyn_liveness(
+    ir_fn: &IrFunction,
+    rpo: &[BlockId],
+    val_types: &FxHashMap<ValueId, IrType>,
+) -> (
+    FxHashMap<BlockId, FxHashSet<ValueId>>,
+    FxHashMap<BlockId, Vec<bool>>,
+) {
+    let dom = VerifyDom::build(ir_fn);
+
+    let mut store_counts = vec![0usize; ir_fn.locals.len()];
+    let mut def_block: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
+    let mut pinned_dyn: FxHashSet<ValueId> = FxHashSet::default();
+    let mut val_uses: FxHashMap<ValueId, Vec<(BlockId, usize)>> = FxHashMap::default();
+
+    for &bid in rpo {
+        let bb = &ir_fn.blocks[bid.index()];
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            def_block.insert(inst.result, (bid, idx));
+            match inst.op {
+                IrOp::ConstNone | IrOp::BoxBool(_) | IrOp::BoxFloat(_) | IrOp::Param(_) => {
+                    pinned_dyn.insert(inst.result);
+                }
+                IrOp::StoreLocal(loc, _) if loc.index() < store_counts.len() => {
+                    store_counts[loc.index()] += 1;
+                }
+                _ => {}
+            }
+            inst.op.for_each_use(|u| {
+                val_uses.entry(u).or_default().push((bid, idx));
+            });
+        }
+        let term_pos = bb.insts.len();
+        bb.terminator.for_each_use(|u| {
+            val_uses.entry(u).or_default().push((bid, term_pos));
+        });
+    }
+
+    let is_drain_barrier = |op: &IrOp| {
+        matches!(
+            op,
+            IrOp::StoreLocal(_, _) | IrOp::StoreGlobal(_, _) | IrOp::DelGlobal(_)
+        )
+    };
+
+    for &bid in rpo {
+        let bb = &ir_fn.blocks[bid.index()];
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if let IrOp::StoreLocal(loc, val) = inst.op
+                && loc.index() < ir_fn.locals.len()
+                && !ir_fn.locals[loc.index()].is_cell
+                && ir_fn.locals[loc.index()].ty == IrType::Dyn
+                && store_counts[loc.index()] == 1
+                && let Some(&(db, di)) = def_block.get(&val)
+            {
+                let safe_path = if db == bid {
+                    di < idx
+                        && !bb.insts[di + 1..idx]
+                            .iter()
+                            .any(|mid| is_drain_barrier(&mid.op))
+                } else {
+                    // Single-predecessor normal successor (e.g. `val = call(); CheckExc; br exc, bid; bid: StoreLocal(loc, val)`).
+                    dom.preds.get(bid.index()).is_some_and(|ps| ps == &[db])
+                        && !ir_fn.blocks[db.index()].insts[di + 1..]
+                            .iter()
+                            .any(|mid| is_drain_barrier(&mid.op))
+                        && !bb.insts[..idx].iter().any(|mid| is_drain_barrier(&mid.op))
+                };
+                if safe_path {
+                    let all_uses_dominated = val_uses.get(&val).is_none_or(|uses| {
+                        uses.iter().all(|&(ub, ui)| {
+                            if ub == bid {
+                                ui >= idx
+                            } else {
+                                dom.dominates(bid, ub)
+                            }
+                        })
+                    });
+                    if all_uses_dominated {
+                        pinned_dyn.insert(val);
+                    }
+                }
+            }
+        }
+    }
+
+    let is_dyn =
+        |v: ValueId| val_types.get(&v).copied() == Some(IrType::Dyn) && !pinned_dyn.contains(&v);
+
+    let mut block_uses: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
+    let mut block_defs: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
+
+    for &bid in rpo {
+        let bb = &ir_fn.blocks[bid.index()];
+        let mut uses = FxHashSet::default();
+        let mut defs = FxHashSet::default();
+        for &(pv, pty) in &bb.params {
+            if pty == IrType::Dyn {
+                defs.insert(pv);
+            }
+        }
+        for inst in &bb.insts {
+            inst.op.for_each_use(|u| {
+                if is_dyn(u) && !defs.contains(&u) {
+                    uses.insert(u);
+                }
+            });
+            if inst.ty == IrType::Dyn {
+                defs.insert(inst.result);
+            }
+        }
+        bb.terminator.for_each_use(|u| {
+            if is_dyn(u) && !defs.contains(&u) {
+                uses.insert(u);
+            }
+        });
+        block_uses.insert(bid, uses);
+        block_defs.insert(bid, defs);
+    }
+
+    let mut live_in: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
+    let mut live_out: FxHashMap<BlockId, FxHashSet<ValueId>> = FxHashMap::default();
+    for &bid in rpo {
+        live_in.insert(bid, FxHashSet::default());
+        live_out.insert(bid, FxHashSet::default());
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bid in rpo.iter().rev() {
+            let bb = &ir_fn.blocks[bid.index()];
+            let mut out = FxHashSet::default();
+            bb.terminator.for_each_succ(|t| {
+                if let Some(s) = live_in.get(&t) {
+                    out.extend(s.iter().copied());
+                }
+            });
+
+            let defs = &block_defs[&bid];
+            let mut new_in = block_uses[&bid].clone();
+            for &v in &out {
+                if !defs.contains(&v) {
+                    new_in.insert(v);
+                }
+            }
+
+            if new_in != live_in[&bid] || out != live_out[&bid] {
+                live_in.insert(bid, new_in);
+                live_out.insert(bid, out);
+                changed = true;
+            }
+        }
+    }
+
+    let mut safe_drain: FxHashMap<BlockId, Vec<bool>> = FxHashMap::default();
+    for &bid in rpo {
+        let bb = &ir_fn.blocks[bid.index()];
+        let mut live = live_out[&bid].clone();
+        bb.terminator.for_each_use(|u| {
+            if is_dyn(u) {
+                live.insert(u);
+            }
+        });
+        let mut flags = vec![false; bb.insts.len()];
+        for (i, inst) in bb.insts.iter().enumerate().rev() {
+            flags[i] = live.is_empty();
+            live.remove(&inst.result);
+            inst.op.for_each_use(|u| {
+                if is_dyn(u) {
+                    live.insert(u);
+                }
+            });
+        }
+        safe_drain.insert(bid, flags);
+    }
+
+    (live_in, safe_drain)
+}
+
+/// Returns the set of `(backedge_bb, header_bb)` unconditional jump back-edges whose natural loop
+/// body contains at least one block marked `true` in `block_may_alloc`.
+///
+/// This ensures loop-closing increment blocks (which themselves only execute `i += 1`) still drain
+/// temporary objects allocated earlier in the same loop iteration (such as inside `if`/`else`
+/// branches or loop body blocks), while keeping pure non-allocating numeric loops zero-FFI.
+pub fn compute_backedge_loop_may_alloc(
+    ir_fn: &IrFunction,
+    rpo: &[BlockId],
+    block_may_alloc: &[bool],
+) -> FxHashSet<(BlockId, BlockId)> {
+    let n = ir_fn.blocks.len();
+    let mut rpo_pos: FxHashMap<BlockId, usize> = FxHashMap::default();
+    for (idx, &bid) in rpo.iter().enumerate() {
+        rpo_pos.insert(bid, idx);
+    }
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for &bid in rpo {
+        ir_fn.blocks[bid.index()].terminator.for_each_succ(|s| {
+            if rpo_pos.contains_key(&s) && s.index() < n {
+                preds[s.index()].push(bid);
+            }
+        });
+    }
+
+    let mut result: FxHashSet<(BlockId, BlockId)> = FxHashSet::default();
+    for (rpo_idx, &bid) in rpo.iter().enumerate() {
+        if let Terminator::Jump(target, _) = ir_fn.blocks[bid.index()].terminator
+            && rpo_pos.get(&target).is_some_and(|&tp| tp <= rpo_idx)
+        {
+            let mut visited: FxHashSet<BlockId> = FxHashSet::default();
+            visited.insert(target);
+            let mut may_alloc = block_may_alloc
+                .get(target.index())
+                .copied()
+                .unwrap_or(false);
+            let mut worklist = Vec::new();
+            if visited.insert(bid) {
+                if block_may_alloc.get(bid.index()).copied().unwrap_or(false) {
+                    may_alloc = true;
+                }
+                worklist.push(bid);
+            }
+            while !may_alloc && let Some(u) = worklist.pop() {
+                for &p in &preds[u.index()] {
+                    if visited.insert(p) {
+                        if block_may_alloc.get(p.index()).copied().unwrap_or(false) {
+                            may_alloc = true;
+                            break;
+                        }
+                        worklist.push(p);
+                    }
+                }
+            }
+            if may_alloc {
+                result.insert((bid, target));
+            }
+        }
+    }
+    result
+}

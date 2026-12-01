@@ -387,12 +387,12 @@ static SHARD_DIR: [OnceLock<Arc<SlabShard>>; MAX_SHARDS] = [const { OnceLock::ne
 static GLOBAL_ALLOC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const SEQ_BLOCK: u64 = 1024;
-const ALLOC_BATCH: u32 = 64;
+const ALLOC_BATCH: i32 = 64;
 
 thread_local! {
     static SEQ_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEQ_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static LOCAL_TRACKED_ALLOCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LOCAL_TRACKED_NET: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     /// Number of per-object / runtime locks currently held by this thread (safepoint parking is
     /// only legal at depth zero so a parked thread never blocks the stop-the-world collector).
     static LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -413,17 +413,33 @@ fn next_alloc_seq() -> u64 {
     base
 }
 
-/// Counts one GC-tracked allocation, flushing to the shared trigger counter in batches.
+/// Counts one GC-tracked allocation, flushing net surviving count in batches (CPython semantics).
 #[inline]
 fn note_tracked_alloc() {
-    let n = LOCAL_TRACKED_ALLOCS.with(|c| {
+    let n = LOCAL_TRACKED_NET.with(|c| {
         let v = c.get() + 1;
         c.set(v);
         v
     });
     if n >= ALLOC_BATCH {
-        LOCAL_TRACKED_ALLOCS.with(|c| c.set(0));
-        GLOBAL_ALLOCS_SINCE_GC.fetch_add(u64::from(ALLOC_BATCH), Ordering::Relaxed);
+        LOCAL_TRACKED_NET.with(|c| c.set(0));
+        GLOBAL_ALLOCS_SINCE_GC.fetch_add(ALLOC_BATCH as u64, Ordering::Relaxed);
+    }
+}
+
+/// Accounts for one GC-tracked container freed deterministically by reference counting.
+#[inline]
+fn note_tracked_dealloc() {
+    let n = LOCAL_TRACKED_NET.with(|c| {
+        let v = c.get() - 1;
+        c.set(v);
+        v
+    });
+    if n <= -ALLOC_BATCH {
+        LOCAL_TRACKED_NET.with(|c| c.set(0));
+        let _ = GLOBAL_ALLOCS_SINCE_GC.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(ALLOC_BATCH as u64))
+        });
     }
 }
 
@@ -679,6 +695,9 @@ pub fn dec_ref_ids_collect_finalizers(
         let Some(reclaimed) = shard.take_slot_for_reclaim(id.slot(), id.shard() == my_shard) else {
             continue;
         };
+        if reclaimed.header.gc_tracked {
+            note_tracked_dealloc();
+        }
 
         // Clear all registered weakrefs pointing to this reclaimed object.
         let weakrefs = std::mem::take(&mut *lock_mutex(&reclaimed.header.weakrefs));

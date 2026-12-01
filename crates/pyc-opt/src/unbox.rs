@@ -143,28 +143,58 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
     // (a) user loop-target locals (`for i in range(n):`) whose stores come from bounded range counters/consts,
     // (b) monotonic small-step counters (`count = 0; count = count + 1`, `p = 2; p = p + 1`) whose
     //     increments cannot overflow `i64` in any realistic execution,
-    // (c) `__fast_*` / `__pin_int_*` locals guarded by `loop_opt` preheaders.
+    // (c) `__fast_*` / `__pin_int_*` locals guarded by `loop_opt` preheaders,
+    // (d) locals whose EVERY store is already a guaranteed 64-bit integer (`BufLoadI64`, `BufLoadU8`,
+    //     `SeqLen`, `LoadLocal(i64)`, SCEV-proven `IntAdd`/`IntSub`, or fixed-point copies thereof).
     let mut small_const_vals: FxHashMap<ValueId, i64> = FxHashMap::default();
     let mut load_local_of: FxHashMap<ValueId, u32> = FxHashMap::default();
     let mut safe_i64_vals: FxHashSet<ValueId> = FxHashSet::default();
+    let mut bounded_init_vals: FxHashSet<ValueId> = FxHashSet::default();
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst.op {
                 IrOp::ConstInt(k) => {
                     safe_i64_vals.insert(inst.result);
                     small_const_vals.insert(inst.result, k);
+                    if k.unsigned_abs() <= 1_000_000_000_000 {
+                        bounded_init_vals.insert(inst.result);
+                    }
                 }
                 IrOp::LoadLocal(l) => {
                     load_local_of.insert(inst.result, l.0);
-                    if func.locals.get(l.index()).is_some_and(|d| {
-                        is_bounded_range_local(&d.name) || d.name.starts_with("__pin_int_")
-                    }) {
-                        safe_i64_vals.insert(inst.result);
+                    if let Some(d) = func.locals.get(l.index()) {
+                        if is_bounded_range_local(&d.name) || d.name.starts_with("__pin_int_") {
+                            safe_i64_vals.insert(inst.result);
+                            bounded_init_vals.insert(inst.result);
+                        } else if d.ty == IrType::Int64 {
+                            safe_i64_vals.insert(inst.result);
+                        }
                     }
+                }
+                IrOp::BufLoadI64(_, _)
+                | IrOp::BufLoadU8(_, _)
+                | IrOp::SeqLen(_)
+                | IrOp::UnboxInt(_)
+                | IrOp::IntAdd(_, _)
+                | IrOp::IntSub(_, _)
+                | IrOp::IntMul(_, _)
+                | IrOp::IntFloorDiv(_, _)
+                | IrOp::IntMod(_, _)
+                | IrOp::IntNeg(_)
+                | IrOp::IntInvert(_)
+                | IrOp::IntBitAnd(_, _)
+                | IrOp::IntBitOr(_, _)
+                | IrOp::IntBitXor(_, _)
+                | IrOp::IntShl(_, _)
+                | IrOp::IntShr(_, _) => {
+                    safe_i64_vals.insert(inst.result);
                 }
                 IrOp::BoxInt(src) | IrOp::Copy(src) => {
                     if safe_i64_vals.contains(&src) {
                         safe_i64_vals.insert(inst.result);
+                    }
+                    if bounded_init_vals.contains(&src) {
+                        bounded_init_vals.insert(inst.result);
                     }
                     if let Some(&k) = small_const_vals.get(&src) {
                         small_const_vals.insert(inst.result, k);
@@ -184,49 +214,106 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
         }
     }
 
-    let mut loc_store_total: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut loc_store_safe: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut loc_counter_inc_vals: FxHashMap<u32, Vec<ValueId>> = FxHashMap::default();
+    // Collect every stored value per local once, then run a small fixed-point so locals
+    // copied from already-safe i64 locals (e.g. `k = perm[0]; j = k; j -= 1`) promote too.
+    let mut loc_stores: FxHashMap<u32, Vec<ValueId>> = FxHashMap::default();
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let IrOp::StoreLocal(loc, val) = inst.op {
-                *loc_store_total.entry(loc.0).or_insert(0) += 1;
+                loc_stores.entry(loc.0).or_default().push(val);
+            }
+        }
+    }
+
+    let mut safe_i64_locals: FxHashSet<u32> = FxHashSet::default();
+    let mut loc_counter_inc_vals: FxHashMap<u32, Vec<ValueId>> = FxHashMap::default();
+    let mut fp_changed = true;
+    while fp_changed {
+        fp_changed = false;
+        // Propagate newly proven safe locals through LoadLocal -> BoxInt/Copy.
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst.op {
+                    IrOp::LoadLocal(l) if safe_i64_locals.contains(&l.0) => {
+                        if safe_i64_vals.insert(inst.result) {
+                            fp_changed = true;
+                        }
+                    }
+                    IrOp::BoxInt(src) | IrOp::Copy(src)
+                        if safe_i64_vals.contains(&src) && safe_i64_vals.insert(inst.result) =>
+                    {
+                        fp_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (&loc_id, stores) in &loc_stores {
+            if safe_i64_locals.contains(&loc_id) || stores.is_empty() {
+                continue;
+            }
+            let mut all_safe = true;
+            let mut all_non_step_bounded = true;
+            let mut inc_vals: Vec<ValueId> = Vec::new();
+            let is_fast_dyn_acc = func
+                .locals
+                .get(loc_id as usize)
+                .is_some_and(|d| d.name.starts_with("__fast_dyn_acc_"));
+            for &val in stores {
                 if safe_i64_vals.contains(&val) {
-                    *loc_store_safe.entry(loc.0).or_insert(0) += 1;
+                    let is_guarded_inline_init = is_fast_dyn_acc
+                        && matches!(
+                            def_op_map.get(&val),
+                            Some(IrOp::BoxInt(inner))
+                                if matches!(def_op_map.get(inner), Some(IrOp::UnboxInt(_)))
+                        );
+                    if !bounded_init_vals.contains(&val) && !is_guarded_inline_init {
+                        all_non_step_bounded = false;
+                    }
                     continue;
                 }
                 // Check monotonic self-counter: `loc = loc +/- small_const` (|step| <= 1_000_000).
-                if let Some(op) = def_op_map.get(&val) {
-                    let is_self_step = match op {
-                        IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub, a, b)
-                        | IrOp::DynInplaceBinOp(BinOpKind::Add | BinOpKind::Sub, a, b)
-                        | IrOp::IntAdd(a, b)
-                        | IrOp::IntSub(a, b)
-                        | IrOp::CheckedIntAdd(a, b)
-                        | IrOp::CheckedIntSub(a, b) => {
-                            let ab = load_local_of.get(a) == Some(&loc.0)
-                                && small_const_vals
-                                    .get(b)
-                                    .is_some_and(|&k| k.unsigned_abs() <= 1_000_000);
-                            let ba = matches!(
-                                op,
-                                IrOp::DynBinOp(BinOpKind::Add, _, _)
-                                    | IrOp::DynInplaceBinOp(BinOpKind::Add, _, _)
-                                    | IrOp::IntAdd(_, _)
-                                    | IrOp::CheckedIntAdd(_, _)
-                            ) && load_local_of.get(b) == Some(&loc.0)
-                                && small_const_vals
-                                    .get(a)
-                                    .is_some_and(|&k| k.unsigned_abs() <= 1_000_000);
-                            ab || ba
-                        }
-                        _ => false,
-                    };
-                    if is_self_step {
-                        *loc_store_safe.entry(loc.0).or_insert(0) += 1;
-                        loc_counter_inc_vals.entry(loc.0).or_default().push(val);
+                let is_self_step = def_op_map.get(&val).is_some_and(|op| match op {
+                    IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub, a, b)
+                    | IrOp::DynInplaceBinOp(BinOpKind::Add | BinOpKind::Sub, a, b)
+                    | IrOp::IntAdd(a, b)
+                    | IrOp::IntSub(a, b)
+                    | IrOp::CheckedIntAdd(a, b)
+                    | IrOp::CheckedIntSub(a, b) => {
+                        let ab = load_local_of.get(a) == Some(&loc_id)
+                            && small_const_vals
+                                .get(b)
+                                .is_some_and(|&k| k.unsigned_abs() <= 1_000_000);
+                        let ba = matches!(
+                            op,
+                            IrOp::DynBinOp(BinOpKind::Add, _, _)
+                                | IrOp::DynInplaceBinOp(BinOpKind::Add, _, _)
+                                | IrOp::IntAdd(_, _)
+                                | IrOp::CheckedIntAdd(_, _)
+                        ) && load_local_of.get(b) == Some(&loc_id)
+                            && small_const_vals
+                                .get(a)
+                                .is_some_and(|&k| k.unsigned_abs() <= 1_000_000);
+                        ab || ba
                     }
+                    _ => false,
+                });
+                if is_self_step {
+                    inc_vals.push(val);
+                } else {
+                    all_safe = false;
+                    break;
                 }
+            }
+            // Only accept unchecked DynBinOp self-steps when every non-step store is bounded
+            // (small const / range counter), preventing `i64::MIN - 1` wrapping on arbitrary buffer elements.
+            if all_safe && (inc_vals.is_empty() || all_non_step_bounded) {
+                safe_i64_locals.insert(loc_id);
+                if !inc_vals.is_empty() {
+                    loc_counter_inc_vals.insert(loc_id, inc_vals);
+                }
+                fp_changed = true;
             }
         }
     }
@@ -247,8 +334,7 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
             let is_safe_bounded_i64 = is_bounded_range_local(&decl.name)
                 || decl.name.starts_with("__pin_int_")
                 || decl.name.starts_with("__fast_i64_")
-                || (loc_store_total.get(&decl.id.0).copied().unwrap_or(0) > 0
-                    && loc_store_total.get(&decl.id.0) == loc_store_safe.get(&decl.id.0));
+                || safe_i64_locals.contains(&decl.id.0);
             if ty == IrType::Int64 && !allow_raw_i64 && !is_safe_bounded_i64 {
                 continue;
             }
@@ -593,6 +679,92 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
         }
 
         func.blocks[bb_idx].insts = new_insts;
+    }
+
+    sink_single_pred_boxes(func);
+}
+
+/// Sinks pure boxing instructions (`BoxInt`/`BoxFloat`/`BoxBool`) from a dominating block `def_bb`
+/// into a single target block `use_bb` whenever every use of the boxed value lives in `use_bb`
+/// and `use_bb` is reached from `def_bb` along a single-predecessor chain (length <= 4).
+/// This eliminates dead boxing on fast paths whose only boxed consumers are cold fallback blocks.
+fn sink_single_pred_boxes(func: &mut IrFunction) {
+    let n = func.blocks.len();
+    if n < 2 {
+        return;
+    }
+    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+    for bb in &func.blocks {
+        bb.terminator.for_each_succ(|s| {
+            if s.index() < n && !preds[s.index()].contains(&bb.id) {
+                preds[s.index()].push(bb.id);
+            }
+        });
+    }
+
+    // Map each ValueId -> Some(single_use_bb) or None (0 uses or >1 blocks).
+    let mut use_bb_map: FxHashMap<ValueId, Option<BlockId>> = FxHashMap::default();
+    let mut record_use = |v: ValueId, bid: BlockId| {
+        use_bb_map
+            .entry(v)
+            .and_modify(|slot| {
+                if *slot != Some(bid) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(bid));
+    };
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            inst.op.for_each_use(|u| record_use(u, bb.id));
+        }
+        bb.terminator.for_each_use(|u| record_use(u, bb.id));
+    }
+
+    let is_single_pred_descendant = |anc: BlockId, start: BlockId| -> bool {
+        let mut cur = start;
+        for _ in 0..4 {
+            let ps = &preds[cur.index()];
+            if ps.len() != 1 {
+                return false;
+            }
+            let p = ps[0];
+            if p == anc {
+                return true;
+            }
+            if p == start {
+                return false;
+            }
+            cur = p;
+        }
+        false
+    };
+
+    let mut to_prepend: FxHashMap<BlockId, Vec<IrInst>> = FxHashMap::default();
+    for bb_idx in 0..n {
+        let def_bb = func.blocks[bb_idx].id;
+        let old_insts = std::mem::take(&mut func.blocks[bb_idx].insts);
+        let mut kept = Vec::with_capacity(old_insts.len());
+        for inst in old_insts {
+            if matches!(
+                inst.op,
+                IrOp::BoxInt(_) | IrOp::BoxFloat(_) | IrOp::BoxBool(_)
+            ) && let Some(Some(target_bb)) = use_bb_map.get(&inst.result).copied()
+                && target_bb != def_bb
+                && is_single_pred_descendant(def_bb, target_bb)
+            {
+                to_prepend.entry(target_bb).or_default().push(inst);
+            } else {
+                kept.push(inst);
+            }
+        }
+        func.blocks[bb_idx].insts = kept;
+    }
+
+    for (target_bb, mut sunk) in to_prepend {
+        let existing = std::mem::take(&mut func.blocks[target_bb.index()].insts);
+        sunk.extend(existing);
+        func.blocks[target_bb.index()].insts = sunk;
     }
 }
 
