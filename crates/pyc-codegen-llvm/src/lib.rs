@@ -971,9 +971,31 @@ impl ModuleEmitter {
         }
     }
 
+    fn has_deopt_inner(ir_fn: &IrFunction, ir_module: &IrModule) -> bool {
+        !ir_module.fast_i64
+            && ir_fn.is_specialized
+            && ir_fn.is_pure
+            && ir_fn.deopt_fallback.is_some()
+            && !ir_module.uses_tracing
+            && !ir_module.trace_enabled
+            && !ir_module.uses_frame_introspection
+            && ir_fn.frame_layout.is_none()
+    }
+
     fn emit_function(&mut self, ir_fn: &IrFunction, ir_module: &IrModule, func_id_offset: u32) {
         let sym = self.fn_sym(ir_fn.id);
         let ret_ty = llvm_ty(ir_fn.return_type);
+        let use_inner = Self::has_deopt_inner(ir_fn, ir_module);
+        let body_sym = if use_inner {
+            format!("{sym}_inner")
+        } else {
+            sym.clone()
+        };
+        let body_ret_ty = if use_inner {
+            format!("{{ {ret_ty}, i1 }}")
+        } else {
+            ret_ty.to_owned()
+        };
         let params: Vec<String> = ir_fn
             .param_types
             .iter()
@@ -986,18 +1008,18 @@ impl ModuleEmitter {
             ir_fn.name.split('$').next().unwrap_or(&ir_fn.name)
         };
         let decl_line = ir_fn.source_line.max(1);
-        let sp_md = self.alloc_subprogram_md(disp_name, &sym, decl_line);
+        let sp_md = self.alloc_subprogram_md(disp_name, &body_sym, decl_line);
         let _ = writeln!(self.body, "; pyc-fn: {}", ir_fn.name);
         if let Some(sp) = sp_md {
             let _ = writeln!(
                 self.body,
-                "define internal {ret_ty} @{sym}({}) !dbg !{sp} {{\nentry:",
+                "define internal {body_ret_ty} @{body_sym}({}) !dbg !{sp} {{\nentry:",
                 params.join(", ")
             );
         } else {
             let _ = writeln!(
                 self.body,
-                "define internal {ret_ty} @{sym}({}) {{\nentry:",
+                "define internal {body_ret_ty} @{body_sym}({}) {{\nentry:",
                 params.join(", ")
             );
         }
@@ -1039,6 +1061,7 @@ impl ModuleEmitter {
             }
         }
 
+        let nonzero_floats = pyc_ir::compute_nonzero_floats(ir_fn);
         let uses_dyn = ir_fn.return_type == IrType::Dyn
             || ir_fn.param_types.contains(&IrType::Dyn)
             || ir_fn
@@ -1046,7 +1069,44 @@ impl ModuleEmitter {
                 .iter()
                 .enumerate()
                 .any(|(i, l)| used_locals[i] && l.ty == IrType::Dyn)
-            || val_tys.values().any(|&t| t == IrType::Dyn);
+            || rpo.iter().any(|&bid| {
+                let bb = &ir_fn.blocks[bid.index()];
+                bb.params.iter().any(|&(_, t)| t == IrType::Dyn)
+                    || bb.insts.iter().any(|inst| {
+                        let is_pure_self_rec = matches!(
+                            inst.op,
+                            IrOp::CallDirect { func, .. } if func == ir_fn.id && ir_fn.is_pure
+                        );
+                        if is_pure_self_rec {
+                            return false;
+                        }
+                        if let IrOp::CallDirect { func, .. } = inst.op {
+                            let tf = &ir_module.functions[func.index()];
+                            if tf.global_name.is_some()
+                                || (!ir_module.fast_i64
+                                    && tf.is_pure
+                                    && tf.deopt_fallback.is_some())
+                            {
+                                return true;
+                            }
+                        }
+                        inst.ty == IrType::Dyn
+                            && !matches!(
+                                inst.op,
+                                IrOp::SetLine(_)
+                                    | IrOp::ConstNone
+                                    | IrOp::StoreLocal(_, _)
+                                    | IrOp::BufStoreBool(_, _, _)
+                                    | IrOp::BufStoreI64(_, _, _)
+                                    | IrOp::BufStoreF64(_, _, _)
+                                    | IrOp::BufStoreU8(_, _, _)
+                                    | IrOp::PgoInit(_)
+                                    | IrOp::PgoRecordParam { .. }
+                                    | IrOp::PgoRecordBranch { .. }
+                                    | IrOp::PgoRecordCall { .. }
+                            )
+                    })
+            });
         let fn_can_raise = ir_fn.blocks.iter().any(|bb| {
             bb.insts.iter().any(|i| {
                 matches!(
@@ -1062,7 +1122,7 @@ impl ModuleEmitter {
             || ir_module.uses_frame_introspection
             || ir_fn.frame_layout.is_some();
         let live_setlines = if emit_tb && !all_lines_live {
-            compute_live_setlines(ir_fn)
+            compute_live_setlines(ir_fn, &nonzero_floats)
         } else {
             FxHashSet::default()
         };
@@ -1127,6 +1187,20 @@ impl ModuleEmitter {
         let mut need_dead_unreachable = false;
         let mut cur_line = decl_line;
 
+        // Compute value use counts to fuse single-use `CallDirect -> Box*` (preserving exact BigInt fallback!).
+        let mut use_counts: FxHashMap<ValueId, u32> = FxHashMap::default();
+        for &bid in &rpo {
+            let bb = &ir_fn.blocks[bid.index()];
+            for inst in &bb.insts {
+                for_each_op_val_llvm(&inst.op, |u| {
+                    *use_counts.entry(u).or_insert(0) += 1;
+                });
+            }
+            bb.terminator.for_each_use(|u| {
+                *use_counts.entry(u).or_insert(0) += 1;
+            });
+        }
+
         // Pass 1: emit each reachable block's instructions + terminator into its own buffer while
         // recording exact LLVM predecessor exit labels for every incoming `BasicBlock.params` edge!
         let saved_body = std::mem::take(&mut self.body);
@@ -1139,13 +1213,48 @@ impl ModuleEmitter {
             let bb = &ir_fn.blocks[bid.index()];
             self.body.clear();
 
-            for inst in &bb.insts {
+            let mut inst_idx = 0usize;
+            while inst_idx < bb.insts.len() {
+                let inst = &bb.insts[inst_idx];
                 if let IrOp::SetLine(ln) = inst.op
                     && ln > 0
                 {
                     cur_line = ln;
                 }
                 let before = self.body.len();
+                // Fuse single-use `CallDirect` immediately followed by `BoxInt`/`BoxFloat`/`BoxBool`
+                // so a BigInt deopt fallback returns full arbitrary-precision `PyVal` without truncation!
+                if inst_idx + 1 < bb.insts.len()
+                    && use_counts.get(&inst.result).copied().unwrap_or(0) == 1
+                    && let IrOp::CallDirect { func, args } = &inst.op
+                    && let Some(box_ty) = match bb.insts[inst_idx + 1].op {
+                        IrOp::BoxInt(v) if v == inst.result => Some(IrType::Int64),
+                        IrOp::BoxFloat(v) if v == inst.result => Some(IrType::Float64),
+                        IrOp::BoxBool(v) if v == inst.result => Some(IrType::Bool),
+                        _ => None,
+                    }
+                {
+                    let boxed_res = format!("%v{}", bb.insts[inst_idx + 1].result.0);
+                    self.emit_call_direct(
+                        &boxed_res,
+                        *func,
+                        args,
+                        inst.ty,
+                        Some(box_ty),
+                        ir_fn,
+                        ir_module,
+                        need_deopt,
+                        &val_tys,
+                        &mut tmp_counter,
+                    );
+                    if let Some(sp) = sp_md {
+                        let loc = self.dbg_loc_md(sp, cur_line);
+                        self.tag_body_with_dbg(before, loc);
+                    }
+                    inst_idx += 2;
+                    continue;
+                }
+
                 self.emit_inst(
                     inst,
                     ir_fn,
@@ -1155,6 +1264,7 @@ impl ModuleEmitter {
                     emit_tb,
                     all_lines_live,
                     &live_setlines,
+                    &nonzero_floats,
                     &val_tys,
                     &mut tmp_counter,
                 );
@@ -1162,6 +1272,7 @@ impl ModuleEmitter {
                     let loc = self.dbg_loc_md(sp, cur_line);
                     self.tag_body_with_dbg(before, loc);
                 }
+                inst_idx += 1;
             }
 
             // Determine the exact LLVM basic block label active right before the terminator
@@ -1171,11 +1282,10 @@ impl ModuleEmitter {
             match &bb.terminator {
                 Terminator::Jump(target, args) => {
                     let bb_may_alloc = bb.insts.iter().any(|i| {
-                        op_can_observe_line(&i.op)
+                        op_can_observe_line(&i.op, &nonzero_floats)
                             || matches!(
                                 i.op,
                                 IrOp::BoxInt(_)
-                                    | IrOp::BoxFloat(_)
                                     | IrOp::CheckedIntAdd(_, _)
                                     | IrOp::CheckedIntSub(_, _)
                                     | IrOp::CheckedIntMul(_, _)
@@ -1324,7 +1434,16 @@ impl ModuleEmitter {
                         };
                         let _ = writeln!(self.body, "  call void @pyc_rt_frame_exit(i64 {exit_v})");
                     }
-                    let _ = writeln!(self.body, "  ret {ret_ty} {v}");
+                    if use_inner {
+                        let tid = next_tmp(&mut tmp_counter);
+                        let _ = writeln!(
+                            self.body,
+                            "  %ri_{tid} = insertvalue {{ {ret_ty}, i1 }} {{ {ret_ty} undef, i1 false }}, {ret_ty} {v}, 0\n\
+                             \x20 ret {{ {ret_ty}, i1 }} %ri_{tid}"
+                        );
+                    } else {
+                        let _ = writeln!(self.body, "  ret {ret_ty} {v}");
+                    }
                 }
                 Terminator::Unreachable => {
                     self.body.push_str("  unreachable\n");
@@ -1371,7 +1490,9 @@ impl ModuleEmitter {
 
         if need_deopt {
             self.body.push_str("deopt_bb:\n");
-            self.body.push_str("  call void @pyc_rt_signal_deopt()\n");
+            if !use_inner {
+                self.body.push_str("  call void @pyc_rt_signal_deopt()\n");
+            }
             if uses_dyn {
                 for (li, decl) in ir_fn.locals.iter().enumerate() {
                     if used_locals[li] && decl.ty == IrType::Dyn {
@@ -1390,10 +1511,46 @@ impl ModuleEmitter {
                 self.body.push_str("  call void @pyc_rt_tb_pop()\n");
             }
             let dv = default_llvm_val(ir_fn.return_type);
-            let _ = writeln!(self.body, "  ret {ret_ty} {dv}");
+            if use_inner {
+                let _ = writeln!(
+                    self.body,
+                    "  ret {{ {ret_ty}, i1 }} {{ {ret_ty} {dv}, i1 true }}"
+                );
+            } else {
+                let _ = writeln!(self.body, "  ret {ret_ty} {dv}");
+            }
         }
 
         self.body.push_str("}\n\n");
+
+        if use_inner {
+            // Emit thin public wrapper `@{sym}` forwarding to `@{body_sym}` and setting the
+            // runtime deopt flag only on the cold overflow path!
+            let call_args: Vec<String> = ir_fn
+                .param_types
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| format!("{} %arg_{i}", llvm_ty(t)))
+                .collect();
+            let dv = default_llvm_val(ir_fn.return_type);
+            let _ = writeln!(
+                self.body,
+                "define internal {ret_ty} @{sym}({}) {{\n\
+                 entry:\n\
+                 \x20 %wr_r = call {{ {ret_ty}, i1 }} @{body_sym}({})\n\
+                 \x20 %wr_v = extractvalue {{ {ret_ty}, i1 }} %wr_r, 0\n\
+                 \x20 %wr_o = extractvalue {{ {ret_ty}, i1 }} %wr_r, 1\n\
+                 \x20 br i1 %wr_o, label %wr_deopt, label %wr_ok\n\
+                 wr_ok:\n\
+                 \x20 ret {ret_ty} %wr_v\n\
+                 wr_deopt:\n\
+                 \x20 call void @pyc_rt_signal_deopt()\n\
+                 \x20 ret {ret_ty} {dv}\n\
+                 }}\n",
+                params.join(", "),
+                call_args.join(", ")
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1407,6 +1564,7 @@ impl ModuleEmitter {
         emit_tb: bool,
         all_lines_live: bool,
         live_setlines: &FxHashSet<ValueId>,
+        nonzero_floats: &FxHashSet<ValueId>,
         val_tys: &FxHashMap<ValueId, IrType>,
         tmp: &mut u32,
     ) {
@@ -1723,10 +1881,24 @@ impl ModuleEmitter {
             }
             IrOp::FloatDiv(a, b) => {
                 let (x, y) = (get(*a, IrType::Float64), get(*b, IrType::Float64));
-                let _ = writeln!(
-                    self.body,
-                    "  {r} = call double @pyc_rt_float_div(double {x}, double {y})"
-                );
+                if nonzero_floats.contains(b) {
+                    let _ = writeln!(self.body, "  {r} = fdiv double {x}, {y}");
+                } else {
+                    let id = next_tmp(tmp);
+                    let _ = writeln!(
+                        self.body,
+                        "  %fdz_{id} = fcmp oeq double {y}, 0x0000000000000000\n\
+                         \x20 br i1 %fdz_{id}, label %fd_err_{id}, label %fd_ok_{id}\n\
+                         fd_ok_{id}:\n\
+                         \x20 %fdv_{id} = fdiv double {x}, {y}\n\
+                         \x20 br label %fd_done_{id}\n\
+                         fd_err_{id}:\n\
+                         \x20 %fde_{id} = call double @pyc_rt_float_div(double {x}, double {y})\n\
+                         \x20 br label %fd_done_{id}\n\
+                         fd_done_{id}:\n\
+                         \x20 {r} = phi double [ %fdv_{id}, %fd_ok_{id} ], [ %fde_{id}, %fd_err_{id} ]"
+                    );
+                }
             }
             IrOp::FloatNeg(a) => {
                 let x = get(*a, IrType::Float64);
@@ -1936,7 +2108,7 @@ impl ModuleEmitter {
             // --- Calls ---
             IrOp::CallDirect { func, args } => {
                 self.emit_call_direct(
-                    &r, *func, args, inst.ty, ir_module, need_deopt, val_tys, tmp,
+                    &r, *func, args, inst.ty, None, ir_fn, ir_module, need_deopt, val_tys, tmp,
                 );
             }
             IrOp::CallDyn {
@@ -2968,6 +3140,8 @@ impl ModuleEmitter {
         target: FuncId,
         args: &[ValueId],
         result_ty: IrType,
+        fused_box: Option<IrType>,
+        cur_fn: &IrFunction,
         ir_module: &IrModule,
         caller_has_deopt: bool,
         val_tys: &FxHashMap<ValueId, IrType>,
@@ -2976,6 +3150,12 @@ impl ModuleEmitter {
         let callee = &ir_module.functions[target.index()];
         let sym = self.fn_sym(target);
         let ret_ty = llvm_ty(callee.return_type);
+        let out_ir_ty = if fused_box.is_some() {
+            IrType::Dyn
+        } else {
+            result_ty
+        };
+        let out_llvm_ty = llvm_ty(out_ir_ty);
         let mut typed_args = Vec::with_capacity(args.len());
         for (i, &a) in args.iter().enumerate() {
             let pty = callee.param_types.get(i).copied().unwrap_or(IrType::Dyn);
@@ -2983,23 +3163,73 @@ impl ModuleEmitter {
             typed_args.push(format!("{} {av}", llvm_ty(pty)));
         }
 
-        // Check if this direct call needs a PEP 509 global-epoch guard OR overflow deopt check!
-        let needs_epoch_guard = callee.global_name.is_some();
+        // Phase 27: Pure self-recursive calls (`fib$i64` calling `fib$i64`) skip redundant
+        // `pyc_rt_global_fn_epoch()` because pure functions cannot mutate globals!
+        let is_pure_self_rec = target == cur_fn.id && cur_fn.is_pure;
+        let needs_epoch_guard = callee.global_name.is_some() && !is_pure_self_rec;
+        let callee_has_inner = Self::has_deopt_inner(callee, ir_module);
         let callee_can_deopt = !ir_module.fast_i64
             && callee.is_specialized
             && callee.is_pure
             && callee.deopt_fallback.is_some();
 
-        if !needs_epoch_guard && !callee_can_deopt {
+        let id = next_tmp(tmp);
+
+        // Fast path: direct pure self-recursive call inside `$inner` — ZERO FFI calls!
+        if callee_has_inner && is_pure_self_rec && caller_has_deopt && fused_box.is_none() {
             let _ = writeln!(
                 self.body,
-                "  {res_name} = call {ret_ty} @{sym}({})",
+                "  %sr_{id} = call {{ {ret_ty}, i1 }} @{sym}_inner({})\n\
+                 \x20 {res_name} = extractvalue {{ {ret_ty}, i1 }} %sr_{id}, 0\n\
+                 \x20 %sr_ov_{id} = extractvalue {{ {ret_ty}, i1 }} %sr_{id}, 1\n\
+                 \x20 br i1 %sr_ov_{id}, label %deopt_bb, label %sr_ok_{id}\n\
+                 sr_ok_{id}:",
                 typed_args.join(", ")
             );
             return;
         }
 
-        let id = next_tmp(tmp);
+        if !needs_epoch_guard && !callee_can_deopt {
+            if let Some(bty) = fused_box {
+                let _ = writeln!(
+                    self.body,
+                    "  %cd_raw_{id} = call {ret_ty} @{sym}({})",
+                    typed_args.join(", ")
+                );
+                let bv = self.emit_box_for_slow(bty, &format!("%cd_raw_{id}"), tmp);
+                let _ = writeln!(self.body, "  {res_name} = add i64 {bv}, 0");
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "  {res_name} = call {ret_ty} @{sym}({})",
+                    typed_args.join(", ")
+                );
+            }
+            return;
+        }
+
+        let emit_fast_inner_or_call =
+            |this: &mut Self, id: u32, tmp: &mut u32| -> (String, Option<String>) {
+                let _ = tmp;
+                if callee_has_inner {
+                    let _ = writeln!(
+                        this.body,
+                        "  %cd_ir_{id} = call {{ {ret_ty}, i1 }} @{sym}_inner({})\n\
+                         \x20 %cd_fv_{id} = extractvalue {{ {ret_ty}, i1 }} %cd_ir_{id}, 0\n\
+                         \x20 %cd_ov_{id} = extractvalue {{ {ret_ty}, i1 }} %cd_ir_{id}, 1",
+                        typed_args.join(", ")
+                    );
+                    (format!("%cd_fv_{id}"), Some(format!("%cd_ov_{id}")))
+                } else {
+                    let _ = writeln!(
+                        this.body,
+                        "  %cd_fv_{id} = call {ret_ty} @{sym}({})",
+                        typed_args.join(", ")
+                    );
+                    (format!("%cd_fv_{id}"), None)
+                }
+            };
+
         if needs_epoch_guard && let Some(ref gname) = callee.global_name {
             let (gp, gl) = self.intern_bytes(gname.as_bytes());
             let _ = writeln!(
@@ -3009,18 +3239,16 @@ impl ModuleEmitter {
                  \x20 br i1 %ep_ok_{id}, label %cd_fast_{id}, label %cd_slow_{id}\n\
                  cd_fast_{id}:"
             );
-            let _ = writeln!(
-                self.body,
-                "  %cd_fv_{id} = call {ret_ty} @{sym}({})",
-                typed_args.join(", ")
-            );
+            let (fast_raw, ov_flag) = emit_fast_inner_or_call(self, id, tmp);
             if callee_can_deopt {
                 let fast_pred = self.emit_deopt_check(
-                    &format!("%cd_fv_{id}"),
+                    &fast_raw,
+                    ov_flag.as_deref(),
                     &format!("%cd_f_ok_{id}"),
                     callee,
                     args,
                     result_ty,
+                    fused_box,
                     caller_has_deopt,
                     val_tys,
                     tmp,
@@ -3038,15 +3266,23 @@ impl ModuleEmitter {
                     "  %cd_gfn_{id} = call i64 @pyc_rt_load_global(ptr {gp}, i64 {gl})\n\
                      \x20 %cd_sr_{id} = call i64 @pyc_rt_call_dyn(i64 %cd_gfn_{id}, ptr {ap}, i32 {al})"
                 );
-                let slow_unboxed =
-                    self.emit_unbox_for_slow(result_ty, &format!("%cd_sr_{id}"), tmp);
+                let slow_val = if fused_box.is_some() {
+                    format!("%cd_sr_{id}")
+                } else {
+                    self.emit_unbox_for_slow(result_ty, &format!("%cd_sr_{id}"), tmp)
+                };
                 let _ = writeln!(
                     self.body,
                     "  br label %cd_done_{id}\n\
                      cd_done_{id}:\n\
-                     \x20 {res_name} = phi {ret_ty} [ %cd_f_ok_{id}, %{fast_pred} ], [ {slow_unboxed}, %cd_slow_{id} ]"
+                     \x20 {res_name} = phi {out_llvm_ty} [ %cd_f_ok_{id}, %{fast_pred} ], [ {slow_val}, %cd_slow_{id} ]"
                 );
             } else {
+                let fast_adapted = if let Some(bty) = fused_box {
+                    self.emit_box_for_slow(bty, &fast_raw, tmp)
+                } else {
+                    fast_raw
+                };
                 let _ = writeln!(self.body, "  br label %cd_done_{id}\ncd_slow_{id}:");
                 let mut boxed = Vec::with_capacity(args.len());
                 for (i, &a) in args.iter().enumerate() {
@@ -3060,28 +3296,29 @@ impl ModuleEmitter {
                     "  %cd_gfn_{id} = call i64 @pyc_rt_load_global(ptr {gp}, i64 {gl})\n\
                      \x20 %cd_sr_{id} = call i64 @pyc_rt_call_dyn(i64 %cd_gfn_{id}, ptr {ap}, i32 {al})"
                 );
-                let slow_unboxed =
-                    self.emit_unbox_for_slow(result_ty, &format!("%cd_sr_{id}"), tmp);
+                let slow_val = if fused_box.is_some() {
+                    format!("%cd_sr_{id}")
+                } else {
+                    self.emit_unbox_for_slow(result_ty, &format!("%cd_sr_{id}"), tmp)
+                };
                 let _ = writeln!(
                     self.body,
                     "  br label %cd_done_{id}\n\
                      cd_done_{id}:\n\
-                     \x20 {res_name} = phi {ret_ty} [ %cd_fv_{id}, %cd_fast_{id} ], [ {slow_unboxed}, %cd_slow_{id} ]"
+                     \x20 {res_name} = phi {out_llvm_ty} [ {fast_adapted}, %cd_fast_{id} ], [ {slow_val}, %cd_slow_{id} ]"
                 );
             }
         } else {
             // Only `callee_can_deopt` (no global epoch guard).
-            let _ = writeln!(
-                self.body,
-                "  %cd_fv_{id} = call {ret_ty} @{sym}({})",
-                typed_args.join(", ")
-            );
+            let (fast_raw, ov_flag) = emit_fast_inner_or_call(self, id, tmp);
             let _ = self.emit_deopt_check(
-                &format!("%cd_fv_{id}"),
+                &fast_raw,
+                ov_flag.as_deref(),
                 res_name,
                 callee,
                 args,
                 result_ty,
+                fused_box,
                 caller_has_deopt,
                 val_tys,
                 tmp,
@@ -3093,36 +3330,53 @@ impl ModuleEmitter {
     fn emit_deopt_check(
         &mut self,
         fast_val: &str,
+        ov_flag_i1: Option<&str>,
         out_name: &str,
         callee: &IrFunction,
         args: &[ValueId],
         result_ty: IrType,
+        fused_box: Option<IrType>,
         caller_has_deopt: bool,
         val_tys: &FxHashMap<ValueId, IrType>,
         tmp: &mut u32,
     ) -> String {
         let id = next_tmp(tmp);
-        let rty = llvm_ty(result_ty);
-        let _ = writeln!(
-            self.body,
-            "  %dt_{id} = call i8 @pyc_rt_take_deopt()\n\
-             \x20 %dc_{id} = icmp ne i8 %dt_{id}, 0"
-        );
+        let out_ir_ty = if fused_box.is_some() {
+            IrType::Dyn
+        } else {
+            result_ty
+        };
+        let rty = llvm_ty(out_ir_ty);
+        let cond_name = if let Some(ov) = ov_flag_i1 {
+            ov.to_owned()
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  %dt_{id} = call i8 @pyc_rt_take_deopt()\n\
+                 \x20 %dc_{id} = icmp ne i8 %dt_{id}, 0"
+            );
+            format!("%dc_{id}")
+        };
         if caller_has_deopt {
             let _ = writeln!(
                 self.body,
-                "  br i1 %dc_{id}, label %deopt_bb, label %dok_{id}\n\
+                "  br i1 {cond_name}, label %deopt_bb, label %dok_{id}\n\
                  dok_{id}:"
             );
-            match result_ty {
-                IrType::Float64 => {
-                    let _ = writeln!(
-                        self.body,
-                        "  {out_name} = fadd double {fast_val}, 0x0000000000000000"
-                    );
-                }
-                _ => {
-                    let _ = writeln!(self.body, "  {out_name} = add {rty} {fast_val}, 0");
+            if let Some(bty) = fused_box {
+                let bv = self.emit_box_for_slow(bty, fast_val, tmp);
+                let _ = writeln!(self.body, "  {out_name} = add i64 {bv}, 0");
+            } else {
+                match result_ty {
+                    IrType::Float64 => {
+                        let _ = writeln!(
+                            self.body,
+                            "  {out_name} = fadd double {fast_val}, 0x0000000000000000"
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(self.body, "  {out_name} = add {rty} {fast_val}, 0");
+                    }
                 }
             }
             format!("dok_{id}")
@@ -3130,7 +3384,7 @@ impl ModuleEmitter {
             let fb_sym = self.fn_sym(fb_id);
             let _ = writeln!(
                 self.body,
-                "  br i1 %dc_{id}, label %dfb_{id}, label %dok_{id}\n\
+                "  br i1 {cond_name}, label %dfb_{id}, label %dok_{id}\n\
                  dfb_{id}:"
             );
             let mut boxed = Vec::with_capacity(args.len());
@@ -3145,14 +3399,22 @@ impl ModuleEmitter {
                 "  %dfbr_{id} = call i64 @{fb_sym}({})",
                 boxed.join(", ")
             );
-            let fb_res = self.emit_unbox_for_slow(result_ty, &format!("%dfbr_{id}"), tmp);
+            let fb_res = if fused_box.is_some() {
+                format!("%dfbr_{id}")
+            } else {
+                self.emit_unbox_for_slow(result_ty, &format!("%dfbr_{id}"), tmp)
+            };
+            let _ = writeln!(self.body, "  br label %dm_{id}\ndok_{id}:");
+            let fast_adapted = if let Some(bty) = fused_box {
+                self.emit_box_for_slow(bty, fast_val, tmp)
+            } else {
+                fast_val.to_owned()
+            };
             let _ = writeln!(
                 self.body,
                 "  br label %dm_{id}\n\
-                 dok_{id}:\n\
-                 \x20 br label %dm_{id}\n\
                  dm_{id}:\n\
-                 \x20 {out_name} = phi {rty} [ {fast_val}, %dok_{id} ], [ {fb_res}, %dfb_{id} ]"
+                 \x20 {out_name} = phi {rty} [ {fast_adapted}, %dok_{id} ], [ {fb_res}, %dfb_{id} ]"
             );
             format!("dm_{id}")
         } else {
@@ -3306,7 +3568,13 @@ fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
                     v.len()
                 }
                 IrOp::CallDyn { args, .. } => args.len(),
-                IrOp::CallDirect { args, .. } => args.len(),
+                IrOp::CallDirect { func, args } => {
+                    if *func == ir_fn.id && ir_fn.is_pure {
+                        0
+                    } else {
+                        args.len()
+                    }
+                }
                 IrOp::MakeFunc {
                     captures,
                     defaults,
@@ -3377,7 +3645,10 @@ fn reachable_rpo(func: &IrFunction) -> Vec<BlockId> {
     postorder
 }
 
-fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
+fn compute_live_setlines(
+    ir_fn: &IrFunction,
+    nonzero_floats: &FxHashSet<ValueId>,
+) -> FxHashSet<ValueId> {
     let n = ir_fn.blocks.len();
     let mut live_in = vec![false; n];
     let mut live_out = vec![false; n];
@@ -3400,7 +3671,7 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
             for inst in bb.insts.iter().rev() {
                 if matches!(inst.op, IrOp::SetLine(_)) {
                     cur = false;
-                } else if op_can_observe_line(&inst.op) {
+                } else if op_can_observe_line(&inst.op, nonzero_floats) {
                     cur = true;
                 }
             }
@@ -3422,7 +3693,7 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
                     live_ids.insert(inst.result);
                 }
                 cur = false;
-            } else if op_can_observe_line(&inst.op) {
+            } else if op_can_observe_line(&inst.op, nonzero_floats) {
                 cur = true;
             }
         }
@@ -3430,7 +3701,12 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
     live_ids
 }
 
-fn op_can_observe_line(op: &IrOp) -> bool {
+fn op_can_observe_line(op: &IrOp, nonzero_floats: &FxHashSet<ValueId>) -> bool {
+    if let IrOp::FloatDiv(_, b) = op
+        && nonzero_floats.contains(b)
+    {
+        return false;
+    }
     !matches!(
         op,
         IrOp::ConstInt(_)
@@ -3460,6 +3736,8 @@ fn op_can_observe_line(op: &IrOp) -> bool {
             | IrOp::IntBitAnd(_, _)
             | IrOp::IntBitOr(_, _)
             | IrOp::IntBitXor(_, _)
+            | IrOp::IntShl(_, _)
+            | IrOp::IntShr(_, _)
             | IrOp::IntInvert(_)
             | IrOp::IntCmp(_, _, _)
             | IrOp::FloatAdd(_, _)
@@ -3534,5 +3812,237 @@ fn encode_cmp(k: CmpKind) -> u8 {
         CmpKind::IsNot => CMP_ISNOT,
         CmpKind::In => CMP_IN,
         CmpKind::NotIn => CMP_NOTIN,
+    }
+}
+
+fn for_each_op_val_llvm(op: &IrOp, mut f: impl FnMut(ValueId)) {
+    match op {
+        IrOp::ConstInt(_)
+        | IrOp::ConstFloat(_)
+        | IrOp::ConstBool(_)
+        | IrOp::ConstNone
+        | IrOp::ConstBigInt(_)
+        | IrOp::ConstStr(_)
+        | IrOp::ConstBytes(_)
+        | IrOp::ConstComplex(_)
+        | IrOp::Param(_)
+        | IrOp::LoadLocal(_)
+        | IrOp::LoadGlobal(_)
+        | IrOp::DelGlobal(_)
+        | IrOp::ImportModule(_)
+        | IrOp::LoadClosureEnv(_)
+        | IrOp::CheckExc
+        | IrOp::GetExc
+        | IrOp::ClearExc
+        | IrOp::PopHandledExc
+        | IrOp::LastStopValue
+        | IrOp::SetLine(_)
+        | IrOp::SumInit
+        | IrOp::CheckGlobalEpoch
+        | IrOp::CheckTypeEpoch
+        | IrOp::PgoInit(_) => {}
+
+        IrOp::Copy(a)
+        | IrOp::BoxInt(a)
+        | IrOp::UnboxInt(a)
+        | IrOp::BoxFloat(a)
+        | IrOp::UnboxFloat(a)
+        | IrOp::BoxBool(a)
+        | IrOp::UnboxBool(a)
+        | IrOp::IntToFloat(a)
+        | IrOp::IntNeg(a)
+        | IrOp::IntInvert(a)
+        | IrOp::FloatNeg(a)
+        | IrOp::FloatSqrt(a)
+        | IrOp::BoolNot(a)
+        | IrOp::DynUnaryOp(_, a)
+        | IrOp::DynTruthy(a)
+        | IrOp::StoreLocal(_, a)
+        | IrOp::StoreGlobal(_, a)
+        | IrOp::ImportFromAttr(a, _)
+        | IrOp::ImportStar(a)
+        | IrOp::MakeCell(a)
+        | IrOp::LoadCell(a)
+        | IrOp::SeqLen(a)
+        | IrOp::UnpackGet(a, _)
+        | IrOp::UnpackSlice(a, _, _)
+        | IrOp::IsSequence(a)
+        | IrOp::IsMapping(a)
+        | IrOp::GetIter(a)
+        | IrOp::IterNext(a)
+        | IrOp::IsStopIter(a)
+        | IrOp::GetAttr(a, _)
+        | IrOp::DelAttr(a, _)
+        | IrOp::PushHandledExc(a)
+        | IrOp::FrameSetLocal(_, a)
+        | IrOp::GenGetState(a)
+        | IrOp::GenSetState(a, _)
+        | IrOp::GenLoadSlot(a, _)
+        | IrOp::GetAwaitable(a)
+        | IrOp::SumFinish(a)
+        | IrOp::PinBuffer { container: a, .. }
+        | IrOp::GenSuspend { value: a, .. }
+        | IrOp::IsInt(a)
+        | IrOp::IsFloat(a)
+        | IrOp::IsBool(a)
+        | IrOp::BufAllocF64(a)
+        | IrOp::PgoRecordParam { val: a, .. }
+        | IrOp::PgoRecordBranch { taken: a, .. }
+        | IrOp::PgoRecordCall { callee: a, .. } => f(*a),
+
+        IrOp::IntAdd(a, b)
+        | IrOp::IntSub(a, b)
+        | IrOp::IntMul(a, b)
+        | IrOp::CheckedIntAdd(a, b)
+        | IrOp::CheckedIntSub(a, b)
+        | IrOp::CheckedIntMul(a, b)
+        | IrOp::SumAddI64(a, b)
+        | IrOp::SumAddDyn(a, b)
+        | IrOp::IntFloorDiv(a, b)
+        | IrOp::IntMod(a, b)
+        | IrOp::IntBitAnd(a, b)
+        | IrOp::IntBitOr(a, b)
+        | IrOp::IntBitXor(a, b)
+        | IrOp::IntShl(a, b)
+        | IrOp::IntShr(a, b)
+        | IrOp::IntCmp(_, a, b)
+        | IrOp::FloatAdd(a, b)
+        | IrOp::FloatSub(a, b)
+        | IrOp::FloatMul(a, b)
+        | IrOp::FloatDiv(a, b)
+        | IrOp::FloatCmp(_, a, b)
+        | IrOp::DynBinOp(_, a, b)
+        | IrOp::DynInplaceBinOp(_, a, b)
+        | IrOp::DynCmp(_, a, b)
+        | IrOp::StoreCell(a, b)
+        | IrOp::ListAppend(a, b)
+        | IrOp::ListExtend(a, b)
+        | IrOp::SetAdd(a, b)
+        | IrOp::SetUpdate(a, b)
+        | IrOp::DictUpdate(a, b)
+        | IrOp::GetItem(a, b)
+        | IrOp::DelItem(a, b)
+        | IrOp::SetAttr(a, _, b)
+        | IrOp::RaiseFrom(a, b)
+        | IrOp::ExcMatches(a, b)
+        | IrOp::ExcGroupSplit(a, b)
+        | IrOp::GenStoreSlot(a, _, b)
+        | IrOp::GenFinish(a, b)
+        | IrOp::SubIterSend(a, b)
+        | IrOp::BufLoadBool(a, b)
+        | IrOp::BufLoadI64(a, b)
+        | IrOp::BufLoadF64(a, b)
+        | IrOp::BufLoadU8(a, b)
+        | IrOp::ValEqBits(a, b)
+        | IrOp::FusedDotF64(a, b) => {
+            f(*a);
+            f(*b);
+        }
+
+        IrOp::DictSet(a, b, c)
+        | IrOp::SetItem(a, b, c)
+        | IrOp::MakeSlice(a, b, c)
+        | IrOp::BufStoreBool(a, b, c)
+        | IrOp::BufStoreI64(a, b, c)
+        | IrOp::BufStoreF64(a, b, c)
+        | IrOp::BufStoreU8(a, b, c)
+        | IrOp::FusedBufEval { a, b, c, .. }
+        | IrOp::CallDynEx {
+            callee: a,
+            args_list: b,
+            kwargs_dict: c,
+        } => {
+            f(*a);
+            f(*b);
+            f(*c);
+        }
+
+        IrOp::FormatValue { value, spec, .. } => {
+            f(*value);
+            f(*spec);
+        }
+
+        IrOp::Raise(opt) | IrOp::AssertFail(opt) => {
+            if let Some(v) = opt {
+                f(*v);
+            }
+        }
+
+        IrOp::MakeList(vs)
+        | IrOp::MakeTuple(vs)
+        | IrOp::MakeSet(vs)
+        | IrOp::StrConcat(vs)
+        | IrOp::CallDirect { args: vs, .. }
+        | IrOp::CallNative { args: vs, .. }
+        | IrOp::MakeGenerator { init_args: vs, .. } => {
+            for &v in vs {
+                f(v);
+            }
+        }
+
+        IrOp::MakeDict(pairs) => {
+            for &(k, v) in pairs {
+                f(k);
+                f(v);
+            }
+        }
+
+        IrOp::MakeFunc {
+            captures,
+            defaults,
+            kw_defaults,
+            ..
+        } => {
+            for &v in captures {
+                f(v);
+            }
+            for &v in defaults {
+                f(v);
+            }
+            for &(_, v) in kw_defaults {
+                f(v);
+            }
+        }
+
+        IrOp::CallDyn {
+            callee,
+            args,
+            kw_vals,
+            ..
+        } => {
+            f(*callee);
+            for &v in args {
+                f(v);
+            }
+            for &v in kw_vals {
+                f(v);
+            }
+        }
+
+        IrOp::PrepareClass {
+            bases, keywords, ..
+        } => {
+            for &b in bases {
+                f(b);
+            }
+            for &(_, kv) in keywords {
+                f(kv);
+            }
+        }
+
+        IrOp::MakeClass {
+            bases,
+            dict,
+            keywords,
+            ..
+        } => {
+            for &b in bases {
+                f(b);
+            }
+            f(*dict);
+            for &(_, kv) in keywords {
+                f(kv);
+            }
+        }
     }
 }

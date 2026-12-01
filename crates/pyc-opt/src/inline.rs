@@ -20,6 +20,7 @@ const MAX_INLINE_BLOCKS: usize = 32;
 
 /// Runs bounded small-function inlining across `module` (up to 2 rounds).
 pub fn inline_module(module: &mut IrModule) {
+    crate::specialize::mark_pure_functions(module);
     for _round in 0..2 {
         let mut any_inlined = false;
         let fn_count = module.functions.len();
@@ -109,6 +110,7 @@ fn find_inline_site(
     if caller_insts > 400 {
         return None;
     }
+    let defer_pure_into_impure_loop = !caller.is_pure && caller_has_subscript_loop(caller);
     // Collect fallback blocks guarded by `CheckGlobalEpoch`/`CheckTypeEpoch` so we NEVER
     // recursively re-inline a guarded fallback `CallDirect`.
     let mut epoch_vals: FxHashSet<ValueId> = FxHashSet::default();
@@ -140,12 +142,24 @@ fn find_inline_site(
                 && inst.ty == callee.return_type
                 && is_inline_eligible(caller_id, callee, module)
                 && !(caller_id == module.entry && has_loop(callee))
+                && !(defer_pure_into_impure_loop && callee.is_pure)
             {
                 return Some((bb_idx, inst_idx, *target_id));
             }
         }
     }
     None
+}
+
+fn caller_has_subscript_loop(func: &IrFunction) -> bool {
+    if !has_loop(func) {
+        return false;
+    }
+    func.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::GetItem(_, _) | IrOp::SetItem(_, _, _)))
+    })
 }
 
 fn has_loop(func: &IrFunction) -> bool {

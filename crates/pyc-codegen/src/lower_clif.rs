@@ -119,6 +119,17 @@ pub fn compile_ir_into_module<M: Module>(
     )
 }
 
+fn has_deopt_inner(ir_fn: &IrFunction, ir_module: &IrModule) -> bool {
+    !ir_module.fast_i64
+        && ir_fn.is_specialized
+        && ir_fn.is_pure
+        && ir_fn.deopt_fallback.is_some()
+        && !ir_module.uses_tracing
+        && !ir_module.trace_enabled
+        && !ir_module.uses_frame_introspection
+        && ir_fn.frame_layout.is_none()
+}
+
 /// Lowers every function and dynamic thunk of `ir_module` into ANY Cranelift [`Module`],
 /// optionally capturing Cranelift `MachSrcLoc` tables for DWARF `.debug_line` emission (`-g`).
 #[allow(clippy::too_many_arguments)]
@@ -136,6 +147,7 @@ pub fn compile_ir_into_module_ex<M: Module>(
     let rt = RuntimeSymbols::declare(module, ptr_ty)?;
 
     let mut fn_ids: Vec<ClifFuncId> = Vec::with_capacity(ir_module.functions.len());
+    let mut inner_fn_ids: FxHashMap<FuncId, ClifFuncId> = FxHashMap::default();
     let mut thunk_ids: FxHashMap<FuncId, ClifFuncId> = FxHashMap::default();
     let mut thunk_entries: Vec<(u32, ClifFuncId)> = Vec::new();
 
@@ -155,6 +167,21 @@ pub fn compile_ir_into_module_ex<M: Module>(
             .declare_function(&sym_name, linkage, &sig)
             .map_err(|e| format!("declare {sym_name}: {e}"))?;
         fn_ids.push(fid);
+
+        if has_deopt_inner(f, ir_module) {
+            let mut isig = module.make_signature();
+            for &pt in &f.param_types {
+                isig.params.push(AbiParam::new(ir_to_clif_type(pt)));
+            }
+            isig.returns
+                .push(AbiParam::new(ir_to_clif_type(f.return_type)));
+            isig.returns.push(AbiParam::new(types::I8));
+            let iname = format!("{sym_prefix}fn_{}_inner", f.id.0);
+            let ifid = module
+                .declare_function(&iname, Linkage::Local, &isig)
+                .map_err(|e| format!("declare {iname}: {e}"))?;
+            inner_fn_ids.insert(f.id, ifid);
+        }
 
         if !f.is_specialized && f.id != ir_module.entry {
             let mut tsig = module.make_signature();
@@ -181,6 +208,7 @@ pub fn compile_ir_into_module_ex<M: Module>(
             f,
             ir_module,
             &fn_ids,
+            &inner_fn_ids,
             func_id_offset,
             &rt,
             ptr_ty,
@@ -192,6 +220,17 @@ pub fn compile_ir_into_module_ex<M: Module>(
             debug_info,
         )? {
             debug_funcs.push(rec);
+        }
+        if let Some(&ifid) = inner_fn_ids.get(&f.id) {
+            compile_deopt_inner_wrapper(
+                f,
+                fn_ids[f.id.index()],
+                ifid,
+                &rt,
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+            )?;
         }
     }
 
@@ -762,6 +801,7 @@ fn compile_ir_function<M: Module>(
     ir_fn: &IrFunction,
     ir_module: &IrModule,
     fn_ids: &[ClifFuncId],
+    inner_fn_ids: &FxHashMap<FuncId, ClifFuncId>,
     func_id_offset: u32,
     rt: &RuntimeSymbols,
     ptr_ty: Type,
@@ -772,6 +812,7 @@ fn compile_ir_function<M: Module>(
     clif_dump: Option<&mut String>,
     debug_info: bool,
 ) -> Result<Option<crate::dwarf::DebugFuncRecord>, String> {
+    let use_inner = inner_fn_ids.contains_key(&ir_fn.id);
     ctx.clear();
     let mut sig = obj_module.make_signature();
     for &pt in &ir_fn.param_types {
@@ -779,6 +820,9 @@ fn compile_ir_function<M: Module>(
     }
     sig.returns
         .push(AbiParam::new(ir_to_clif_type(ir_fn.return_type)));
+    if use_inner {
+        sig.returns.push(AbiParam::new(types::I8));
+    }
     ctx.func = Function::with_name_signature(
         cranelift_codegen::ir::UserFuncName::user(0, ir_fn.id.0),
         sig,
@@ -835,17 +879,8 @@ fn compile_ir_function<M: Module>(
         local_vars.push(var);
     }
 
-    // Pre-compute non-zero float constants for fast native `fdiv` when safe!
-    let mut nonzero_floats: FxHashSet<ValueId> = FxHashSet::default();
-    for bb in &ir_fn.blocks {
-        for inst in &bb.insts {
-            if let IrOp::ConstFloat(f) = inst.op
-                && f != 0.0
-            {
-                nonzero_floats.insert(inst.result);
-            }
-        }
-    }
+    // Pre-compute proven non-zero floats (constants + dominator-tree interval proofs) for native `fdiv`!
+    let nonzero_floats = pyc_ir::compute_nonzero_floats(ir_fn);
 
     // Cache `FuncRef`s inside this function.
     let mut func_refs: FxHashMap<ClifFuncId, cranelift_codegen::ir::FuncRef> = FxHashMap::default();
@@ -855,7 +890,7 @@ fn compile_ir_function<M: Module>(
         }
     }
 
-    // Pure scalar functions (no `Dyn` values anywhere) skip RC frame bookkeeping completely!
+    // Pure scalar functions (no heap-Dyn values anywhere) skip RC frame bookkeeping completely!
     let uses_dyn = ir_fn.return_type == IrType::Dyn
         || ir_fn.param_types.contains(&IrType::Dyn)
         || ir_fn
@@ -863,7 +898,42 @@ fn compile_ir_function<M: Module>(
             .iter()
             .enumerate()
             .any(|(i, l)| used_locals[i] && l.ty == IrType::Dyn)
-        || val_types.values().any(|&t| t == IrType::Dyn);
+        || rpo.iter().any(|&bid| {
+            let bb = &ir_fn.blocks[bid.index()];
+            bb.params.iter().any(|&(_, t)| t == IrType::Dyn)
+                || bb.insts.iter().any(|inst| {
+                    let is_pure_self_rec = matches!(
+                        inst.op,
+                        IrOp::CallDirect { func, .. } if func == ir_fn.id && ir_fn.is_pure
+                    );
+                    if is_pure_self_rec {
+                        return false;
+                    }
+                    if let IrOp::CallDirect { func, .. } = inst.op {
+                        let tf = &ir_module.functions[func.index()];
+                        if tf.global_name.is_some()
+                            || (!ir_module.fast_i64 && tf.is_pure && tf.deopt_fallback.is_some())
+                        {
+                            return true;
+                        }
+                    }
+                    inst.ty == IrType::Dyn
+                        && !matches!(
+                            inst.op,
+                            IrOp::SetLine(_)
+                                | IrOp::ConstNone
+                                | IrOp::StoreLocal(_, _)
+                                | IrOp::BufStoreBool(_, _, _)
+                                | IrOp::BufStoreI64(_, _, _)
+                                | IrOp::BufStoreF64(_, _, _)
+                                | IrOp::BufStoreU8(_, _, _)
+                                | IrOp::PgoInit(_)
+                                | IrOp::PgoRecordParam { .. }
+                                | IrOp::PgoRecordBranch { .. }
+                                | IrOp::PgoRecordCall { .. }
+                        )
+                })
+        });
 
     let rpo_pos: FxHashMap<BlockId, usize> = rpo
         .iter()
@@ -917,7 +987,7 @@ fn compile_ir_function<M: Module>(
         || ir_module.uses_frame_introspection
         || ir_fn.frame_layout.is_some();
     let live_setlines: FxHashSet<ValueId> = if emit_tb && !all_lines_live {
-        compute_live_setlines(ir_fn)
+        compute_live_setlines(ir_fn, &nonzero_floats)
     } else {
         FxHashSet::default()
     };
@@ -1116,10 +1186,12 @@ fn compile_ir_function<M: Module>(
                     args,
                     inst.ty,
                     Some(box_ty),
+                    ir_fn.id,
                     deopt_bb,
                     &val_map,
                     ir_module,
                     fn_ids,
+                    inner_fn_ids,
                     rt,
                     ptr_ty,
                     data_pool,
@@ -1144,6 +1216,7 @@ fn compile_ir_function<M: Module>(
                 &nonzero_floats,
                 ir_module,
                 fn_ids,
+                inner_fn_ids,
                 func_id_offset,
                 rt,
                 ptr_ty,
@@ -1179,11 +1252,10 @@ fn compile_ir_function<M: Module>(
         match &bb.terminator {
             Terminator::Jump(target, args) => {
                 let bb_may_alloc = bb.insts.iter().any(|i| {
-                    op_can_observe_line(&i.op)
+                    op_can_observe_line(&i.op, &nonzero_floats)
                         || matches!(
                             i.op,
                             IrOp::BoxInt(_)
-                                | IrOp::BoxFloat(_)
                                 | IrOp::CheckedIntAdd(_, _)
                                 | IrOp::CheckedIntSub(_, _)
                                 | IrOp::CheckedIntMul(_, _)
@@ -1326,7 +1398,12 @@ fn compile_ir_function<M: Module>(
                         &mut builder,
                     );
                 }
-                builder.ins().return_(&[v]);
+                if use_inner {
+                    let zero_ov = builder.ins().iconst(types::I8, 0);
+                    builder.ins().return_(&[v, zero_ov]);
+                } else {
+                    builder.ins().return_(&[v]);
+                }
             }
             Terminator::Unreachable => {
                 builder.ins().trap(TrapCode::unwrap_user(1));
@@ -1337,13 +1414,15 @@ fn compile_ir_function<M: Module>(
     // Populate the shared cold hardware-overflow deoptimization block if created.
     if let Some(dbb) = deopt_bb {
         builder.switch_to_block(dbb);
-        call_void_rt(
-            rt.signal_deopt,
-            &[],
-            obj_module,
-            &mut func_refs,
-            &mut builder,
-        );
+        if !use_inner {
+            call_void_rt(
+                rt.signal_deopt,
+                &[],
+                obj_module,
+                &mut func_refs,
+                &mut builder,
+            );
+        }
         if uses_dyn {
             let none_v = builder
                 .ins()
@@ -1360,7 +1439,12 @@ fn compile_ir_function<M: Module>(
             call_void_rt(rt.tb_pop, &[], obj_module, &mut func_refs, &mut builder);
         }
         let dummy = default_clif_val(ir_fn.return_type, &mut builder);
-        builder.ins().return_(&[dummy]);
+        if use_inner {
+            let one_ov = builder.ins().iconst(types::I8, 1);
+            builder.ins().return_(&[dummy, one_ov]);
+        } else {
+            builder.ins().return_(&[dummy]);
+        }
     }
 
     builder.seal_all_blocks();
@@ -1371,7 +1455,10 @@ fn compile_ir_function<M: Module>(
         let _ = writeln!(dump, "{}", ctx.func.display());
     }
 
-    let clif_id = fn_ids[ir_fn.id.index()];
+    let clif_id = inner_fn_ids
+        .get(&ir_fn.id)
+        .copied()
+        .unwrap_or_else(|| fn_ids[ir_fn.id.index()]);
     obj_module
         .define_function(clif_id, ctx)
         .map_err(|e| format!("define fn {}: {e:?}", ir_fn.name))?;
@@ -1409,15 +1496,69 @@ fn compile_ir_function<M: Module>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn compile_deopt_inner_wrapper<M: Module>(
+    ir_fn: &IrFunction,
+    wrapper_id: ClifFuncId,
+    inner_id: ClifFuncId,
+    rt: &RuntimeSymbols,
+    obj_module: &mut M,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+) -> Result<(), String> {
+    ctx.clear();
+    let mut sig = obj_module.make_signature();
+    for &pt in &ir_fn.param_types {
+        sig.params.push(AbiParam::new(ir_to_clif_type(pt)));
+    }
+    sig.returns
+        .push(AbiParam::new(ir_to_clif_type(ir_fn.return_type)));
+    ctx.func = Function::with_name_signature(
+        cranelift_codegen::ir::UserFuncName::user(2, ir_fn.id.0),
+        sig,
+    );
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let params: Vec<Value> = builder.block_params(entry).to_vec();
+    let inner_ref = obj_module.declare_func_in_func(inner_id, builder.func);
+    let call = builder.ins().call(inner_ref, &params);
+    let results = builder.inst_results(call);
+    let ret_val = results[0];
+    let ov_flag = results[1];
+
+    let ok_bb = builder.create_block();
+    let deopt_bb = builder.create_block();
+    builder.ins().brif(ov_flag, deopt_bb, &[], ok_bb, &[]);
+
+    builder.switch_to_block(ok_bb);
+    builder.ins().return_(&[ret_val]);
+
+    builder.switch_to_block(deopt_bb);
+    let sig_ref = obj_module.declare_func_in_func(rt.signal_deopt, builder.func);
+    builder.ins().call(sig_ref, &[]);
+    let dummy = default_clif_val(ir_fn.return_type, &mut builder);
+    builder.ins().return_(&[dummy]);
+
+    builder.seal_all_blocks();
+    builder.finalize(obj_module.isa().frontend_config());
+    obj_module
+        .define_function(wrapper_id, ctx)
+        .map_err(|e| format!("define wrapper {}: {e:?}", ir_fn.name))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_call_direct<M: Module>(
     func: FuncId,
     args: &[ValueId],
     result_ty: IrType,
     fused_box: Option<IrType>,
+    cur_fn_id: FuncId,
     deopt_bb: Option<cranelift_codegen::ir::Block>,
     val_map: &FxHashMap<ValueId, Value>,
     ir_module: &IrModule,
     fn_ids: &[ClifFuncId],
+    inner_fn_ids: &FxHashMap<FuncId, ClifFuncId>,
     rt: &RuntimeSymbols,
     ptr_ty: Type,
     data_pool: &mut DataPool,
@@ -1427,6 +1568,7 @@ fn emit_call_direct<M: Module>(
 ) -> Result<Value, String> {
     let target_fn = &ir_module.functions[func.index()];
     let target_cfid = fn_ids[func.index()];
+    let target_inner_cfid = inner_fn_ids.get(&func).copied();
     let arg_vals: Vec<Value> = args
         .iter()
         .enumerate()
@@ -1480,7 +1622,27 @@ fn emit_call_direct<M: Module>(
         }
     };
 
-    let need_epoch = target_fn.global_name.is_some();
+    let is_pure_self_rec = func == cur_fn_id && ir_module.functions[cur_fn_id.index()].is_pure;
+
+    // Fast path: direct pure self-recursive call inside `$inner` — ZERO FFI calls!
+    if is_pure_self_rec
+        && fused_box.is_none()
+        && let (Some(inner_cfid), Some(dbb)) = (target_inner_cfid, deopt_bb)
+    {
+        let fref = *func_refs
+            .entry(inner_cfid)
+            .or_insert_with(|| obj_module.declare_func_in_func(inner_cfid, builder.func));
+        let call = builder.ins().call(fref, &arg_vals);
+        let results = builder.inst_results(call);
+        let raw_ret = results[0];
+        let ov_flag = results[1];
+        let ok_bb = builder.create_block();
+        builder.ins().brif(ov_flag, dbb, &[], ok_bb, &[]);
+        builder.switch_to_block(ok_bb);
+        return Ok(raw_ret);
+    }
+
+    let need_epoch = target_fn.global_name.is_some() && !is_pure_self_rec;
     let need_deopt = !ir_module.fast_i64 && target_fn.is_pure && target_fn.deopt_fallback.is_some();
 
     if !need_epoch && !need_deopt {
@@ -1508,7 +1670,7 @@ fn emit_call_direct<M: Module>(
     let merge_bb = builder.create_block();
     builder.append_block_param(merge_bb, ir_to_clif_type(out_ir_ty));
 
-    if let Some(ref gname) = target_fn.global_name {
+    if need_epoch && let Some(ref gname) = target_fn.global_name {
         let ep = call_rt(rt.global_fn_epoch, &[], obj_module, func_refs, builder);
         let patched = builder.ins().icmp_imm_s(IntCC::NotEqual, ep, 0);
         let patch_bb = builder.create_block();
@@ -1572,18 +1734,31 @@ fn emit_call_direct<M: Module>(
         builder.switch_to_block(fast_bb);
     }
 
-    let fref = *func_refs
-        .entry(target_cfid)
-        .or_insert_with(|| obj_module.declare_func_in_func(target_cfid, builder.func));
-    let call = builder.ins().call(fref, &arg_vals);
-    let raw_ret = builder
-        .inst_results(call)
-        .first()
-        .copied()
-        .unwrap_or_else(|| default_clif_val(result_ty, builder));
+    let (raw_ret, inner_ov) = if let Some(inner_cfid) = target_inner_cfid {
+        let fref = *func_refs
+            .entry(inner_cfid)
+            .or_insert_with(|| obj_module.declare_func_in_func(inner_cfid, builder.func));
+        let call = builder.ins().call(fref, &arg_vals);
+        let results = builder.inst_results(call);
+        (results[0], Some(results[1]))
+    } else {
+        let fref = *func_refs
+            .entry(target_cfid)
+            .or_insert_with(|| obj_module.declare_func_in_func(target_cfid, builder.func));
+        let call = builder.ins().call(fref, &arg_vals);
+        let raw = builder
+            .inst_results(call)
+            .first()
+            .copied()
+            .unwrap_or_else(|| default_clif_val(result_ty, builder));
+        (raw, None)
+    };
 
     if need_deopt {
-        let deopted = call_rt(rt.take_deopt, &[], obj_module, func_refs, builder);
+        let deopted = match inner_ov {
+            Some(ov) => ov,
+            None => call_rt(rt.take_deopt, &[], obj_module, func_refs, builder),
+        };
         if let Some(dbb) = deopt_bb {
             let ok_bb = builder.create_block();
             builder.ins().brif(deopted, dbb, &[], ok_bb, &[]);
@@ -1646,6 +1821,7 @@ fn emit_inst<M: Module>(
     nonzero_floats: &FxHashSet<ValueId>,
     ir_module: &IrModule,
     fn_ids: &[ClifFuncId],
+    inner_fn_ids: &FxHashMap<FuncId, ClifFuncId>,
     func_id_offset: u32,
     rt: &RuntimeSymbols,
     ptr_ty: Type,
@@ -2211,8 +2387,22 @@ fn emit_inst<M: Module>(
 
         // --- Calls ---
         IrOp::CallDirect { func, args } => emit_call_direct(
-            *func, args, result_ty, None, deopt_bb, val_map, ir_module, fn_ids, rt, ptr_ty,
-            data_pool, obj_module, func_refs, builder,
+            *func,
+            args,
+            result_ty,
+            None,
+            ir_fn.id,
+            deopt_bb,
+            val_map,
+            ir_module,
+            fn_ids,
+            inner_fn_ids,
+            rt,
+            ptr_ty,
+            data_pool,
+            obj_module,
+            func_refs,
+            builder,
         )?,
         IrOp::CallDyn {
             callee,
@@ -3847,7 +4037,10 @@ fn for_each_op_val(op: &IrOp, mut f: impl FnMut(ValueId)) {
 
 /// Backward liveness analysis for `IrOp::SetLine`: returns the set of `SetLine` result `ValueId`s
 /// that can reach an exception-raising or call instruction before another `SetLine` or `Return`.
-fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
+fn compute_live_setlines(
+    ir_fn: &IrFunction,
+    nonzero_floats: &FxHashSet<ValueId>,
+) -> FxHashSet<ValueId> {
     let n = ir_fn.blocks.len();
     let mut live_in = vec![false; n];
     let mut live_out = vec![false; n];
@@ -3872,7 +4065,7 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
             for inst in bb.insts.iter().rev() {
                 if matches!(inst.op, IrOp::SetLine(_)) {
                     cur = false;
-                } else if op_can_observe_line(&inst.op) {
+                } else if op_can_observe_line(&inst.op, nonzero_floats) {
                     cur = true;
                 }
             }
@@ -3895,7 +4088,7 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
                     live_ids.insert(inst.result);
                 }
                 cur = false;
-            } else if op_can_observe_line(&inst.op) {
+            } else if op_can_observe_line(&inst.op, nonzero_floats) {
                 cur = true;
             }
         }
@@ -3903,7 +4096,12 @@ fn compute_live_setlines(ir_fn: &IrFunction) -> FxHashSet<ValueId> {
     live_ids
 }
 
-fn op_can_observe_line(op: &IrOp) -> bool {
+fn op_can_observe_line(op: &IrOp, nonzero_floats: &FxHashSet<ValueId>) -> bool {
+    if let IrOp::FloatDiv(_, b) = op
+        && nonzero_floats.contains(b)
+    {
+        return false;
+    }
     !matches!(
         op,
         IrOp::ConstInt(_)
@@ -3933,6 +4131,8 @@ fn op_can_observe_line(op: &IrOp) -> bool {
             | IrOp::IntBitAnd(_, _)
             | IrOp::IntBitOr(_, _)
             | IrOp::IntBitXor(_, _)
+            | IrOp::IntShl(_, _)
+            | IrOp::IntShr(_, _)
             | IrOp::IntInvert(_)
             | IrOp::IntCmp(_, _, _)
             | IrOp::FloatAdd(_, _)

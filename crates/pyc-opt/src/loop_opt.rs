@@ -12,8 +12,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use pyc_ir::{
-    BasicBlock, BinOpKind, BlockId, CmpKind, IrFunction, IrInst, IrModule, IrOp, IrType, LocalId,
-    Terminator, ValueId,
+    BasicBlock, BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType,
+    LocalId, Terminator, ValueId,
 };
 
 use crate::passes::{visit_op_uses_mut_pub, visit_op_uses_pub};
@@ -27,19 +27,34 @@ const BUF_KIND_U8: u8 = 3;
 /// `a * b +/- c` index calculation fits strictly within `[0, 10^18 + 10^9] < i64::MAX`.
 const SAFE_IDX_BOUND: i64 = 1_000_000_000;
 
-/// Runs Phase 14 loop container pinning, LICM, and BCE across all functions in `module`.
+/// Runs Phase 14 + Phase 27 loop container pinning, LICM, BCE, and pure-callee fast-loop inlining
+/// across all functions in `module`.
 /// Returns `true` if any loop was specialized (signaling `pyc-opt` to run a post-unbox/DCE pass).
 pub fn optimize_loops_module(module: &mut IrModule) -> bool {
     let mut any_changed = false;
     let entry_id = module.entry;
+    let orig_fns = module.functions.clone();
+    let mut next_fn_id = u32::try_from(module.functions.len()).unwrap_or(u32::MAX);
+    let mut noguard_clones: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+    let mut new_fns: Vec<IrFunction> = Vec::new();
+
     for func in &mut module.functions {
         // Avoid duplicating giant top-level scripts; specialize real functions & specialized twins.
         if func.id == entry_id {
             continue;
         }
-        if optimize_loops_function(func) {
+        if optimize_loops_function(
+            func,
+            &orig_fns,
+            &mut next_fn_id,
+            &mut noguard_clones,
+            &mut new_fns,
+        ) {
             any_changed = true;
         }
+    }
+    if !new_fns.is_empty() {
+        module.functions.extend(new_fns);
     }
     any_changed
 }
@@ -66,7 +81,13 @@ struct RangeLoopInfo {
     target_locals: FxHashSet<LocalId>,
 }
 
-fn optimize_loops_function(func: &mut IrFunction) -> bool {
+fn optimize_loops_function(
+    func: &mut IrFunction,
+    all_fns: &[IrFunction],
+    next_fn_id: &mut u32,
+    noguard_clones: &mut FxHashMap<FuncId, FuncId>,
+    new_fns: &mut Vec<IrFunction>,
+) -> bool {
     let mut changed = false;
     let mut already_guarded_blocks: FxHashSet<BlockId> = FxHashSet::default();
 
@@ -84,7 +105,9 @@ fn optimize_loops_function(func: &mut IrFunction) -> bool {
             if lp.outside_preds.is_empty() || lp.header == BlockId(0) {
                 continue;
             }
-            if try_specialize_loop(func, &lp).is_some() {
+            if try_specialize_loop(func, &lp, all_fns, next_fn_id, noguard_clones, new_fns)
+                .is_some()
+            {
                 already_guarded_blocks.extend(lp.body.iter().copied());
                 changed = true;
                 did_one = true;
@@ -221,12 +244,21 @@ fn block_succs(bb: &BasicBlock) -> Vec<BlockId> {
 /// Checks loop safety, discovers loop-invariant containers, invariant integer scalars,
 /// live-in/private loop locals, proves optional 1D BCE bounds, and emits a guarded preheader
 /// + cloned fast loop with untouched slow-loop fallback.
-fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockId> {
+fn try_specialize_loop(
+    func: &mut IrFunction,
+    lp: &NaturalLoop,
+    all_fns: &[IrFunction],
+    next_fn_id: &mut u32,
+    noguard_clones: &mut FxHashMap<FuncId, FuncId>,
+    new_fns: &mut Vec<IrFunction>,
+) -> Option<BlockId> {
     // 1. Scan instructions in loop body for safety, modified locals, and GetItem/SetItem ops.
     let mut modified_locals: FxHashSet<LocalId> = FxHashSet::default();
     let mut read_locals: FxHashSet<LocalId> = FxHashSet::default();
     let mut loop_defs: FxHashSet<ValueId> = FxHashSet::default();
     let mut has_subscript = false;
+    let mut has_pure_direct_call = false;
+    let mut has_guarded_pure_call = false;
 
     for &bid in &lp.body {
         let bb = &func.blocks[bid.index()];
@@ -254,9 +286,26 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 | IrOp::BufStoreU8(_, _, _)
                 | IrOp::IsInt(_)
                 | IrOp::IsFloat(_) => return None,
+                // Phase 27: Allow `CallDirect` to pure specialized scalar-returning callees
+                // (provably cannot mutate containers or globals when `GLOBAL_FN_EPOCH == 0`).
+                IrOp::CallDirect {
+                    func: target_id, ..
+                } => {
+                    let callee = all_fns.get(target_id.index())?;
+                    if callee.id == func.id
+                        || !callee.is_pure
+                        || !callee.is_specialized
+                        || callee.return_type == IrType::Dyn
+                    {
+                        return None;
+                    }
+                    has_pure_direct_call = true;
+                    if callee.global_name.is_some() {
+                        has_guarded_pure_call = true;
+                    }
+                }
                 // Disallow side-effecting calls, container mutations, or generators inside fast loop!
-                IrOp::CallDirect { .. }
-                | IrOp::CallDyn { .. }
+                IrOp::CallDyn { .. }
                 | IrOp::CallDynEx { .. }
                 | IrOp::ListAppend(_, _)
                 | IrOp::ListExtend(_, _)
@@ -455,6 +504,19 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         for inst in &bb.insts {
             if let Some(k) = infer_direct_scalar_kind(inst.result, &def_map, func) {
                 val_kind_hints.insert(inst.result, k);
+            } else if matches!(inst.op, IrOp::CallDirect { .. }) {
+                match inst.ty {
+                    IrType::Bool => {
+                        val_kind_hints.insert(inst.result, BUF_KIND_BOOL);
+                    }
+                    IrType::Int64 => {
+                        val_kind_hints.insert(inst.result, BUF_KIND_I64);
+                    }
+                    IrType::Float64 => {
+                        val_kind_hints.insert(inst.result, BUF_KIND_F64);
+                    }
+                    IrType::Dyn => {}
+                }
             }
         }
     }
@@ -712,25 +774,46 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
         }
     }
 
-    // 6b. Detect 2D square-matrix affine indices (`u * dim + v` or `row_u + v` where `0 <= u, v < dim`)!
+    // 6b. Detect 2D square-matrix affine indices (`u * dim + v` or `row_u + v` where `0 <= u, v < dim`)
+    //     and nested 1D `zero_to_dim` indices (`for i in range(n): for j in range(n): ... u[j] ... out[i]`)!
     let mut bce_2d_proved: FxHashSet<ContainerKey> = FxHashSet::default();
     let mut bce_2d_dim: Option<LocalId> = None;
+    let mut zero_to_dim_all: FxHashSet<LocalId> = FxHashSet::default();
+    let mut pure_call_dim_loc: Option<LocalId> = None;
     if let Some(ref rinfo) = range_info
         && rinfo.step_pos_loc.is_none()
     {
-        // Find the invariant `dim_loc` copied into `rinfo.stop_loc` (e.g., `n` in `for i in range(n):`),
-        // or use `rinfo.stop_loc` itself if directly loaded.
+        // Find the invariant `dim_loc` (or shared SSA `dim_src_val` / `dim_origin_local`)
+        // copied into `rinfo.stop_loc` (e.g., `n` in `for i in range(n):`).
         let mut dim_loc = rinfo.stop_loc;
+        let mut dim_src_val: Option<ValueId> = None;
+        let mut dim_origin_local: Option<LocalId> = None;
+        let unwrap_to_local = |mut v: ValueId| -> Option<LocalId> {
+            for _ in 0..4 {
+                match def_map.get(&v).map(|i| &i.op) {
+                    Some(IrOp::Copy(s) | IrOp::BoxInt(s) | IrOp::UnboxInt(s)) => v = *s,
+                    Some(IrOp::LoadLocal(l)) => return Some(*l),
+                    _ => return None,
+                }
+            }
+            None
+        };
         for bb in &func.blocks {
             for inst in &bb.insts {
                 if let IrOp::StoreLocal(dst, val) = inst.op
                     && dst == rinfo.stop_loc
-                    && let Some(src_l) = load_local_of(val, &def_map)
-                    && !modified_locals.contains(&src_l)
-                    && (inv_int_set.contains(&src_l)
-                        || func.locals[src_l.index()].ty == IrType::Int64)
                 {
-                    dim_loc = src_l;
+                    dim_src_val = Some(val);
+                    if let Some(src_l) = unwrap_to_local(val)
+                        && !modified_locals.contains(&src_l)
+                    {
+                        dim_origin_local = Some(src_l);
+                        if inv_int_set.contains(&src_l)
+                            || func.locals[src_l.index()].ty == IrType::Int64
+                        {
+                            dim_loc = src_l;
+                        }
+                    }
                 }
             }
         }
@@ -743,7 +826,10 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                 for inst in &bb.insts {
                     if let IrOp::StoreLocal(dst, val) = inst.op
                         && func.locals[dst.index()].name.starts_with("__range_stop_")
-                        && load_local_of(val, &def_map) == Some(dim_loc)
+                        && (load_local_of(val, &def_map) == Some(dim_loc)
+                            || dim_src_val == Some(val)
+                            || (dim_origin_local.is_some()
+                                && unwrap_to_local(val) == dim_origin_local))
                     {
                         dim_stops.insert(dst);
                     }
@@ -764,6 +850,21 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
             }
 
             let mut zero_to_dim: FxHashSet<LocalId> = FxHashSet::default();
+            let matches_dim_val = |mut v: ValueId| -> bool {
+                for _ in 0..4 {
+                    if dim_src_val == Some(v) {
+                        return true;
+                    }
+                    match def_map.get(&v).map(|i| &i.op) {
+                        Some(IrOp::Copy(s) | IrOp::BoxInt(s) | IrOp::UnboxInt(s)) => v = *s,
+                        Some(IrOp::LoadLocal(sl)) => {
+                            return dim_stops.contains(sl) || dim_origin_local == Some(*sl);
+                        }
+                        _ => return false,
+                    }
+                }
+                false
+            };
             for bb in &func.blocks {
                 let mut lmap: FxHashMap<ValueId, LocalId> = FxHashMap::default();
                 for inst in &bb.insts {
@@ -777,9 +878,10 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                             }
                         }
                         IrOp::IntCmp(CmpKind::Lt, a, b) | IrOp::DynCmp(CmpKind::Lt, a, b) => {
-                            if let (Some(&cl), Some(&sl)) = (lmap.get(&a), lmap.get(&b))
+                            if let Some(&cl) = lmap.get(&a)
                                 && zero_inited_range.contains(&cl)
-                                && dim_stops.contains(&sl)
+                                && (lmap.get(&b).is_some_and(|sl| dim_stops.contains(sl))
+                                    || matches_dim_val(b))
                             {
                                 zero_to_dim.insert(cl);
                             }
@@ -808,6 +910,44 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                     zero_to_dim.insert(loc);
                 }
             }
+
+            // Phase 27: Nested 1D BCE for any container indexed strictly by `zero_to_dim` counters!
+            for &(ckey, _, _) in &final_containers {
+                if bce_proved.contains(&ckey) {
+                    continue;
+                }
+                let mut all_1d_dim = true;
+                for &bid in &lp.body {
+                    for inst in &func.blocks[bid.index()].insts {
+                        let idx_opt = match inst.op {
+                            IrOp::GetItem(arr, idx) if resolve_container(arr) == Some(ckey) => {
+                                Some(idx)
+                            }
+                            IrOp::SetItem(arr, idx, _) if resolve_container(arr) == Some(ckey) => {
+                                Some(idx)
+                            }
+                            _ => None,
+                        };
+                        if let Some(idx) = idx_opt
+                            && !is_direct_target_idx(idx, &zero_to_dim, &def_map)
+                        {
+                            all_1d_dim = false;
+                            break;
+                        }
+                    }
+                    if !all_1d_dim {
+                        break;
+                    }
+                }
+                if all_1d_dim {
+                    bce_proved.insert(ckey);
+                }
+            }
+
+            if has_pure_direct_call {
+                pure_call_dim_loc = Some(dim_loc);
+            }
+            zero_to_dim_all = zero_to_dim.clone();
 
             // Collect `row_stride` locals (`row_i = i * n`) whose ONLY store in `lp.body` is `u * dim_loc`.
             let is_mul_by_dim = |v: ValueId| -> bool {
@@ -977,6 +1117,46 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
     // 7. Build preheader guard chain (`guard_entry -> ... -> fast_header`, fallback -> `lp.header`).
     let guard_entry = func.new_block();
     let mut cur_guard = guard_entry;
+
+    // 7.0. Phase 27: Hoist `CheckGlobalEpoch` ONCE into preheader if fast loop calls any
+    //      global-bound pure specialized function (`eval_a$i64_i64`), guaranteeing monkey-patch soundness!
+    if has_guarded_pure_call {
+        let ep_ok = func.emit(cur_guard, IrType::Bool, IrOp::CheckGlobalEpoch);
+        let next_bb = func.new_block();
+        func.terminate(cur_guard, Terminator::branch(ep_ok, next_bb, lp.header));
+        cur_guard = next_bb;
+    }
+
+    // 7.0b. If pure specialized callees take `zero_to_dim` counters, guard `0 <= dim <= SAFE_IDX_BOUND`
+    //       once in preheader so overflow-free interval proofs hold on `dim`-bounded counters!
+    let mut pure_dim_bounded = false;
+    if let Some(dim_loc) = pure_call_dim_loc {
+        if pin_int_map.contains_key(&dim_loc) {
+            pure_dim_bounded = true;
+        } else if func.locals[dim_loc.index()].ty == IrType::Int64 {
+            let dim_v = func.emit(cur_guard, IrType::Int64, IrOp::LoadLocal(dim_loc));
+            let zero = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(0));
+            let ge0 = func.emit(
+                cur_guard,
+                IrType::Bool,
+                IrOp::IntCmp(CmpKind::GtE, dim_v, zero),
+            );
+            let chk_hi = func.new_block();
+            func.terminate(cur_guard, Terminator::branch(ge0, chk_hi, lp.header));
+            cur_guard = chk_hi;
+
+            let max_v = func.emit(cur_guard, IrType::Int64, IrOp::ConstInt(SAFE_IDX_BOUND));
+            let le_max = func.emit(
+                cur_guard,
+                IrType::Bool,
+                IrOp::IntCmp(CmpKind::LtE, dim_v, max_v),
+            );
+            let next_bb = func.new_block();
+            func.terminate(cur_guard, Terminator::branch(le_max, next_bb, lp.header));
+            cur_guard = next_bb;
+            pure_dim_bounded = true;
+        }
+    }
 
     // 7a. Pin every container.
     for &(ckey, writable, kind) in &final_containers {
@@ -1917,6 +2097,83 @@ fn try_specialize_loop(func: &mut IrFunction, lp: &NaturalLoop) -> Option<BlockI
                         continue;
                     }
                 }
+                IrOp::CallDirect {
+                    func: target_id,
+                    args,
+                } => {
+                    if let Some(callee) = all_fns.get(target_id.index()) {
+                        let mapped_args: Vec<ValueId> =
+                            args.iter().map(|&a| map_v(a, &val_map)).collect();
+                        // Compute proven `[0, SAFE_IDX_BOUND]` intervals for args from `zero_to_dim_all`.
+                        let arg_ranges: Vec<Option<(i128, i128)>> = args
+                            .iter()
+                            .map(|&orig_a| {
+                                if pure_dim_bounded {
+                                    let mut cur = orig_a;
+                                    for _ in 0..3 {
+                                        match orig_def_op.get(&cur) {
+                                            Some(
+                                                IrOp::Copy(s) | IrOp::BoxInt(s) | IrOp::UnboxInt(s),
+                                            ) => {
+                                                cur = *s;
+                                            }
+                                            Some(IrOp::LoadLocal(l))
+                                                if zero_to_dim_all.contains(l) =>
+                                            {
+                                                return Some((0, SAFE_IDX_BOUND as i128));
+                                            }
+                                            Some(IrOp::ConstInt(k)) => {
+                                                return Some((*k as i128, *k as i128));
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                                None
+                            })
+                            .collect();
+
+                        if can_inline_pure_callee_in_fast_loop(callee, &arg_ranges) {
+                            let cont_bb = inline_pure_callee_in_fast_loop(
+                                func,
+                                cur_fast_bb,
+                                std::mem::take(&mut cur_insts),
+                                callee,
+                                &mapped_args,
+                                new_res,
+                            );
+                            cur_fast_bb = cont_bb;
+                            cur_insts = std::mem::take(&mut func.blocks[cur_fast_bb.index()].insts);
+                            continue;
+                        }
+
+                        // Not statically inlineable: redirect to an epoch-free `$noguard` clone
+                        // since the loop preheader already verified `CheckGlobalEpoch == 0`.
+                        let call_target = if callee.global_name.is_some() {
+                            *noguard_clones.entry(*target_id).or_insert_with(|| {
+                                let nid = FuncId(*next_fn_id);
+                                *next_fn_id = next_fn_id.saturating_add(1);
+                                let mut cloned = callee.clone();
+                                cloned.id = nid;
+                                cloned.name = format!("{}$noguard", callee.name);
+                                cloned.global_name = None;
+                                new_fns.push(cloned);
+                                nid
+                            })
+                        } else {
+                            *target_id
+                        };
+                        cur_insts.push(IrInst {
+                            result: new_res,
+                            ty: inst.ty,
+                            op: IrOp::CallDirect {
+                                func: call_target,
+                                args: mapped_args,
+                            },
+                        });
+                        continue;
+                    }
+                }
                 _ => {}
             }
 
@@ -2577,4 +2834,183 @@ fn is_direct_target_idx(
         }
     }
     false
+}
+
+/// Checks whether a pure specialized scalar-returning callee can be safely inlined directly
+/// into `loop_opt`'s fast loop without risking silent `i64` wrapping overflow!
+fn can_inline_pure_callee_in_fast_loop(
+    callee: &IrFunction,
+    arg_ranges: &[Option<(i128, i128)>],
+) -> bool {
+    if !callee.is_pure
+        || !callee.is_specialized
+        || callee.return_type == IrType::Dyn
+        || callee.blocks.is_empty()
+        || callee.blocks.len() > 16
+        || callee.free_var_count != 0
+    {
+        return false;
+    }
+    let mut inst_count = 0usize;
+    for bb in &callee.blocks {
+        if !bb.params.is_empty() {
+            return false;
+        }
+        for inst in &bb.insts {
+            inst_count += 1;
+            if inst_count > 48 {
+                return false;
+            }
+            match &inst.op {
+                IrOp::CallDirect { .. }
+                | IrOp::CallDyn { .. }
+                | IrOp::CallDynEx { .. }
+                | IrOp::CallNative { .. }
+                | IrOp::Raise(_)
+                | IrOp::RaiseFrom(_, _)
+                | IrOp::AssertFail(_)
+                | IrOp::MakeGenerator { .. }
+                | IrOp::GenSuspend { .. }
+                | IrOp::PinBuffer { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    crate::checked_i64::is_callee_overflow_free_under_ranges(callee, arg_ranges)
+}
+
+/// Inlines `callee` directly into `cur_fast_bb` of `caller`, returning the continuation block
+/// whose first instruction binds `call_result` to the inlined return value!
+fn inline_pure_callee_in_fast_loop(
+    caller: &mut IrFunction,
+    cur_fast_bb: BlockId,
+    mut cur_insts: Vec<IrInst>,
+    callee: &IrFunction,
+    mapped_args: &[ValueId],
+    call_result: ValueId,
+) -> BlockId {
+    let cont_bb = caller.new_block();
+    let ret_slot = caller.new_local(
+        format!("__pin_inl_ret_{}", caller.locals.len()),
+        callee.return_type,
+        None,
+        false,
+        false,
+    );
+
+    // Remap callee locals to fresh locals in `caller`.
+    let mut loc_map: FxHashMap<LocalId, LocalId> = FxHashMap::default();
+    for decl in &callee.locals {
+        let nl = caller.new_local(
+            format!("__pin_inl_{}_{}", callee.name, decl.name),
+            decl.ty,
+            decl.annotated_ty,
+            false,
+            decl.is_cell,
+        );
+        loc_map.insert(decl.id, nl);
+    }
+
+    // Allocate fresh blocks for every block in `callee`.
+    let mut cbb_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    for bb in &callee.blocks {
+        let nb = caller.new_block();
+        cbb_map.insert(bb.id, nb);
+    }
+
+    // Allocate fresh ValueIds for every instruction result in `callee`.
+    let mut cval_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for bb in &callee.blocks {
+        for inst in &bb.insts {
+            let nv = ValueId(caller.next_value);
+            caller.next_value = caller.next_value.saturating_add(1);
+            cval_map.insert(inst.result, nv);
+        }
+    }
+
+    // Finish `cur_fast_bb` by jumping into the cloned callee entry block.
+    let callee_entry = cbb_map[&BlockId(0)];
+    caller.blocks[cur_fast_bb.index()].insts = std::mem::take(&mut cur_insts);
+    caller.blocks[cur_fast_bb.index()].terminator = Terminator::jump(callee_entry);
+
+    // Clone every block of `callee`.
+    for bb in &callee.blocks {
+        let nb = cbb_map[&bb.id];
+        let mut out_insts = Vec::with_capacity(bb.insts.len() + 2);
+        for inst in &bb.insts {
+            let nr = cval_map[&inst.result];
+            if matches!(inst.op, IrOp::SetLine(_)) {
+                out_insts.push(IrInst {
+                    result: nr,
+                    ty: IrType::Dyn,
+                    op: IrOp::ConstNone,
+                });
+                continue;
+            }
+            if let IrOp::Param(idx) = inst.op {
+                let arg_v = mapped_args.get(idx as usize).copied().unwrap_or(ValueId(0));
+                out_insts.push(IrInst {
+                    result: nr,
+                    ty: inst.ty,
+                    op: IrOp::Copy(arg_v),
+                });
+                continue;
+            }
+            let mut op = inst.op.clone();
+            match &mut op {
+                IrOp::LoadLocal(loc) | IrOp::StoreLocal(loc, _) => {
+                    if let Some(&nl) = loc_map.get(loc) {
+                        *loc = nl;
+                    }
+                }
+                _ => {}
+            }
+            visit_op_uses_mut_pub(&mut op, |u| {
+                if let Some(&nu) = cval_map.get(u) {
+                    *u = nu;
+                }
+            });
+            out_insts.push(IrInst {
+                result: nr,
+                ty: inst.ty,
+                op,
+            });
+        }
+
+        let term = match &bb.terminator {
+            Terminator::Jump(t, _) => Terminator::jump(cbb_map.get(t).copied().unwrap_or(cont_bb)),
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+                ..
+            } => Terminator::branch(
+                cval_map.get(cond).copied().unwrap_or(*cond),
+                cbb_map.get(then_bb).copied().unwrap_or(cont_bb),
+                cbb_map.get(else_bb).copied().unwrap_or(cont_bb),
+            ),
+            Terminator::Return(rv) => {
+                let mapped_rv = cval_map.get(rv).copied().unwrap_or(*rv);
+                let store_r = ValueId(caller.next_value);
+                caller.next_value = caller.next_value.saturating_add(1);
+                out_insts.push(IrInst {
+                    result: store_r,
+                    ty: IrType::Dyn,
+                    op: IrOp::StoreLocal(ret_slot, mapped_rv),
+                });
+                Terminator::jump(cont_bb)
+            }
+            Terminator::Unreachable => Terminator::Unreachable,
+        };
+        caller.blocks[nb.index()].insts = out_insts;
+        caller.blocks[nb.index()].terminator = term;
+    }
+
+    // Bind `call_result` at the top of `cont_bb`.
+    caller.blocks[cont_bb.index()].insts.push(IrInst {
+        result: call_result,
+        ty: callee.return_type,
+        op: IrOp::LoadLocal(ret_slot),
+    });
+    cont_bb
 }

@@ -341,6 +341,9 @@ fn is_guaranteed_no_del_dyn(op: &IrOp) -> bool {
             | IrOp::BoxBool(_)
             | IrOp::BoxFloat(_)
             | IrOp::BoxInt(_)
+            | IrOp::CheckedIntAdd(_, _)
+            | IrOp::CheckedIntSub(_, _)
+            | IrOp::CheckedIntMul(_, _)
             | IrOp::ConstStr(_)
             | IrOp::ConstBytes(_)
             | IrOp::ConstBigInt(_)
@@ -484,6 +487,7 @@ fn mem2reg_function(func: &mut IrFunction) -> usize {
     let mut def_in_loop = vec![false; num_locals];
     let mut only_immediate_stores = vec![true; num_locals];
     let mut only_no_del_stores = vec![true; num_locals];
+    let mut only_primitive_stores = vec![true; num_locals];
 
     for &bid in &dom.rpo {
         for inst in &func.blocks[bid.index()].insts {
@@ -525,6 +529,11 @@ fn mem2reg_function(func: &mut IrFunction) -> usize {
                     }
                     if !op_ref.is_some_and(is_guaranteed_no_del_dyn) {
                         only_no_del_stores[loc.index()] = false;
+                    }
+                    if !op_ref.is_some_and(|op| {
+                        is_guaranteed_no_del_dyn(op) && !matches!(op, IrOp::Param(_))
+                    }) {
+                        only_primitive_stores[loc.index()] = false;
                     }
                 }
                 _ => {}
@@ -622,8 +631,10 @@ fn mem2reg_function(func: &mut IrFunction) -> usize {
                     if func.locals[loc.index()].ty == IrType::Dyn {
                         seen_obs = true;
                         // Only a Dyn StoreLocal that can overwrite a previously-populated slot
-                        // (multiple stores or inside a loop) can dec_ref / trigger `__del__`.
-                        if store_count[loc.index()] > 1 || def_in_loop[loc.index()] {
+                        // holding a potentially `__del__`-bearing object can invoke `__del__`.
+                        if !only_primitive_stores[loc.index()]
+                            && (store_count[loc.index()] > 1 || def_in_loop[loc.index()])
+                        {
                             for &other in &live {
                                 live_across_hazard[other.index()] = true;
                             }

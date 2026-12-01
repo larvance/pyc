@@ -18,4 +18,4 @@ pub use lower::{
     lower_module_with_trace,
 };
 pub use native_stub::{NativeStub, NativeStubTable, detect_native_stubs};
-pub use verify::verify_module;
+pub use verify::{compute_nonzero_floats, verify_module};
