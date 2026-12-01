@@ -1362,6 +1362,11 @@ pub extern "C" fn pyc_rt_buf_alloc_f64(len: i64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_buf_alloc_i64(len: i64) -> u64 {
+    crate::buffer_ops::buf_alloc_i64(len).to_bits()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pyc_rt_fused_dot_f64(a: u64, b: u64) -> u64 {
     crate::buffer_ops::fused_dot_f64(PyVal::from_bits(a), PyVal::from_bits(b)).to_bits()
 }
@@ -1386,6 +1391,33 @@ pub extern "C" fn pyc_rt_fused_buf_eval(
         s1,
         s2,
         bias,
+    )
+    .to_bits()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_fused_buf_reduce(op_tag: u8, a: u64, b: u64) -> u64 {
+    crate::buffer_ops::fused_buf_reduce(op_tag, PyVal::from_bits(a), PyVal::from_bits(b)).to_bits()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_fused_buf_where(
+    cmp_tag: u8,
+    a: u64,
+    b: u64,
+    x: u64,
+    y: u64,
+    thresh: f64,
+    limit: i64,
+) -> u64 {
+    crate::buffer_ops::fused_buf_where(
+        cmp_tag,
+        PyVal::from_bits(a),
+        PyVal::from_bits(b),
+        PyVal::from_bits(x),
+        PyVal::from_bits(y),
+        thresh,
+        limit,
     )
     .to_bits()
 }

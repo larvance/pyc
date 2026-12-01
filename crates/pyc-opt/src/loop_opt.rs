@@ -23,6 +23,8 @@ const BUF_KIND_BOOL: u8 = 0;
 const BUF_KIND_I64: u8 = 1;
 const BUF_KIND_F64: u8 = 2;
 const BUF_KIND_U8: u8 = 3;
+const BUF_KIND_I32: u8 = 4;
+const BUF_KIND_F32: u8 = 5;
 
 /// Upper bound (`10^9`) for preheader-guarded loop-invariant index integers so any single
 /// `a * b +/- c` index calculation fits strictly within `[0, 10^18 + 10^9] < i64::MAX`.
@@ -281,10 +283,14 @@ fn try_specialize_loop(
                 | IrOp::BufLoadI64(_, _)
                 | IrOp::BufLoadF64(_, _)
                 | IrOp::BufLoadU8(_, _)
+                | IrOp::BufLoadI32(_, _)
+                | IrOp::BufLoadF32(_, _)
                 | IrOp::BufStoreBool(_, _, _)
                 | IrOp::BufStoreI64(_, _, _)
                 | IrOp::BufStoreF64(_, _, _)
                 | IrOp::BufStoreU8(_, _, _)
+                | IrOp::BufStoreI32(_, _, _)
+                | IrOp::BufStoreF32(_, _, _)
                 | IrOp::IsInt(_)
                 | IrOp::IsFloat(_) => return None,
                 // Phase 27: Allow `CallDirect` to pure specialized scalar-returning callees
@@ -702,7 +708,7 @@ fn try_specialize_loop(
                             }
                         }
                     }
-                    IrOp::DynBinOp(_, a, b) | IrOp::DynInplaceBinOp(_, a, b) => {
+                    IrOp::DynBinOp(op_kind, a, b) | IrOp::DynInplaceBinOp(op_kind, a, b) => {
                         let ka = val_kind_hints.get(&a).copied();
                         let kb = val_kind_hints.get(&b).copied();
                         let mut deps = Vec::new();
@@ -718,9 +724,18 @@ fn try_specialize_loop(
                                 .or_default()
                                 .extend(deps.iter().copied());
                         }
+                        let is_int_only_op = matches!(
+                            op_kind,
+                            BinOpKind::BitAnd
+                                | BinOpKind::BitOr
+                                | BinOpKind::BitXor
+                                | BinOpKind::LShift
+                                | BinOpKind::RShift
+                        );
                         let inferred = match (ka, kb) {
                             (Some(BUF_KIND_F64), _) | (_, Some(BUF_KIND_F64)) => Some(BUF_KIND_F64),
                             (Some(BUF_KIND_I64), _) | (_, Some(BUF_KIND_I64)) => Some(BUF_KIND_I64),
+                            _ if is_int_only_op => Some(BUF_KIND_I64),
                             _ => None,
                         };
                         if let Some(k) = inferred {
@@ -2964,6 +2979,8 @@ fn emit_buf_load_raw(
         BUF_KIND_BOOL => push_inst(func, buf, IrType::Bool, IrOp::BufLoadBool(ptr_v, idx_v)),
         BUF_KIND_I64 => push_inst(func, buf, IrType::Int64, IrOp::BufLoadI64(ptr_v, idx_v)),
         BUF_KIND_F64 => push_inst(func, buf, IrType::Float64, IrOp::BufLoadF64(ptr_v, idx_v)),
+        BUF_KIND_I32 => push_inst(func, buf, IrType::Int64, IrOp::BufLoadI32(ptr_v, idx_v)),
+        BUF_KIND_F32 => push_inst(func, buf, IrType::Float64, IrOp::BufLoadF32(ptr_v, idx_v)),
         _ => push_inst(func, buf, IrType::Int64, IrOp::BufLoadU8(ptr_v, idx_v)),
     }
 }
@@ -2971,7 +2988,7 @@ fn emit_buf_load_raw(
 fn emit_unbox_kind(func: &mut IrFunction, bb: BlockId, kind: u8, dyn_val: ValueId) -> ValueId {
     match kind {
         BUF_KIND_BOOL => func.emit(bb, IrType::Bool, IrOp::UnboxBool(dyn_val)),
-        BUF_KIND_F64 => func.emit(bb, IrType::Float64, IrOp::UnboxFloat(dyn_val)),
+        BUF_KIND_F64 | BUF_KIND_F32 => func.emit(bb, IrType::Float64, IrOp::UnboxFloat(dyn_val)),
         _ => func.emit(bb, IrType::Int64, IrOp::UnboxInt(dyn_val)),
     }
 }
@@ -2987,7 +3004,7 @@ fn emit_buf_load_boxed(
     let raw = emit_buf_load_raw(func, buf, kind, ptr_v, idx_v);
     let box_op = match kind {
         BUF_KIND_BOOL => IrOp::BoxBool(raw),
-        BUF_KIND_F64 => IrOp::BoxFloat(raw),
+        BUF_KIND_F64 | BUF_KIND_F32 => IrOp::BoxFloat(raw),
         _ => IrOp::BoxInt(raw),
     };
     buf.push(IrInst {
@@ -3010,6 +3027,8 @@ fn emit_buf_store(
         BUF_KIND_BOOL => IrOp::BufStoreBool(ptr_v, idx_v, raw_val),
         BUF_KIND_I64 => IrOp::BufStoreI64(ptr_v, idx_v, raw_val),
         BUF_KIND_F64 => IrOp::BufStoreF64(ptr_v, idx_v, raw_val),
+        BUF_KIND_I32 => IrOp::BufStoreI32(ptr_v, idx_v, raw_val),
+        BUF_KIND_F32 => IrOp::BufStoreF32(ptr_v, idx_v, raw_val),
         _ => IrOp::BufStoreU8(ptr_v, idx_v, raw_val),
     };
     buf.push(IrInst {
@@ -3200,6 +3219,8 @@ fn infer_local_container_kind(
                 && let Some(def) = def_map.get(&val)
             {
                 match &def.op {
+                    IrOp::BufAllocF64(_) => return Some(BUF_KIND_F64),
+                    IrOp::BufAllocI64(_) => return Some(BUF_KIND_I64),
                     IrOp::MakeList(items) if !items.is_empty() => {
                         return infer_direct_scalar_kind(items[0], def_map, func);
                     }

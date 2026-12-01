@@ -795,6 +795,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut emit = EmitKinds::default();
     let mut isolated = false;
     let mut unbuffered = false;
+    let mut jobs: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -820,6 +821,26 @@ fn cmd_build(args: &[String]) -> ExitCode {
             "-g" | "--debug-info" => opts.debug_info = true,
             "-u" => unbuffered = true,
             "-I" => isolated = true,
+            "-j" | "--jobs" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: -j/--jobs requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                let Ok(n) = val.parse::<usize>() else {
+                    eprintln!("error: invalid --jobs value '{val}'");
+                    return ExitCode::from(2);
+                };
+                jobs = Some(n.max(1));
+            }
+            arg if arg.starts_with("--jobs=") => {
+                let val = &arg["--jobs=".len()..];
+                let Ok(n) = val.parse::<usize>() else {
+                    eprintln!("error: invalid --jobs value '{val}'");
+                    return ExitCode::from(2);
+                };
+                jobs = Some(n.max(1));
+            }
             "--venv" => {
                 i += 1;
                 let Some(d) = args.get(i) else {
@@ -944,6 +965,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         startup_flags,
         venv_dir,
         emit,
+        jobs,
         ..LinkOptions::default()
     };
 

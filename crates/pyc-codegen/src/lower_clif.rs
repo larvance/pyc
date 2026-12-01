@@ -636,8 +636,11 @@ struct RuntimeSymbols {
     pgo_record_branch: ClifFuncId,
     pgo_record_call: ClifFuncId,
     buf_alloc_f64: ClifFuncId,
+    buf_alloc_i64: ClifFuncId,
     fused_dot_f64: ClifFuncId,
     fused_buf_eval: ClifFuncId,
+    fused_buf_reduce: ClifFuncId,
+    fused_buf_where: ClifFuncId,
     native_resolve: ClifFuncId,
     native_arg_i64: ClifFuncId,
     native_arg_f64: ClifFuncId,
@@ -825,10 +828,17 @@ impl RuntimeSymbols {
             pgo_record_branch: decl("pyc_rt_pgo_record_branch", &[ptr, ptr, i32t, i8t], None)?,
             pgo_record_call: decl("pyc_rt_pgo_record_call", &[ptr, ptr, i32t, i64t], None)?,
             buf_alloc_f64: decl("pyc_rt_buf_alloc_f64", &[i64t], Some(i64t))?,
+            buf_alloc_i64: decl("pyc_rt_buf_alloc_i64", &[i64t], Some(i64t))?,
             fused_dot_f64: decl("pyc_rt_fused_dot_f64", &[i64t, i64t], Some(i64t))?,
             fused_buf_eval: decl(
                 "pyc_rt_fused_buf_eval",
                 &[i8t, i64t, i64t, i64t, f64t, f64t, f64t, f64t],
+                Some(i64t),
+            )?,
+            fused_buf_reduce: decl("pyc_rt_fused_buf_reduce", &[i8t, i64t, i64t], Some(i64t))?,
+            fused_buf_where: decl(
+                "pyc_rt_fused_buf_where",
+                &[i8t, i64t, i64t, i64t, i64t, f64t, i64t],
                 Some(i64t),
             )?,
             native_resolve: decl("pyc_rt_native_resolve", &[ptr, ptr, ptr, ptr], Some(i64t))?,
@@ -971,6 +981,8 @@ fn compile_ir_function<M: Module>(
                                 | IrOp::BufStoreI64(_, _, _)
                                 | IrOp::BufStoreF64(_, _, _)
                                 | IrOp::BufStoreU8(_, _, _)
+                                | IrOp::BufStoreI32(_, _, _)
+                                | IrOp::BufStoreF32(_, _, _)
                                 | IrOp::PgoInit(_)
                                 | IrOp::PgoRecordParam { .. }
                                 | IrOp::PgoRecordBranch { .. }
@@ -3184,6 +3196,24 @@ fn emit_inst<M: Module>(
                 .load(types::I8, MemFlagsData::trusted(), addr, 0);
             builder.ins().uextend(types::I64, b)
         }
+        IrOp::BufLoadI32(ptr, idx) => {
+            let (p, i) = (get(*ptr, builder), get(*idx, builder));
+            let off = builder.ins().ishl_imm_u(i, 2);
+            let addr = builder.ins().iadd(p, off);
+            let v = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), addr, 0);
+            builder.ins().sextend(types::I64, v)
+        }
+        IrOp::BufLoadF32(ptr, idx) => {
+            let (p, i) = (get(*ptr, builder), get(*idx, builder));
+            let off = builder.ins().ishl_imm_u(i, 2);
+            let addr = builder.ins().iadd(p, off);
+            let v = builder
+                .ins()
+                .load(types::F32, MemFlagsData::trusted(), addr, 0);
+            builder.ins().fpromote(types::F64, v)
+        }
         IrOp::BufStoreBool(ptr, idx, val) => {
             let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
             let addr = builder.ins().iadd(p, i);
@@ -3215,6 +3245,26 @@ fn emit_inst<M: Module>(
             let addr = builder.ins().iadd(p, i);
             let b = builder.ins().ireduce(types::I8, v);
             builder.ins().store(MemFlagsData::trusted(), b, addr, 0);
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
+        }
+        IrOp::BufStoreI32(ptr, idx, val) => {
+            let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
+            let off = builder.ins().ishl_imm_u(i, 2);
+            let addr = builder.ins().iadd(p, off);
+            let w = builder.ins().ireduce(types::I32, v);
+            builder.ins().store(MemFlagsData::trusted(), w, addr, 0);
+            builder
+                .ins()
+                .iconst(types::I64, PyVal::NONE.to_bits() as i64)
+        }
+        IrOp::BufStoreF32(ptr, idx, val) => {
+            let (p, i, v) = (get(*ptr, builder), get(*idx, builder), get(*val, builder));
+            let off = builder.ins().ishl_imm_u(i, 2);
+            let addr = builder.ins().iadd(p, off);
+            let f = builder.ins().fdemote(types::F32, v);
+            builder.ins().store(MemFlagsData::trusted(), f, addr, 0);
             builder
                 .ins()
                 .iconst(types::I64, PyVal::NONE.to_bits() as i64)
@@ -3320,6 +3370,10 @@ fn emit_inst<M: Module>(
         IrOp::BufAllocF64(len) => {
             let n = get(*len, builder);
             call_rt(rt.buf_alloc_f64, &[n], obj_module, func_refs, builder)
+        }
+        IrOp::BufAllocI64(len) => {
+            let n = get(*len, builder);
+            call_rt(rt.buf_alloc_i64, &[n], obj_module, func_refs, builder)
         }
         IrOp::CallNative {
             lib,
@@ -3545,6 +3599,43 @@ fn emit_inst<M: Module>(
             call_rt(
                 rt.fused_buf_eval,
                 &[tv, va, vb, vc, fs0, fs1, fs2, fb],
+                obj_module,
+                func_refs,
+                builder,
+            )
+        }
+        IrOp::FusedBufReduce { op_tag, a, b } => {
+            let tv = builder.ins().iconst(types::I8, i64::from(*op_tag));
+            let (va, vb) = (get(*a, builder), get(*b, builder));
+            call_rt(
+                rt.fused_buf_reduce,
+                &[tv, va, vb],
+                obj_module,
+                func_refs,
+                builder,
+            )
+        }
+        IrOp::FusedBufWhere {
+            cmp_tag,
+            a,
+            b,
+            x,
+            y,
+            thresh,
+            limit,
+        } => {
+            let tv = builder.ins().iconst(types::I8, i64::from(*cmp_tag));
+            let (va, vb, vx, vy, vlim) = (
+                get(*a, builder),
+                get(*b, builder),
+                get(*x, builder),
+                get(*y, builder),
+                get(*limit, builder),
+            );
+            let fth = builder.ins().f64const(*thresh);
+            call_rt(
+                rt.fused_buf_where,
+                &[tv, va, vb, vx, vy, fth, vlim],
                 obj_module,
                 func_refs,
                 builder,
@@ -3982,10 +4073,14 @@ fn op_can_observe_line(op: &IrOp, nonzero_floats: &FxHashSet<ValueId>) -> bool {
             | IrOp::BufLoadI64(_, _)
             | IrOp::BufLoadF64(_, _)
             | IrOp::BufLoadU8(_, _)
+            | IrOp::BufLoadI32(_, _)
+            | IrOp::BufLoadF32(_, _)
             | IrOp::BufStoreBool(_, _, _)
             | IrOp::BufStoreI64(_, _, _)
             | IrOp::BufStoreF64(_, _, _)
             | IrOp::BufStoreU8(_, _, _)
+            | IrOp::BufStoreI32(_, _, _)
+            | IrOp::BufStoreF32(_, _, _)
             | IrOp::IsInt(_)
             | IrOp::IsFloat(_)
             | IrOp::IsBool(_)

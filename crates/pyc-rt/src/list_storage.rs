@@ -33,6 +33,8 @@ pub const BUF_KIND_BOOL: u8 = 0;
 pub const BUF_KIND_I64: u8 = 1;
 pub const BUF_KIND_F64: u8 = 2;
 pub const BUF_KIND_U8: u8 = 3;
+pub const BUF_KIND_I32: u8 = 4;
+pub const BUF_KIND_F32: u8 = 5;
 
 impl PyList {
     #[inline]
@@ -540,6 +542,7 @@ pub fn pin_buffer(container: PyVal, kind: u8, writable: bool) -> Option<(usize, 
     }
     let expected_itemsize = match kind {
         BUF_KIND_BOOL | BUF_KIND_U8 => 1usize,
+        BUF_KIND_I32 | BUF_KIND_F32 => 4usize,
         BUF_KIND_I64 | BUF_KIND_F64 => 8usize,
         _ => return None,
     };
@@ -549,11 +552,17 @@ pub fn pin_buffer(container: PyVal, kind: u8, writable: bool) -> Option<(usize, 
     if view.strides.first().copied() != Some(expected_itemsize as isize) {
         return None;
     }
+    let fmt = view
+        .format
+        .strip_prefix(['@', '=', '<'])
+        .unwrap_or(&view.format);
     let fmt_ok = match kind {
-        BUF_KIND_BOOL => view.format == "?",
-        BUF_KIND_U8 => view.format == "B",
-        BUF_KIND_I64 => view.format == "q" || view.format == "l",
-        BUF_KIND_F64 => view.format == "d",
+        BUF_KIND_BOOL => fmt == "?",
+        BUF_KIND_U8 => fmt == "B",
+        BUF_KIND_I32 => fmt == "i",
+        BUF_KIND_F32 => fmt == "f",
+        BUF_KIND_I64 => fmt == "q" || fmt == "l",
+        BUF_KIND_F64 => fmt == "d",
         _ => false,
     };
     if !fmt_ok {

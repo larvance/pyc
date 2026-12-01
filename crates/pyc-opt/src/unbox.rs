@@ -173,6 +173,7 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
                 }
                 IrOp::BufLoadI64(_, _)
                 | IrOp::BufLoadU8(_, _)
+                | IrOp::BufLoadI32(_, _)
                 | IrOp::SeqLen(_)
                 | IrOp::FastLen(_)
                 | IrOp::FastOrd(_)
@@ -1273,10 +1274,14 @@ fn op_may_raise(
         | IrOp::BufLoadI64(_, _)
         | IrOp::BufLoadF64(_, _)
         | IrOp::BufLoadU8(_, _)
+        | IrOp::BufLoadI32(_, _)
+        | IrOp::BufLoadF32(_, _)
         | IrOp::BufStoreBool(_, _, _)
         | IrOp::BufStoreI64(_, _, _)
         | IrOp::BufStoreF64(_, _, _)
         | IrOp::BufStoreU8(_, _, _)
+        | IrOp::BufStoreI32(_, _, _)
+        | IrOp::BufStoreF32(_, _, _)
         | IrOp::IsInt(_)
         | IrOp::IsFloat(_)
         | IrOp::IsBool(_)
@@ -1286,8 +1291,11 @@ fn op_may_raise(
         | IrOp::PgoRecordBranch { .. }
         | IrOp::PgoRecordCall { .. }
         | IrOp::BufAllocF64(_)
+        | IrOp::BufAllocI64(_)
         | IrOp::FusedDotF64(_, _)
-        | IrOp::FusedBufEval { .. } => false,
+        | IrOp::FusedBufEval { .. }
+        | IrOp::FusedBufReduce { .. }
+        | IrOp::FusedBufWhere { .. } => false,
 
         IrOp::IntFloorDiv(_, b) | IrOp::IntMod(_, b) => !const_ints.get(b).is_some_and(|&k| k != 0),
         IrOp::FloatDiv(_, b) => !const_floats.get(b).is_some_and(|&f| f != 0.0),

@@ -329,6 +329,18 @@ fn build_jit_module() -> Result<JITModule, String> {
             "pyc_rt_fused_buf_eval",
             ffi::pyc_rt_fused_buf_eval as *const u8,
         ),
+        (
+            "pyc_rt_buf_alloc_i64",
+            ffi::pyc_rt_buf_alloc_i64 as *const u8,
+        ),
+        (
+            "pyc_rt_fused_buf_reduce",
+            ffi::pyc_rt_fused_buf_reduce as *const u8,
+        ),
+        (
+            "pyc_rt_fused_buf_where",
+            ffi::pyc_rt_fused_buf_where as *const u8,
+        ),
     ];
     for &(name, ptr) in syms {
         builder.symbol(name, ptr);

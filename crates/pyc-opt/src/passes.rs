@@ -696,6 +696,8 @@ fn is_pure_op(op: &IrOp) -> bool {
             | IrOp::BufLoadI64(_, _)
             | IrOp::BufLoadF64(_, _)
             | IrOp::BufLoadU8(_, _)
+            | IrOp::BufLoadI32(_, _)
+            | IrOp::BufLoadF32(_, _)
             | IrOp::IsInt(_)
             | IrOp::IsFloat(_)
             | IrOp::IsBool(_)
@@ -962,6 +964,7 @@ pub(crate) fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) 
 
         IrOp::PinBuffer { container, .. }
         | IrOp::BufAllocF64(container)
+        | IrOp::BufAllocI64(container)
         | IrOp::IsInt(container)
         | IrOp::IsFloat(container)
         | IrOp::IsBool(container)
@@ -974,10 +977,13 @@ pub(crate) fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) 
         } => f(container),
         IrOp::ValEqBits(a, b)
         | IrOp::FusedDotF64(a, b)
+        | IrOp::FusedBufReduce { a, b, .. }
         | IrOp::BufLoadBool(a, b)
         | IrOp::BufLoadI64(a, b)
         | IrOp::BufLoadF64(a, b)
-        | IrOp::BufLoadU8(a, b) => {
+        | IrOp::BufLoadU8(a, b)
+        | IrOp::BufLoadI32(a, b)
+        | IrOp::BufLoadF32(a, b) => {
             f(a);
             f(b);
         }
@@ -985,10 +991,21 @@ pub(crate) fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) 
         | IrOp::BufStoreBool(a, b, c)
         | IrOp::BufStoreI64(a, b, c)
         | IrOp::BufStoreF64(a, b, c)
-        | IrOp::BufStoreU8(a, b, c) => {
+        | IrOp::BufStoreU8(a, b, c)
+        | IrOp::BufStoreI32(a, b, c)
+        | IrOp::BufStoreF32(a, b, c) => {
             f(a);
             f(b);
             f(c);
+        }
+        IrOp::FusedBufWhere {
+            a, b, x, y, limit, ..
+        } => {
+            f(a);
+            f(b);
+            f(x);
+            f(y);
+            f(limit);
         }
         IrOp::PicPreload(_) => {}
     }

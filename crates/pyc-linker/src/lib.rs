@@ -8,15 +8,16 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pyc_ast::{Mod, Stmt};
 use pyc_codegen::{
     AotModuleSpec, AotOptions, BundledAsset, CodegenBackend, LlvmEmitStage, LlvmFilterOptions,
     LlvmStartupConfig, LlvmSubModuleSpec, RuntimeStartupFlags, compile_main_object_with_config,
-    compile_multi_main_object_ex, compile_sub_module_object_ex, emit_llvm_stage,
-    find_runtime_static_archive, find_runtime_staticlib, frontend_to_ir, link_objects,
-    link_objects_with_options,
+    compile_multi_main_object_ex, compile_sub_module_object_with_backend, detected_linker_name,
+    emit_llvm_stage, find_runtime_static_archive, find_runtime_staticlib, frontend_to_ir,
+    link_objects, link_objects_with_options,
 };
 use pyc_ir::{IrModule, NativeStubTable, detect_native_stubs, dump_module};
 use pyc_parser::{ParseOptions, parse_bytes};
@@ -24,7 +25,100 @@ use pyc_sema::analyze;
 use pyc_source::Interner;
 use rustc_hash::FxHashSet;
 
-const CACHE_VERSION_TAG: &str = "pyc-aot-cache-v2";
+const CACHE_VERSION_TAG: &str = "pyc-aot-cache-v3";
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolves the worker thread count from explicit `jobs`, `PYC_JOBS`, or host CPU count.
+pub fn resolve_parallel_jobs(explicit: Option<usize>) -> usize {
+    if let Some(j) = explicit {
+        return j.max(1);
+    }
+    if let Ok(raw) = std::env::var("PYC_JOBS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed.max(1);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Pure-safe deterministic parallel map over `items` using `std::thread::scope`.
+/// Preserves exact input ordering and returns the first error in index order.
+fn par_map_results<T, R, F>(items: &[T], max_jobs: usize, f: F) -> Result<Vec<R>, String>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> Result<R, String> + Sync,
+{
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = max_jobs.max(1).min(total);
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(total);
+        for (idx, item) in items.iter().enumerate() {
+            out.push(f(idx, item)?);
+        }
+        return Ok(out);
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<Result<R, String>>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            let slots_ref = &slots;
+            let f_ref = &f;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let res = f_ref(idx, &items[idx]);
+                    if let Ok(mut guard) = slots_ref.lock() {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    let taken = slots
+        .into_inner()
+        .map_err(|_| "parallel worker pool mutex poisoned".to_owned())?;
+    let mut out = Vec::with_capacity(total);
+    for (idx, slot) in taken.into_iter().enumerate() {
+        let res = slot.ok_or_else(|| format!("parallel worker missed item {idx}"))?;
+        out.push(res?);
+    }
+    Ok(out)
+}
+
+/// Writes `bytes` to `target` atomically via a unique temporary sibling + `rename`, ensuring
+/// concurrent builds sharing `.pyc_cache/` never observe partially written `.o` files.
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{pid}.{seq}"));
+    let tmp_path = PathBuf::from(tmp_os);
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("failed to write temp object '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to commit cached object '{}': {e}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Compiler inspection artifacts requested via `pyc build --emit=...`.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
@@ -94,6 +188,8 @@ pub struct LinkOptions {
     pub main_file_override: Option<String>,
     /// Optional inspection artifacts to emit alongside the compiled binary (`--emit=...`).
     pub emit: EmitKinds,
+    /// Optional parallel compilation thread budget (`None` -> `PYC_JOBS` or host CPU count).
+    pub jobs: Option<usize>,
 }
 
 /// Summary returned by [`build_project_executable`].
@@ -106,6 +202,8 @@ pub struct LinkReport {
     pub compiled_count: usize,
     pub bundled_assets: usize,
     pub emitted_files: Vec<PathBuf>,
+    pub parallel_jobs: usize,
+    pub linker_used: String,
 }
 
 /// Lowered IR for a single reachable AOT sub-module returned by [`lower_project_ir`].
@@ -400,20 +498,24 @@ pub fn lower_project_ir(
 
     discovered.sort_by(|a, b| a.module_name.cmp(&b.module_name));
 
-    let mut stub_table = NativeStubTable::default();
-    for dm in &discovered {
+    let parallel_jobs = resolve_parallel_jobs(options.jobs);
+    let stub_entries = par_map_results(&discovered, parallel_jobs, |_idx, dm| {
         let parsed = parse_bytes(
             &dm.source_bytes,
             ParseOptions::for_version(options.aot.version),
         );
         if parsed.has_errors() {
-            continue;
+            return Ok(None);
         }
         let sema = analyze(&parsed.module, &parsed.interner);
-        stub_table.insert_module(
-            &dm.module_name,
+        Ok(Some((
+            dm.module_name.clone(),
             detect_native_stubs(&parsed.module, &parsed.interner, &sema),
-        );
+        )))
+    })?;
+    let mut stub_table = NativeStubTable::default();
+    for entry in stub_entries.into_iter().flatten() {
+        stub_table.insert_module(&entry.0, entry.1);
     }
 
     let eff_opt_level = options
@@ -431,18 +533,16 @@ pub fn lower_project_ir(
         None => entry_abs.clone(),
     });
     let main_ir = frontend_to_ir("__main__", &main_bytes, main_aot)?;
-    let mut next_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
+    let base_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
 
-    let mut sub_modules = Vec::with_capacity(discovered.len());
-    for (idx, dm) in discovered.iter().enumerate() {
+    let sub_modules = par_map_results(&discovered, parallel_jobs, |idx, dm| {
         let sym_prefix = format!("pyc_m{idx}_");
-        let func_id_offset = next_func_offset;
-        next_func_offset = next_func_offset.saturating_add(4096);
+        let func_id_offset = base_func_offset.saturating_add((idx as u32).saturating_mul(4096));
 
         let mut sub_aot = aot_options.clone();
         sub_aot.source_path = Some(dm.file_path.clone());
         let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
-        sub_modules.push(CompiledSubModuleIr {
+        Ok(CompiledSubModuleIr {
             spec: AotModuleSpec {
                 module_name: dm.module_name.clone(),
                 file_path: dm.file_path.to_string_lossy().into_owned(),
@@ -451,8 +551,8 @@ pub fn lower_project_ir(
                 func_id_offset,
             },
             ir: sub_ir,
-        });
-    }
+        })
+    })?;
 
     let main_file_str = options
         .main_file_override
@@ -593,20 +693,24 @@ pub fn build_project_executable(
 
     // Project-wide native stub table: forwarding `__pyc_native__` wrappers (from `pyc bindgen`)
     // are resolved at every importing call site into direct unboxed native calls.
-    let mut stub_table = NativeStubTable::default();
-    for dm in &discovered {
+    let parallel_jobs = resolve_parallel_jobs(options.jobs);
+    let stub_entries = par_map_results(&discovered, parallel_jobs, |_idx, dm| {
         let parsed = parse_bytes(
             &dm.source_bytes,
             ParseOptions::for_version(options.aot.version),
         );
         if parsed.has_errors() {
-            continue;
+            return Ok(None);
         }
         let sema = analyze(&parsed.module, &parsed.interner);
-        stub_table.insert_module(
-            &dm.module_name,
+        Ok(Some((
+            dm.module_name.clone(),
             detect_native_stubs(&parsed.module, &parsed.interner, &sema),
-        );
+        )))
+    })?;
+    let mut stub_table = NativeStubTable::default();
+    for entry in stub_entries.into_iter().flatten() {
+        stub_table.insert_module(&entry.0, entry.1);
     }
     let stub_fingerprint = stub_table.fingerprint();
     let eff_opt_level = options
@@ -631,19 +735,25 @@ pub fn build_project_executable(
         None => entry_abs.clone(),
     });
     let main_ir = frontend_to_ir("__main__", &main_bytes, main_aot)?;
-    let mut next_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
+    let base_func_offset: u32 = ((main_ir.functions.len() as u32) + 1024).max(4096);
 
-    let mut sub_specs: Vec<AotModuleSpec> = Vec::with_capacity(discovered.len());
-    let mut sub_irs_for_emit: Vec<(AotModuleSpec, IrModule, Option<String>)> = Vec::new();
-    let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(discovered.len() + 1);
-    let mut cache_hits = 0usize;
-    let mut compiled_count = 0usize;
     let need_sub_emit = emit.any();
+    let backend_tag = match aot_options.backend {
+        CodegenBackend::Cranelift => "cranelift",
+        CodegenBackend::Llvm => "llvm",
+    };
+    let target_tag = aot_options.target_triple.as_deref().unwrap_or("native");
 
-    for (idx, dm) in discovered.iter().enumerate() {
+    struct SubCompileResult {
+        spec: AotModuleSpec,
+        obj_path: PathBuf,
+        cache_hit: bool,
+        emit_data: Option<(IrModule, Option<String>)>,
+    }
+
+    let sub_results = par_map_results(&discovered, parallel_jobs, |idx, dm| {
         let sym_prefix = format!("pyc_m{idx}_");
-        let func_id_offset = next_func_offset;
-        next_func_offset = next_func_offset.saturating_add(4096);
+        let func_id_offset = base_func_offset.saturating_add((idx as u32).saturating_mul(4096));
 
         let key = hash_module_cache_key(
             &dm.module_name,
@@ -652,6 +762,8 @@ pub fn build_project_executable(
             aot_options.optimize,
             eff_opt_level,
             aot_options.debug_info,
+            backend_tag,
+            target_tag,
             &dm.source_bytes,
             &stub_fingerprint,
         );
@@ -666,38 +778,61 @@ pub fn build_project_executable(
         };
 
         if obj_path.is_file() && !need_sub_emit {
-            cache_hits += 1;
-        } else {
-            let mut sub_aot = aot_options.clone();
-            sub_aot.source_path = Some(dm.file_path.clone());
-            let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
-            if sub_ir.functions.len() >= 4096 {
-                return Err(format!(
-                    "module '{}' exceeds 4096 functions per AOT unit",
-                    dm.module_name
-                ));
-            }
-            let compiled = compile_sub_module_object_ex(
-                &sub_ir,
-                &sym_prefix,
-                func_id_offset,
-                emit.clif,
-                aot_options.debug_info,
-            )?;
-            std::fs::write(&obj_path, &compiled.object_bytes).map_err(|e| {
-                format!(
-                    "failed to write cached object '{}': {e}",
-                    obj_path.display()
-                )
-            })?;
-            compiled_count += 1;
-            if need_sub_emit {
-                sub_irs_for_emit.push((spec.clone(), sub_ir, compiled.clif_ir));
-            }
+            return Ok(SubCompileResult {
+                spec,
+                obj_path,
+                cache_hit: true,
+                emit_data: None,
+            });
         }
 
-        sub_specs.push(spec);
-        obj_paths.push(obj_path);
+        let mut sub_aot = aot_options.clone();
+        sub_aot.source_path = Some(dm.file_path.clone());
+        let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
+        if sub_ir.functions.len() >= 4096 {
+            return Err(format!(
+                "module '{}' exceeds 4096 functions per AOT unit",
+                dm.module_name
+            ));
+        }
+        let compiled = compile_sub_module_object_with_backend(
+            &sub_ir,
+            &sym_prefix,
+            func_id_offset,
+            &aot_options,
+            emit.clif,
+        )?;
+        write_file_atomic(&obj_path, &compiled.object_bytes)?;
+        let emit_data = if need_sub_emit {
+            Some((sub_ir, compiled.clif_ir))
+        } else {
+            None
+        };
+        Ok(SubCompileResult {
+            spec,
+            obj_path,
+            cache_hit: false,
+            emit_data,
+        })
+    })?;
+
+    let mut sub_specs: Vec<AotModuleSpec> = Vec::with_capacity(sub_results.len());
+    let mut sub_irs_for_emit: Vec<(AotModuleSpec, IrModule, Option<String>)> = Vec::new();
+    let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(sub_results.len() + 1);
+    let mut cache_hits = 0usize;
+    let mut compiled_count = 0usize;
+
+    for res in sub_results {
+        if res.cache_hit {
+            cache_hits += 1;
+        } else {
+            compiled_count += 1;
+        }
+        if let Some((sub_ir, clif_ir)) = res.emit_data {
+            sub_irs_for_emit.push((res.spec.clone(), sub_ir, clif_ir));
+        }
+        sub_specs.push(res.spec);
+        obj_paths.push(res.obj_path);
     }
 
     // Compile `__main__` object (linking startup registration of all sub-modules, flags, and assets).
@@ -954,6 +1089,8 @@ pub fn build_project_executable(
         compiled_count,
         bundled_assets: options.assets.len(),
         emitted_files,
+        parallel_jobs,
+        linker_used: detected_linker_name().to_owned(),
     })
 }
 
@@ -1087,6 +1224,8 @@ fn hash_module_cache_key(
     optimize: bool,
     optimize_level: u8,
     debug_info: bool,
+    backend_tag: &str,
+    target_tag: &str,
     source_bytes: &[u8],
     stub_fingerprint: &str,
 ) -> String {
@@ -1106,6 +1245,10 @@ fn hash_module_cache_key(
     feed(b"|");
     feed(&func_id_offset.to_le_bytes());
     feed(&[u8::from(optimize), optimize_level, u8::from(debug_info)]);
+    feed(b"|");
+    feed(backend_tag.as_bytes());
+    feed(b"|");
+    feed(target_tag.as_bytes());
     feed(b"|");
     feed(source_bytes);
     feed(b"|");

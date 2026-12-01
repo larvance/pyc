@@ -14,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use pyc_ir::{
     BinOpKind, BlockId, CmpKind, IrFunction, IrInst, IrModule, IrOp, IrType, LocalId, Terminator,
-    ValueId,
+    UnaryOpKind, ValueId,
 };
 
 use crate::passes::visit_op_uses_pub;
@@ -24,14 +24,48 @@ const FUSED_OP_AXPBY: u8 = 1;
 const FUSED_OP_AXPBYPCZ: u8 = 2;
 const FUSED_OP_MUL_ADD: u8 = 3;
 const FUSED_OP_MUL_SUB: u8 = 4;
+
+const FUSED_RED_SUM: u8 = 0;
+const FUSED_RED_DOT: u8 = 1;
+const FUSED_RED_MIN: u8 = 2;
+const FUSED_RED_MAX: u8 = 3;
+const FUSED_RED_NORM2: u8 = 4;
+const FUSED_RED_EXT_MUL: u8 = 0x10;
+
+const FUSED_CMP_GT: u8 = 0;
+const FUSED_CMP_LT: u8 = 1;
+const FUSED_CMP_GTE: u8 = 2;
+const FUSED_CMP_LTE: u8 = 3;
+const FUSED_CMP_EQ: u8 = 4;
+const FUSED_CMP_NEQ: u8 = 5;
+const FUSED_WHERE_BUF_RHS: u8 = 0x10;
+const FUSED_WHERE_MASK_ONLY: u8 = 0x20;
+
 const SAFE_COMP_LEN: i64 = 100_000_000;
 
-/// Runs Phase 16 zero-copy buffer expression fusion across all functions in `module`.
+/// Runs Phase 16 & Phase 30 zero-copy multi-dtype buffer expression, reduction, and comprehension
+/// fusion across all functions in `module`.
 pub fn fuse_arrays_module(module: &mut IrModule) -> bool {
+    let mut defined_globals: FxHashSet<String> = FxHashSet::default();
+    for f in &module.functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrOp::StoreGlobal(ref name, _) = inst.op {
+                    defined_globals.insert(name.clone());
+                }
+            }
+        }
+    }
     let infos = crate::type_infer::infer_module(module);
     let mut changed = false;
     for (idx, func) in module.functions.iter_mut().enumerate() {
+        if fuse_reductions(func, &infos[idx], &defined_globals) {
+            changed = true;
+        }
         if fuse_operator_trees(func, &infos[idx]) {
+            changed = true;
+        }
+        if func.id != module.entry && fuse_where_comprehensions(func) {
             changed = true;
         }
         if func.id != module.entry && fuse_list_comprehensions(func) {
@@ -85,7 +119,12 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         for (ii, inst) in bb.insts.iter().enumerate() {
             def_loc.insert(inst.result, (bb.id, ii));
             def_inst.insert(inst.result, inst);
-            if matches!(inst.op, IrOp::FusedBufEval { .. }) {
+            if matches!(
+                inst.op,
+                IrOp::FusedBufEval { .. }
+                    | IrOp::FusedBufReduce { .. }
+                    | IrOp::FusedBufWhere { .. }
+            ) {
                 already_fused_blocks.insert(bb.id);
             }
             visit_op_uses_pub(&inst.op, |u| {
@@ -137,18 +176,21 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         }
     }
 
-    // Mark all blocks that are inside an existing FusedBufEval fallback branch so we don't re-fuse them!
+    // Mark all blocks that are inside an existing fused fallback branch so we don't re-fuse them!
     let mut skip_blocks: FxHashSet<BlockId> = already_fused_blocks.clone();
     {
         let mut stack: Vec<BlockId> = Vec::new();
         for bb in &func.blocks {
-            if bb
-                .insts
-                .iter()
-                .any(|i| matches!(i.op, IrOp::FusedBufEval { .. }))
-                && let Terminator::Branch {
-                    then_bb, else_bb, ..
-                } = bb.terminator
+            if bb.insts.iter().any(|i| {
+                matches!(
+                    i.op,
+                    IrOp::FusedBufEval { .. }
+                        | IrOp::FusedBufReduce { .. }
+                        | IrOp::FusedBufWhere { .. }
+                )
+            }) && let Terminator::Branch {
+                then_bb, else_bb, ..
+            } = bb.terminator
             {
                 // `then_bb` is the slow fallback chain (when `IsStopIter` is true), `else_bb` is fast merge!
                 // Walk from `then_bb` until reaching `else_bb`'s successor merge block.
@@ -183,10 +225,10 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         }
     }
 
-    // Search for a maximal single-use `DynBinOp(Add|Sub|Mul)` chain ending at `end_val`!
+    // Search for a maximal single-use `DynBinOp(Add|Sub|Mul|Div)` / `DynUnaryOp(Neg)` chain ending at `end_val`!
     // Each step in a Python expression is:
     //   `bb_k: ...; v_k = DynBinOp(...); chk = CheckExc; branch chk, unwind_bb, bb_{k+1}`
-    // where intermediate blocks `bb_1..bb_m` have `pred_count == 1` and only pure loads/consts + 1 DynBinOp!
+    // where intermediate blocks `bb_1..bb_m` have `pred_count == 1` and only pure loads/consts + 1 op!
     let mut candidate: Option<(BlockId, usize, BlockId, ValueId, FusedPlan, Vec<ValueId>)> = None;
 
     for bb in &func.blocks {
@@ -196,7 +238,11 @@ fn try_fuse_one_operator_tree(func: &mut IrFunction, info: &crate::type_infer::F
         for (ii, inst) in bb.insts.iter().enumerate() {
             if !matches!(
                 inst.op,
-                IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul, _, _)
+                IrOp::DynBinOp(
+                    BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div,
+                    _,
+                    _
+                ) | IrOp::DynUnaryOp(UnaryOpKind::Neg, _)
             ) {
                 continue;
             }
@@ -506,10 +552,14 @@ fn is_consumed_by_fusible_binop(
             continue;
         }
         for inst in &bb.insts {
-            if let IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul, a, b) = inst.op
-                && (a == v || b == v)
-            {
-                return true;
+            match inst.op {
+                IrOp::DynBinOp(
+                    BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div,
+                    a,
+                    b,
+                ) if a == v || b == v => return true,
+                IrOp::DynUnaryOp(UnaryOpKind::Neg, a) if a == v => return true,
+                _ => {}
             }
         }
     }
@@ -529,13 +579,8 @@ fn extract_fused_plan(
     op_count: &mut u32,
 ) -> Option<FusedPlan> {
     let inst = def_inst.get(&v)?;
-    let IrOp::DynBinOp(kind @ (BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul), a, b) = inst.op
-    else {
-        return None;
-    };
-
-    // Check `a * b +/- c` non-linear elementwise pattern first!
-    if matches!(kind, BinOpKind::Add | BinOpKind::Sub) {
+    if let IrOp::DynBinOp(kind @ (BinOpKind::Add | BinOpKind::Sub), a, b) = inst.op {
+        // Check `a * b +/- c` non-linear elementwise pattern first!
         let is_sub = kind == BinOpKind::Sub;
         if use_count.get(&a).copied().unwrap_or(0) == 1
             && let Some(da) = def_inst.get(&a)
@@ -557,6 +602,12 @@ fn extract_fused_plan(
                 is_sub,
             });
         }
+    } else if !matches!(
+        inst.op,
+        IrOp::DynBinOp(BinOpKind::Mul | BinOpKind::Div, _, _)
+            | IrOp::DynUnaryOp(UnaryOpKind::Neg, _)
+    ) {
+        return None;
     }
 
     // Otherwise recursively parse as a linear combination `sum(w_i * buf_i) + bias`!
@@ -741,6 +792,54 @@ fn collect_linear(
                 }
                 return false;
             }
+            IrOp::DynBinOp(BinOpKind::Div, a, b) => {
+                if let Some(&k) = const_f64.get(&b)
+                    && k != 0.0
+                    && k.is_finite()
+                {
+                    if !chain_blocks.contains(&bid) {
+                        chain_blocks.push(bid);
+                    }
+                    *op_count += 1;
+                    return collect_linear(
+                        a,
+                        scale / k,
+                        false,
+                        def_inst,
+                        def_loc,
+                        use_count,
+                        const_f64,
+                        pred_count,
+                        skip_blocks,
+                        chain_blocks,
+                        op_count,
+                        terms,
+                        bias,
+                    );
+                }
+                return false;
+            }
+            IrOp::DynUnaryOp(UnaryOpKind::Neg, a) => {
+                if !chain_blocks.contains(&bid) {
+                    chain_blocks.push(bid);
+                }
+                *op_count += 1;
+                return collect_linear(
+                    a,
+                    -scale,
+                    false,
+                    def_inst,
+                    def_loc,
+                    use_count,
+                    const_f64,
+                    pred_count,
+                    skip_blocks,
+                    chain_blocks,
+                    op_count,
+                    terms,
+                    bias,
+                );
+            }
             _ => {}
         }
     }
@@ -811,10 +910,13 @@ fn verify_linear_chain(
         visited += 1;
         let bb = &func.blocks[cur.index()];
         let check_from = if cur == start_bb {
-            // Find first DynBinOp in `start_bb`.
-            bb.insts
-                .iter()
-                .position(|i| matches!(i.op, IrOp::DynBinOp(_, _, _)))?
+            // Find first DynBinOp or DynUnaryOp(Neg) in `start_bb`.
+            bb.insts.iter().position(|i| {
+                matches!(
+                    i.op,
+                    IrOp::DynBinOp(_, _, _) | IrOp::DynUnaryOp(UnaryOpKind::Neg, _)
+                )
+            })?
         } else {
             0
         };
@@ -826,6 +928,7 @@ fn verify_linear_chain(
         for inst in &bb.insts[check_from..check_to] {
             match inst.op {
                 IrOp::DynBinOp(_, _, _)
+                | IrOp::DynUnaryOp(UnaryOpKind::Neg, _)
                 | IrOp::CheckExc
                 | IrOp::LoadLocal(_)
                 | IrOp::ConstFloat(_)
@@ -859,10 +962,12 @@ fn verify_linear_chain(
         _ => return None,
     };
 
-    let start_ii = func.blocks[start_bb.index()]
-        .insts
-        .iter()
-        .position(|i| matches!(i.op, IrOp::DynBinOp(_, _, _)))?;
+    let start_ii = func.blocks[start_bb.index()].insts.iter().position(|i| {
+        matches!(
+            i.op,
+            IrOp::DynBinOp(_, _, _) | IrOp::DynUnaryOp(UnaryOpKind::Neg, _)
+        )
+    })?;
 
     Some((start_bb, start_ii, after_bb))
 }
@@ -885,6 +990,7 @@ struct CompSite {
     app_bb: BlockId,
     app_ii: usize,
     app_val: ValueId,
+    alloc_is_i64: bool,
 }
 
 fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
@@ -893,7 +999,7 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
     // Look for a block `pre_bb` that ends with:
     //   `ml = MakeList([]); StoreLocal(out_loc, ml); ... StoreLocal(__range_i, 0); StoreLocal(__range_stop, stop); jump header_bb`
     // where the loop at `header_bb` has ONE `ListAppend(LoadLocal(out_loc), val)` and NO other
-    // modification to `out_loc`, and `val` is a float-like expression over `GetItem`s!
+    // modification to `out_loc`, and `val` is a float-like or int-like expression over `GetItem`s!
     let mut def_op: FxHashMap<ValueId, IrOp> = FxHashMap::default();
     let mut def_ty: FxHashMap<ValueId, IrType> = FxHashMap::default();
     for bb in &func.blocks {
@@ -965,6 +1071,7 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
         let mut valid = true;
         let mut has_getitem = false;
         let mut has_float_hint = false;
+        let mut has_int_hint = false;
 
         for &lb in &loop_blocks {
             for (ii, inst) in func.blocks[lb.index()].insts.iter().enumerate() {
@@ -985,8 +1092,30 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                     IrOp::ConstFloat(_)
                     | IrOp::BoxFloat(_)
                     | IrOp::FloatAdd(_, _)
-                    | IrOp::FloatMul(_, _) => {
+                    | IrOp::FloatSub(_, _)
+                    | IrOp::FloatMul(_, _)
+                    | IrOp::FloatDiv(_, _)
+                    | IrOp::FloatCmp(_, _, _) => {
                         has_float_hint = true;
+                    }
+                    IrOp::DynBinOp(
+                        BinOpKind::BitXor
+                        | BinOpKind::BitAnd
+                        | BinOpKind::BitOr
+                        | BinOpKind::FloorDiv
+                        | BinOpKind::Mod,
+                        _,
+                        _,
+                    ) => {
+                        has_int_hint = true;
+                    }
+                    IrOp::DynBinOp(BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul, a, b)
+                    | IrOp::DynCmp(_, a, b) => {
+                        if matches!(def_op.get(a), Some(IrOp::BoxInt(_)))
+                            || matches!(def_op.get(b), Some(IrOp::BoxInt(_)))
+                        {
+                            has_int_hint = true;
+                        }
                     }
                     IrOp::StoreLocal(loc, _) if *loc == out_loc => {
                         valid = false;
@@ -999,7 +1128,8 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                     | IrOp::DelItem(_, _)
                     | IrOp::StoreGlobal(_, _)
                     | IrOp::PinBuffer { .. }
-                    | IrOp::BufAllocF64(_) => {
+                    | IrOp::BufAllocF64(_)
+                    | IrOp::BufAllocI64(_) => {
                         valid = false;
                         break;
                     }
@@ -1013,7 +1143,7 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
 
         if valid
             && has_getitem
-            && has_float_hint
+            && (has_float_hint || has_int_hint)
             && let Some((app_bb, app_ii, app_val)) = append_site
         {
             target_site = Some(CompSite {
@@ -1025,6 +1155,7 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
                 app_bb,
                 app_ii,
                 app_val,
+                alloc_is_i64: !has_float_hint && has_int_hint,
             });
             break;
         }
@@ -1039,15 +1170,16 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
         app_bb,
         app_ii,
         app_val,
+        alloc_is_i64,
     }) = target_site
     {
         // Rewrite into a guarded preallocated fast path:
         //   Preheader: check `stop` is `i64` (via `IsInt` if `Dyn`) and `0 <= stop <= SAFE_COMP_LEN`.
-        //   Fast path: `out_loc = BufAllocF64(stop)` -> jump to cloned fast loop where `ListAppend(out, val)`
+        //   Fast path: `out_loc = BufAllocF64/I64(stop)` -> jump to cloned fast loop where `ListAppend(out, val)`
         //              is replaced by `SetItem(out, BoxInt(LoadLocal(cur_loc)), val)`!
         //              (Then `loop_opt` immediately sees a pure `SetItem`/`GetItem` loop on `out_loc`
         //               and all input buffers, pins them ALL, proves 1D BCE, and emits 100% unboxed
-        //               `BufLoadF64` + `FloatMul`/`FloatAdd` + `BufStoreF64` with ZERO FFI calls!!)
+        //               `BufLoad*` + arithmetic + `BufStore*` with ZERO FFI calls!)
         //   Slow path: untouched original `header_bb` (`MakeList([])` + `ListAppend`)!
         let loop_blocks = collect_simple_loop_blocks(func, header_bb);
         let mut body_sorted: Vec<BlockId> = loop_blocks.iter().copied().collect();
@@ -1112,8 +1244,13 @@ fn fuse_list_comprehensions(func: &mut IrFunction) -> bool {
             },
         );
 
-        // Pre-allocate homogeneous `ListStorage::Float64(vec![0.0; stop])` ONCE!
-        let buf = func.emit(alloc_bb, IrType::Dyn, IrOp::BufAllocF64(stop_i64_v));
+        // Pre-allocate homogeneous `ListStorage::{Float64,Int64}` ONCE!
+        let alloc_op = if alloc_is_i64 {
+            IrOp::BufAllocI64(stop_i64_v)
+        } else {
+            IrOp::BufAllocF64(stop_i64_v)
+        };
+        let buf = func.emit(alloc_bb, IrType::Dyn, alloc_op);
         func.emit(alloc_bb, IrType::Dyn, IrOp::StoreLocal(out_loc, buf));
 
         // Captured (closure cell) variables that the loop only reads are hoisted ONCE into plain
@@ -1323,4 +1460,893 @@ fn collect_simple_loop_blocks(func: &IrFunction, header: BlockId) -> FxHashSet<B
         }
     }
     body
+}
+
+// =========================================================================
+// 3. Phase 30 Single-Pass Reduction Fusion (`sum`, `dot`, `norm2`, `min`, `max`)
+// =========================================================================
+
+fn fuse_reductions(
+    func: &mut IrFunction,
+    info: &crate::type_infer::FnTypeInfo,
+    defined_globals: &FxHashSet<String>,
+) -> bool {
+    let mut changed = false;
+    for _round in 0..8 {
+        if !try_fuse_one_reduction(func, info, defined_globals) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+struct ReduceCandidate {
+    start_bb: BlockId,
+    start_ii: usize,
+    call_bb: BlockId,
+    call_res: ValueId,
+    after_bb: BlockId,
+    op_tag: u8,
+    a: ValueId,
+    b: Option<ValueId>,
+}
+
+fn try_fuse_one_reduction(
+    func: &mut IrFunction,
+    info: &crate::type_infer::FnTypeInfo,
+    defined_globals: &FxHashSet<String>,
+) -> bool {
+    let mut use_count: FxHashMap<ValueId, u32> = FxHashMap::default();
+    let mut def_loc: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
+    let mut def_op: FxHashMap<ValueId, IrOp> = FxHashMap::default();
+    let mut pred_count: FxHashMap<BlockId, u32> = FxHashMap::default();
+    let mut skip_blocks: FxHashSet<BlockId> = FxHashSet::default();
+
+    for bb in &func.blocks {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            def_loc.insert(inst.result, (bb.id, ii));
+            def_op.insert(inst.result, inst.op.clone());
+            visit_op_uses_pub(&inst.op, |u| {
+                *use_count.entry(u).or_insert(0) += 1;
+            });
+        }
+        match &bb.terminator {
+            Terminator::Jump(t, args) => {
+                *pred_count.entry(*t).or_insert(0) += 1;
+                for &a in args {
+                    *use_count.entry(a).or_insert(0) += 1;
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+                then_args,
+                else_args,
+            } => {
+                *use_count.entry(*cond).or_insert(0) += 1;
+                *pred_count.entry(*then_bb).or_insert(0) += 1;
+                *pred_count.entry(*else_bb).or_insert(0) += 1;
+                for &a in then_args.iter().chain(else_args.iter()) {
+                    *use_count.entry(a).or_insert(0) += 1;
+                }
+            }
+            Terminator::Return(v) => {
+                *use_count.entry(*v).or_insert(0) += 1;
+            }
+            Terminator::Unreachable => {}
+        }
+    }
+
+    // Skip blocks inside existing fused fallback branches so we never re-fuse them.
+    {
+        let mut stack: Vec<BlockId> = Vec::new();
+        for bb in &func.blocks {
+            let has_fused = bb.insts.iter().any(|i| {
+                matches!(
+                    i.op,
+                    IrOp::FusedBufEval { .. }
+                        | IrOp::FusedBufReduce { .. }
+                        | IrOp::FusedBufWhere { .. }
+                )
+            });
+            if has_fused {
+                skip_blocks.insert(bb.id);
+                if let Terminator::Branch {
+                    then_bb, else_bb, ..
+                } = bb.terminator
+                {
+                    let stop_bb = match func.blocks[else_bb.index()].terminator {
+                        Terminator::Jump(t, _) => Some(t),
+                        _ => None,
+                    };
+                    stack.push(then_bb);
+                    while let Some(cur) = stack.pop() {
+                        if Some(cur) == stop_bb || !skip_blocks.insert(cur) {
+                            continue;
+                        }
+                        match func.blocks[cur.index()].terminator {
+                            Terminator::Jump(t, _) => stack.push(t),
+                            Terminator::Branch {
+                                then_bb: tb,
+                                else_bb: eb,
+                                ..
+                            } => {
+                                if tb != BlockId(1) {
+                                    stack.push(tb);
+                                }
+                                if eb != BlockId(1) {
+                                    stack.push(eb);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidate: Option<ReduceCandidate> = None;
+
+    for bb in &func.blocks {
+        if skip_blocks.contains(&bb.id) {
+            continue;
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let IrOp::CallDyn {
+                callee,
+                args,
+                kw_names,
+                kw_vals,
+            } = &inst.op
+            else {
+                continue;
+            };
+            if args.len() != 1 || !kw_names.is_empty() || !kw_vals.is_empty() {
+                continue;
+            }
+            let Some(IrOp::LoadGlobal(name)) = def_op.get(callee) else {
+                continue;
+            };
+            let base_tag = match name.as_str() {
+                "sum" => FUSED_RED_SUM,
+                "min" => FUSED_RED_MIN,
+                "max" => FUSED_RED_MAX,
+                _ => continue,
+            };
+            if defined_globals.contains(name.as_str()) {
+                continue;
+            }
+            let arg = args[0];
+            if info.val_types.get(&arg).is_some_and(|t| t.is_unboxed()) {
+                continue;
+            }
+
+            // Require clean post-call transition (`[CheckExc] + Branch` or direct `Jump`).
+            let rem = &bb.insts[ii + 1..];
+            let after_bb = match (rem, &bb.terminator) {
+                (
+                    [chk],
+                    Terminator::Branch {
+                        cond,
+                        else_bb,
+                        else_args,
+                        ..
+                    },
+                ) if matches!(chk.op, IrOp::CheckExc)
+                    && *cond == chk.result
+                    && else_args.is_empty() =>
+                {
+                    *else_bb
+                }
+                ([], Terminator::Jump(t, jargs)) if jargs.is_empty() => *t,
+                _ => continue,
+            };
+
+            // Check `sum(x * y)` -> zero-intermediate `FUSED_RED_DOT` / `FUSED_RED_NORM2`!
+            if base_tag == FUSED_RED_SUM
+                && use_count.get(&arg).copied().unwrap_or(0) == 1
+                && let Some(&IrOp::DynBinOp(BinOpKind::Mul, x, y)) = def_op.get(&arg)
+                && !info.val_types.get(&x).is_some_and(|t| t.is_unboxed())
+                && !info.val_types.get(&y).is_some_and(|t| t.is_unboxed())
+                && let Some(&(mul_bb, mul_ii)) = def_loc.get(&arg)
+                && !skip_blocks.contains(&mul_bb)
+            {
+                let is_pure_between = |op: &IrOp| {
+                    matches!(
+                        op,
+                        IrOp::LoadLocal(_)
+                            | IrOp::LoadGlobal(_)
+                            | IrOp::Copy(_)
+                            | IrOp::SetLine(_)
+                            | IrOp::CheckExc
+                    )
+                };
+                let chain_ok = if mul_bb == bb.id {
+                    mul_ii < ii
+                        && bb.insts[mul_ii + 1..ii]
+                            .iter()
+                            .all(|i| is_pure_between(&i.op))
+                } else if pred_count.get(&bb.id).copied().unwrap_or(0) == 1 {
+                    let mbb = &func.blocks[mul_bb.index()];
+                    let m_edge_ok = match &mbb.terminator {
+                        Terminator::Branch {
+                            else_bb, else_args, ..
+                        } => *else_bb == bb.id && else_args.is_empty(),
+                        Terminator::Jump(t, jargs) => *t == bb.id && jargs.is_empty(),
+                        _ => false,
+                    };
+                    m_edge_ok
+                        && mbb.insts[mul_ii + 1..]
+                            .iter()
+                            .all(|i| is_pure_between(&i.op))
+                        && bb.insts[..ii].iter().all(|i| is_pure_between(&i.op))
+                } else {
+                    false
+                };
+                if chain_ok {
+                    let same_var = x == y
+                        || matches!(
+                            (def_op.get(&x), def_op.get(&y)),
+                            (Some(IrOp::LoadLocal(lx)), Some(IrOp::LoadLocal(ly))) if lx == ly
+                        );
+                    let tag = if same_var {
+                        FUSED_RED_NORM2 | FUSED_RED_EXT_MUL
+                    } else {
+                        FUSED_RED_DOT | FUSED_RED_EXT_MUL
+                    };
+                    candidate = Some(ReduceCandidate {
+                        start_bb: mul_bb,
+                        start_ii: mul_ii,
+                        call_bb: bb.id,
+                        call_res: inst.result,
+                        after_bb,
+                        op_tag: tag,
+                        a: x,
+                        b: Some(y),
+                    });
+                    break;
+                }
+            }
+
+            // Direct 1-arg `sum(a)` / `min(a)` / `max(a)` reduction fusion.
+            candidate = Some(ReduceCandidate {
+                start_bb: bb.id,
+                start_ii: ii,
+                call_bb: bb.id,
+                call_res: inst.result,
+                after_bb,
+                op_tag: base_tag,
+                a: arg,
+                b: None,
+            });
+            break;
+        }
+        if candidate.is_some() {
+            break;
+        }
+    }
+
+    let Some(cand) = candidate else {
+        return false;
+    };
+
+    let fast_try_bb = func.new_block();
+    let fast_ok_bb = func.new_block();
+    let slow_entry_bb = func.new_block();
+    let slow_ok_bb = func.new_block();
+    let join_bb = func.new_block();
+
+    // Split `start_bb` at `start_ii`: tail moves into `slow_entry_bb`.
+    let tail = func.blocks[cand.start_bb.index()]
+        .insts
+        .split_off(cand.start_ii);
+    let orig_term = std::mem::replace(
+        &mut func.blocks[cand.start_bb.index()].terminator,
+        Terminator::Unreachable,
+    );
+    func.blocks[slow_entry_bb.index()].insts = tail;
+    func.blocks[slow_entry_bb.index()].terminator = orig_term;
+
+    // `start_bb`: CheckGlobalEpoch -> fast_try_bb vs slow_entry_bb.
+    let ep_ok = func.emit(cand.start_bb, IrType::Bool, IrOp::CheckGlobalEpoch);
+    func.terminate(
+        cand.start_bb,
+        Terminator::branch(ep_ok, fast_try_bb, slow_entry_bb),
+    );
+
+    // `fast_try_bb`: FusedBufReduce -> IsStopIter -> slow_entry_bb vs fast_ok_bb.
+    let b_arg = cand
+        .b
+        .unwrap_or_else(|| func.emit(fast_try_bb, IrType::Dyn, IrOp::ConstNone));
+    let fused_v = func.emit(
+        fast_try_bb,
+        IrType::Dyn,
+        IrOp::FusedBufReduce {
+            op_tag: cand.op_tag,
+            a: cand.a,
+            b: b_arg,
+        },
+    );
+    let is_fb = func.emit(fast_try_bb, IrType::Bool, IrOp::IsStopIter(fused_v));
+    func.terminate(
+        fast_try_bb,
+        Terminator::branch(is_fb, slow_entry_bb, fast_ok_bb),
+    );
+
+    // `fast_ok_bb` -> pass `fused_v` into `join_bb` SSA block param.
+    func.terminate(fast_ok_bb, Terminator::Jump(join_bb, vec![fused_v]));
+
+    // Rename slow call result and redirect its normal edge -> `slow_ok_bb`.
+    let actual_call_bb = if cand.call_bb == cand.start_bb {
+        slow_entry_bb
+    } else {
+        cand.call_bb
+    };
+    let slow_res = ValueId(func.next_value);
+    func.next_value = func.next_value.saturating_add(1);
+    for inst in &mut func.blocks[actual_call_bb.index()].insts {
+        if inst.result == cand.call_res {
+            inst.result = slow_res;
+        }
+    }
+    match &mut func.blocks[actual_call_bb.index()].terminator {
+        Terminator::Branch { else_bb, .. } if *else_bb == cand.after_bb => {
+            *else_bb = slow_ok_bb;
+        }
+        Terminator::Jump(t, _) if *t == cand.after_bb => {
+            *t = slow_ok_bb;
+        }
+        _ => return false,
+    }
+
+    // `slow_ok_bb` -> pass `slow_res` into `join_bb` SSA block param.
+    func.terminate(slow_ok_bb, Terminator::Jump(join_bb, vec![slow_res]));
+
+    // `join_bb` binds the original `call_res` SSA name via block parameter and jumps to `after_bb`.
+    func.blocks[join_bb.index()]
+        .params
+        .push((cand.call_res, IrType::Dyn));
+    func.terminate(join_bb, Terminator::jump(cand.after_bb));
+
+    true
+}
+
+// =========================================================================
+// 4. Phase 30 Masked Boolean & Ternary `where` Comprehension Fusion
+// =========================================================================
+
+#[derive(Copy, Clone, Debug)]
+enum ContainerSrc {
+    Local(LocalId),
+    Cell(LocalId),
+}
+
+struct WhereCompSite {
+    pre_bb: BlockId,
+    header_bb: BlockId,
+    exit_bb: BlockId,
+    out_loc: LocalId,
+    stop_loc: LocalId,
+    cmp_tag: u8,
+    a_src: ContainerSrc,
+    b_src: Option<ContainerSrc>,
+    x_src: Option<ContainerSrc>,
+    y_src: Option<ContainerSrc>,
+    thresh: f64,
+}
+
+fn fuse_where_comprehensions(func: &mut IrFunction) -> bool {
+    let mut changed = false;
+    for _round in 0..8 {
+        if !try_fuse_one_where_comprehension(func) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn cmp_kind_to_tag(kind: CmpKind) -> Option<u8> {
+    match kind {
+        CmpKind::Gt => Some(FUSED_CMP_GT),
+        CmpKind::Lt => Some(FUSED_CMP_LT),
+        CmpKind::GtE => Some(FUSED_CMP_GTE),
+        CmpKind::LtE => Some(FUSED_CMP_LTE),
+        CmpKind::Eq => Some(FUSED_CMP_EQ),
+        CmpKind::NotEq => Some(FUSED_CMP_NEQ),
+        _ => None,
+    }
+}
+
+fn flip_cmp_tag(tag: u8) -> u8 {
+    match tag {
+        FUSED_CMP_GT => FUSED_CMP_LT,
+        FUSED_CMP_LT => FUSED_CMP_GT,
+        FUSED_CMP_GTE => FUSED_CMP_LTE,
+        FUSED_CMP_LTE => FUSED_CMP_GTE,
+        other => other,
+    }
+}
+
+fn emit_load_container(func: &mut IrFunction, bb: BlockId, src: ContainerSrc) -> ValueId {
+    match src {
+        ContainerSrc::Local(loc) => func.emit(bb, IrType::Dyn, IrOp::LoadLocal(loc)),
+        ContainerSrc::Cell(cl) => {
+            let cv = func.emit(bb, IrType::Dyn, IrOp::LoadLocal(cl));
+            func.emit(bb, IrType::Dyn, IrOp::LoadCell(cv))
+        }
+    }
+}
+
+fn try_fuse_one_where_comprehension(func: &mut IrFunction) -> bool {
+    let mut def_op: FxHashMap<ValueId, IrOp> = FxHashMap::default();
+    let mut const_f64: FxHashMap<ValueId, f64> = FxHashMap::default();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            def_op.insert(inst.result, inst.op.clone());
+            match inst.op {
+                IrOp::ConstFloat(f) => {
+                    const_f64.insert(inst.result, f);
+                }
+                IrOp::ConstInt(k) => {
+                    const_f64.insert(inst.result, k as f64);
+                }
+                _ => {}
+            }
+        }
+    }
+    for _ in 0..2 {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrOp::BoxFloat(s) | IrOp::BoxInt(s) | IrOp::Copy(s) = inst.op
+                    && let Some(&f) = const_f64.get(&s)
+                {
+                    const_f64.insert(inst.result, f);
+                }
+            }
+        }
+    }
+
+    let mut target: Option<WhereCompSite> = None;
+
+    for bb in &func.blocks {
+        let Terminator::Jump(header_bb, _) = bb.terminator else {
+            continue;
+        };
+        if header_bb == bb.id {
+            continue;
+        }
+        let mut empty_list_loc: Option<LocalId> = None;
+        let mut range_i_loc: Option<LocalId> = None;
+        let mut range_stop_loc: Option<LocalId> = None;
+        for inst in &bb.insts {
+            if let IrOp::StoreLocal(loc, val) = inst.op {
+                if let Some(IrOp::MakeList(items)) = def_op.get(&val)
+                    && items.is_empty()
+                {
+                    empty_list_loc = Some(loc);
+                }
+                let lname = &func.locals[loc.index()].name;
+                if lname.starts_with("__range_i_") {
+                    let is_zero = match def_op.get(&val) {
+                        Some(IrOp::ConstInt(0)) => true,
+                        Some(IrOp::BoxInt(inner)) => {
+                            matches!(def_op.get(inner), Some(IrOp::ConstInt(0)))
+                        }
+                        _ => false,
+                    };
+                    if is_zero {
+                        range_i_loc = Some(loc);
+                    }
+                } else if lname.starts_with("__range_stop_") {
+                    range_stop_loc = Some(loc);
+                }
+            }
+        }
+        let (Some(out_loc), Some(cur_loc), Some(stop_loc)) =
+            (empty_list_loc, range_i_loc, range_stop_loc)
+        else {
+            continue;
+        };
+        if func.locals[out_loc.index()].is_cell {
+            continue;
+        }
+
+        let loop_blocks = collect_simple_loop_blocks(func, header_bb);
+        if loop_blocks.is_empty() || loop_blocks.contains(&bb.id) {
+            continue;
+        }
+        // Identify exit block from `header_bb` (`IntCmp(Lt)` / `DynCmp(Lt)` branch leaving loop,
+        // allowing one `CheckExc` hop `header_bb -> cmp_truthy_bb -> (body_bb, exit_bb)`).
+        let hbb = &func.blocks[header_bb.index()];
+        let has_lt = hbb.insts.iter().any(|i| {
+            matches!(
+                i.op,
+                IrOp::IntCmp(CmpKind::Lt, _, _) | IrOp::DynCmp(CmpKind::Lt, _, _)
+            )
+        });
+        if !has_lt {
+            continue;
+        }
+        let check_term_exit = |b: BlockId| -> Option<BlockId> {
+            let Terminator::Branch {
+                then_bb,
+                else_bb,
+                else_args,
+                ..
+            } = &func.blocks[b.index()].terminator
+            else {
+                return None;
+            };
+            if loop_blocks.contains(then_bb)
+                && !loop_blocks.contains(else_bb)
+                && *else_bb != BlockId(1)
+                && else_args.is_empty()
+            {
+                Some(*else_bb)
+            } else {
+                None
+            }
+        };
+        let exit_bb = if let Some(ex) = check_term_exit(header_bb) {
+            ex
+        } else if let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = hbb.terminator
+            && then_bb == BlockId(1)
+            && loop_blocks.contains(&else_bb)
+            && let Some(ex) = check_term_exit(else_bb)
+        {
+            ex
+        } else {
+            continue;
+        };
+
+        // Scan loop body for side effects, stored locals, single ListAppend, and loop index var `i_loc`.
+        let mut stored_in_loop: FxHashSet<LocalId> = FxHashSet::default();
+        let mut stores_cell = false;
+        let mut append_val: Option<ValueId> = None;
+        let mut valid = true;
+        let mut i_loc_cand: Option<LocalId> = None;
+
+        for &lb in &loop_blocks {
+            for inst in &func.blocks[lb.index()].insts {
+                match &inst.op {
+                    IrOp::StoreLocal(loc, val) => {
+                        stored_in_loop.insert(*loc);
+                        if *loc == out_loc {
+                            valid = false;
+                            break;
+                        }
+                        if *loc != cur_loc && *loc != stop_loc {
+                            let is_from_cur = match def_op.get(val) {
+                                Some(IrOp::LoadLocal(l)) if *l == cur_loc => true,
+                                Some(IrOp::BoxInt(inner)) => {
+                                    matches!(def_op.get(inner), Some(IrOp::LoadLocal(l)) if *l == cur_loc)
+                                }
+                                _ => false,
+                            };
+                            if is_from_cur {
+                                i_loc_cand = Some(*loc);
+                            }
+                        }
+                    }
+                    IrOp::StoreCell(_, _) => {
+                        stores_cell = true;
+                    }
+                    IrOp::ListAppend(arr, val) => {
+                        if matches!(def_op.get(arr), Some(IrOp::LoadLocal(l)) if *l == out_loc)
+                            && append_val.is_none()
+                        {
+                            append_val = Some(*val);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    IrOp::CallDirect { .. }
+                    | IrOp::CallDyn { .. }
+                    | IrOp::CallDynEx { .. }
+                    | IrOp::CallMethod { .. }
+                    | IrOp::SetItem(_, _, _)
+                    | IrOp::DelItem(_, _)
+                    | IrOp::StoreGlobal(_, _)
+                    | IrOp::PinBuffer { .. }
+                    | IrOp::BufAllocF64(_)
+                    | IrOp::BufAllocI64(_)
+                    | IrOp::FusedBufWhere { .. } => {
+                        valid = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        let Some(app_v) = append_val else {
+            continue;
+        };
+        if !valid {
+            continue;
+        }
+
+        // Verify loop index variables (`cur_loc`, `i_loc_cand`) are NOT read outside `loop_blocks`.
+        let mut index_leaks = false;
+        for obb in &func.blocks {
+            if loop_blocks.contains(&obb.id) || obb.id == bb.id {
+                continue;
+            }
+            for inst in &obb.insts {
+                if let IrOp::LoadLocal(l) = inst.op
+                    && (l == cur_loc || Some(l) == i_loc_cand)
+                {
+                    index_leaks = true;
+                    break;
+                }
+            }
+            if index_leaks {
+                break;
+            }
+        }
+        if index_leaks {
+            continue;
+        }
+
+        let is_loop_idx = |v: ValueId| -> bool {
+            let inner = match def_op.get(&v) {
+                Some(IrOp::BoxInt(x) | IrOp::Copy(x)) => *x,
+                _ => v,
+            };
+            matches!(def_op.get(&inner), Some(IrOp::LoadLocal(l)) if *l == cur_loc || Some(*l) == i_loc_cand)
+        };
+
+        let resolve_container = |v: ValueId| -> Option<ContainerSrc> {
+            let v = match def_op.get(&v) {
+                Some(IrOp::Copy(s)) => *s,
+                _ => v,
+            };
+            match def_op.get(&v) {
+                Some(IrOp::LoadLocal(loc))
+                    if !stored_in_loop.contains(loc) && !func.locals[loc.index()].is_cell =>
+                {
+                    Some(ContainerSrc::Local(*loc))
+                }
+                Some(IrOp::LoadCell(cv)) if !stores_cell => {
+                    if let Some(IrOp::LoadLocal(cl)) = def_op.get(cv)
+                        && func.locals[cl.index()].is_cell
+                        && !stored_in_loop.contains(cl)
+                    {
+                        Some(ContainerSrc::Cell(*cl))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let resolve_indexed = |v: ValueId| -> Option<ContainerSrc> {
+            let v = match def_op.get(&v) {
+                Some(IrOp::Copy(s) | IrOp::UnboxFloat(s) | IrOp::UnboxInt(s)) => *s,
+                _ => v,
+            };
+            let Some(&IrOp::GetItem(cont, idx)) = def_op.get(&v) else {
+                return None;
+            };
+            if !is_loop_idx(idx) {
+                return None;
+            }
+            resolve_container(cont)
+        };
+
+        let match_cmp_val = |v: ValueId| -> Option<(u8, ContainerSrc, Option<ContainerSrc>, f64)> {
+            let inner = match def_op.get(&v) {
+                Some(IrOp::BoxBool(x) | IrOp::Copy(x)) => *x,
+                _ => v,
+            };
+            let (kind, lhs, rhs) = match def_op.get(&inner) {
+                Some(
+                    &(IrOp::DynCmp(k, a, b) | IrOp::FloatCmp(k, a, b) | IrOp::IntCmp(k, a, b)),
+                ) => (k, a, b),
+                _ => return None,
+            };
+            let base_tag = cmp_kind_to_tag(kind)?;
+            if let Some(a_src) = resolve_indexed(lhs) {
+                if let Some(b_src) = resolve_indexed(rhs) {
+                    return Some((base_tag | FUSED_WHERE_BUF_RHS, a_src, Some(b_src), 0.0));
+                }
+                if let Some(&th) = const_f64.get(&rhs) {
+                    return Some((base_tag, a_src, None, th));
+                }
+            } else if let Some(&th) = const_f64.get(&lhs)
+                && let Some(a_src) = resolve_indexed(rhs)
+            {
+                return Some((flip_cmp_tag(base_tag), a_src, None, th));
+            }
+            None
+        };
+
+        // Case 1: Boolean mask comprehension `[a[i] <cmp> (b[i]|thresh) for i in range(n)]`!
+        if let Some((tag, a_src, b_src, thresh)) = match_cmp_val(app_v) {
+            target = Some(WhereCompSite {
+                pre_bb: bb.id,
+                header_bb,
+                exit_bb,
+                out_loc,
+                stop_loc,
+                cmp_tag: tag | FUSED_WHERE_MASK_ONLY,
+                a_src,
+                b_src,
+                x_src: None,
+                y_src: None,
+                thresh,
+            });
+            break;
+        }
+
+        // Case 2: Ternary `where` comprehension `[x[i] if a[i] <cmp> (b[i]|thresh) else y[i] for i in range(n)]`!
+        if let Some(&IrOp::LoadLocal(ifexp_loc)) = def_op.get(&app_v)
+            && func.locals[ifexp_loc.index()].name.starts_with("__ifexp")
+        {
+            // Find the branch inside `loop_blocks` driven by `DynTruthy(cmp_val)` or `cmp_val`.
+            let mut matched_ifexp = None;
+            for &lb in &loop_blocks {
+                if lb == header_bb {
+                    continue;
+                }
+                if let Terminator::Branch {
+                    cond,
+                    then_bb: tb,
+                    else_bb: eb,
+                    ..
+                } = func.blocks[lb.index()].terminator
+                {
+                    let cmp_v = match def_op.get(&cond) {
+                        Some(&IrOp::DynTruthy(t)) => t,
+                        _ => cond,
+                    };
+                    let Some((tag, a_src, b_src, thresh)) = match_cmp_val(cmp_v) else {
+                        continue;
+                    };
+                    // Extract the value stored into `ifexp_loc` along `tb` and `eb` (allowing
+                    // one `CheckExc` block split between `GetItem` and `StoreLocal(ifexp_loc)`).
+                    let find_stored_getitem = |start: BlockId| -> Option<ContainerSrc> {
+                        let mut cur = start;
+                        for _ in 0..3 {
+                            let cbb = &func.blocks[cur.index()];
+                            for inst in &cbb.insts {
+                                if let IrOp::StoreLocal(loc, sv) = inst.op
+                                    && loc == ifexp_loc
+                                {
+                                    return resolve_indexed(sv);
+                                }
+                            }
+                            match cbb.terminator {
+                                Terminator::Branch {
+                                    then_bb: utb,
+                                    else_bb: neb,
+                                    ..
+                                } if utb == BlockId(1) && loop_blocks.contains(&neb) => {
+                                    cur = neb;
+                                }
+                                Terminator::Jump(nt, _) if loop_blocks.contains(&nt) => {
+                                    cur = nt;
+                                }
+                                _ => break,
+                            }
+                        }
+                        None
+                    };
+                    if let (Some(x_src), Some(y_src)) =
+                        (find_stored_getitem(tb), find_stored_getitem(eb))
+                    {
+                        matched_ifexp = Some((tag, a_src, b_src, x_src, y_src, thresh));
+                        break;
+                    }
+                }
+            }
+            if let Some((tag, a_src, b_src, x_src, y_src, thresh)) = matched_ifexp {
+                target = Some(WhereCompSite {
+                    pre_bb: bb.id,
+                    header_bb,
+                    exit_bb,
+                    out_loc,
+                    stop_loc,
+                    cmp_tag: tag,
+                    a_src,
+                    b_src,
+                    x_src: Some(x_src),
+                    y_src: Some(y_src),
+                    thresh,
+                });
+                break;
+            }
+        }
+    }
+
+    let Some(site) = target else {
+        return false;
+    };
+
+    // Materialize preheader guard -> `FusedBufWhere` -> `IsStopIter` -> `exit_bb` (fast) vs `header_bb` (slow)!
+    let guard_bb = func.new_block();
+    let mut cur_g = guard_bb;
+    let stop_i64_v = if func.locals[site.stop_loc.index()].ty == IrType::Int64 {
+        func.emit(cur_g, IrType::Int64, IrOp::LoadLocal(site.stop_loc))
+    } else {
+        let dv = func.emit(cur_g, IrType::Dyn, IrOp::LoadLocal(site.stop_loc));
+        let is_i = func.emit(cur_g, IrType::Bool, IrOp::IsInt(dv));
+        let ub = func.new_block();
+        func.terminate(cur_g, Terminator::branch(is_i, ub, site.header_bb));
+        cur_g = ub;
+        func.emit(cur_g, IrType::Int64, IrOp::UnboxInt(dv))
+    };
+
+    let z0 = func.emit(cur_g, IrType::Int64, IrOp::ConstInt(0));
+    let ge0 = func.emit(
+        cur_g,
+        IrType::Bool,
+        IrOp::IntCmp(CmpKind::GtE, stop_i64_v, z0),
+    );
+    let chk_hi = func.new_block();
+    func.terminate(cur_g, Terminator::branch(ge0, chk_hi, site.header_bb));
+    cur_g = chk_hi;
+
+    let max_v = func.emit(cur_g, IrType::Int64, IrOp::ConstInt(SAFE_COMP_LEN));
+    let le_max = func.emit(
+        cur_g,
+        IrType::Bool,
+        IrOp::IntCmp(CmpKind::LtE, stop_i64_v, max_v),
+    );
+    let eval_bb = func.new_block();
+    func.terminate(cur_g, Terminator::branch(le_max, eval_bb, site.header_bb));
+
+    let dummy_none = func.emit(eval_bb, IrType::Dyn, IrOp::ConstNone);
+    let a_v = emit_load_container(func, eval_bb, site.a_src);
+    let b_v = match site.b_src {
+        Some(bs) => emit_load_container(func, eval_bb, bs),
+        None => dummy_none,
+    };
+    let x_v = match site.x_src {
+        Some(xs) => emit_load_container(func, eval_bb, xs),
+        None => dummy_none,
+    };
+    let y_v = match site.y_src {
+        Some(ys) => emit_load_container(func, eval_bb, ys),
+        None => dummy_none,
+    };
+    let res_v = func.emit(
+        eval_bb,
+        IrType::Dyn,
+        IrOp::FusedBufWhere {
+            cmp_tag: site.cmp_tag,
+            a: a_v,
+            b: b_v,
+            x: x_v,
+            y: y_v,
+            thresh: site.thresh,
+            limit: stop_i64_v,
+        },
+    );
+    let is_fb = func.emit(eval_bb, IrType::Bool, IrOp::IsStopIter(res_v));
+    let fast_store_bb = func.new_block();
+    func.terminate(
+        eval_bb,
+        Terminator::branch(is_fb, site.header_bb, fast_store_bb),
+    );
+
+    func.emit(
+        fast_store_bb,
+        IrType::Dyn,
+        IrOp::StoreLocal(site.out_loc, res_v),
+    );
+    func.terminate(fast_store_bb, Terminator::jump(site.exit_bb));
+    func.terminate(site.pre_bb, Terminator::jump(guard_bb));
+
+    true
 }

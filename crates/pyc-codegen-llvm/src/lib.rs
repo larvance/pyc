@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use pyc_ir::{
-    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, MathBinaryOp,
-    MathUnaryOp, NativeTy, Terminator, UnaryOpKind, ValueId,
+    BinOpKind, BlockId, CmpKind, FuncId, IrFunction, IrInst, IrModule, IrOp, IrType, LocalId,
+    MathBinaryOp, MathUnaryOp, NativeTy, Terminator, UnaryOpKind, ValueId,
 };
 use pyc_rt::PyVal;
 use pyc_rt::ops::{
@@ -507,6 +507,26 @@ pub fn compile_ir_to_llvm_object_ex(
     config: &LlvmStartupConfig,
 ) -> Result<CompiledLlvmObject, String> {
     let ll_text = emit_llvm_ir_ex(ir_module, main_file, main_pkg, sub_modules, config);
+    compile_ll_text_to_object(ll_text, capture_ir, config)
+}
+
+/// Compiles a sub-module (`without main()`) via textual LLVM IR -> `clang -O3 -c` -> native `.o` bytes.
+pub fn compile_sub_module_llvm_object_ex(
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    func_id_offset: u32,
+    capture_ir: bool,
+    config: &LlvmStartupConfig,
+) -> Result<CompiledLlvmObject, String> {
+    let ll_text = emit_sub_module_llvm_ir(ir_module, sym_prefix, func_id_offset, config);
+    compile_ll_text_to_object(ll_text, capture_ir, config)
+}
+
+fn compile_ll_text_to_object(
+    ll_text: String,
+    capture_ir: bool,
+    config: &LlvmStartupConfig,
+) -> Result<CompiledLlvmObject, String> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir();
     let ll_path = tmp_dir.join(format!("pyc_llvm_{}_{seq}.ll", std::process::id()));
@@ -559,6 +579,16 @@ struct DebugUnitIds {
     sub_ty: usize,
     dwarf_ver: usize,
     dbg_ver: usize,
+}
+
+#[derive(Default)]
+struct SimdHints {
+    /// `ValueId`s produced directly by `IrOp::PinBuffer` (have hoisted `%pin_p_{v}` in their def block).
+    pin_direct: FxHashSet<ValueId>,
+    /// Pre-formatted LLVM alias metadata suffix (e.g. `, !alias.scope !12, !noalias !13`) keyed by `ptr: ValueId`.
+    ptr_alias_md: FxHashMap<ValueId, String>,
+    /// Back-edges `(from_bb, target_bb)` that should receive `, !llvm.loop !{md}`.
+    vec_backedges: FxHashMap<(BlockId, BlockId), usize>,
 }
 
 struct ModuleEmitter {
@@ -715,6 +745,18 @@ impl ModuleEmitter {
         id
     }
 
+    fn alloc_distinct_self_md(&mut self, rest: &str) -> usize {
+        let id = self.metadata.len();
+        self.metadata
+            .push(format!("!{id} = distinct !{{!{id}, {rest}}}"));
+        id
+    }
+
+    fn alloc_loop_vec_md(&mut self) -> usize {
+        let enable = self.alloc_md("!{!\"llvm.loop.vectorize.enable\", i1 true}".to_owned());
+        self.alloc_distinct_self_md(&format!("!{enable}"))
+    }
+
     fn emit_header_decls(&mut self, sub_modules: &[LlvmSubModuleSpec], target_triple: &str) {
         let _ = writeln!(
             self.globals,
@@ -860,8 +902,11 @@ impl ModuleEmitter {
              declare void @pyc_rt_pgo_record_branch(ptr, i64, i32, i8)\n\
              declare void @pyc_rt_pgo_record_call(ptr, i64, i32, i64)\n\
              declare i64 @pyc_rt_buf_alloc_f64(i64)\n\
+             declare i64 @pyc_rt_buf_alloc_i64(i64)\n\
              declare i64 @pyc_rt_fused_dot_f64(i64, i64)\n\
              declare i64 @pyc_rt_fused_buf_eval(i8, i64, i64, i64, double, double, double, double)\n\
+             declare i64 @pyc_rt_fused_buf_reduce(i8, i64, i64)\n\
+             declare i64 @pyc_rt_fused_buf_where(i8, i64, i64, i64, i64, double, i64)\n\
              declare i64 @pyc_rt_native_resolve(ptr, i64, ptr, i64)\n\
              declare i64 @pyc_rt_native_arg_i64(i64)\n\
              declare double @pyc_rt_native_arg_f64(i64)\n\
@@ -1002,6 +1047,300 @@ impl ModuleEmitter {
             && ir_fn.frame_layout.is_none()
     }
 
+    fn compute_simd_hints(
+        &mut self,
+        ir_fn: &IrFunction,
+        rpo: &[BlockId],
+        rpo_pos: &FxHashMap<BlockId, usize>,
+    ) -> SimdHints {
+        let mut hints = SimdHints::default();
+
+        // 1. Collect def_op, local stores, and uses across reachable blocks.
+        let mut def_op: FxHashMap<ValueId, &IrOp> = FxHashMap::default();
+        let mut local_stores: FxHashMap<LocalId, Vec<ValueId>> = FxHashMap::default();
+        let mut val_uses: FxHashMap<ValueId, Vec<&IrOp>> = FxHashMap::default();
+        let mut pins: Vec<(ValueId, ValueId)> = Vec::new();
+        let mut has_any_buf_op = false;
+
+        for &bid in rpo {
+            let bb = &ir_fn.blocks[bid.index()];
+            for inst in &bb.insts {
+                def_op.insert(inst.result, &inst.op);
+                if let IrOp::StoreLocal(loc, sv) = inst.op {
+                    local_stores.entry(loc).or_default().push(sv);
+                }
+                if let IrOp::PinBuffer { container, .. } = inst.op {
+                    hints.pin_direct.insert(inst.result);
+                    pins.push((inst.result, container));
+                }
+                if matches!(
+                    inst.op,
+                    IrOp::BufLoadBool(_, _)
+                        | IrOp::BufLoadI64(_, _)
+                        | IrOp::BufLoadF64(_, _)
+                        | IrOp::BufLoadU8(_, _)
+                        | IrOp::BufLoadI32(_, _)
+                        | IrOp::BufLoadF32(_, _)
+                        | IrOp::BufStoreBool(_, _, _)
+                        | IrOp::BufStoreI64(_, _, _)
+                        | IrOp::BufStoreF64(_, _, _)
+                        | IrOp::BufStoreU8(_, _, _)
+                        | IrOp::BufStoreI32(_, _, _)
+                        | IrOp::BufStoreF32(_, _, _)
+                ) {
+                    has_any_buf_op = true;
+                }
+                for_each_op_val_llvm(&inst.op, |u| {
+                    val_uses.entry(u).or_default().push(&inst.op);
+                });
+            }
+        }
+
+        if !has_any_buf_op {
+            return hints;
+        }
+
+        // Helper: check if an SSA value is directly created by a fresh list/buffer allocation.
+        let is_direct_fresh_alloc = |v: ValueId| -> bool {
+            match def_op.get(&v).copied() {
+                Some(IrOp::BufAllocF64(_) | IrOp::BufAllocI64(_) | IrOp::MakeList(_)) => true,
+                Some(IrOp::DynBinOp(BinOpKind::Mul, a, b)) => {
+                    matches!(def_op.get(a).copied(), Some(IrOp::MakeList(_)))
+                        || matches!(def_op.get(b).copied(), Some(IrOp::MakeList(_)))
+                }
+                _ => false,
+            }
+        };
+
+        // Helper: check that all uses of `v` stay strictly non-escaping (never aliased to another
+        // container/local/call except optional single owner `owner_loc`).
+        let is_non_escaping_val = |v: ValueId, owner_loc: Option<LocalId>| -> bool {
+            val_uses.get(&v).is_none_or(|uses| {
+                uses.iter().all(|op| match op {
+                    IrOp::PinBuffer { container, .. } => *container == v,
+                    IrOp::GetItem(cont, idx) => *cont == v && *idx != v,
+                    IrOp::SetItem(cont, idx, val) => *cont == v && *idx != v && *val != v,
+                    IrOp::ListAppend(cont, val) | IrOp::TryListAppend(cont, val) => {
+                        *cont == v && *val != v
+                    }
+                    IrOp::FastLen(cont) | IrOp::SeqLen(cont) => *cont == v,
+                    IrOp::StoreLocal(loc, _) => owner_loc == Some(*loc),
+                    _ => false,
+                })
+            })
+        };
+
+        let local_loads_safe = |loc: LocalId| -> bool {
+            let decl = &ir_fn.locals[loc.index()];
+            if decl.is_param || decl.is_cell {
+                return false;
+            }
+            rpo.iter().all(|&bid| {
+                ir_fn.blocks[bid.index()].insts.iter().all(|inst| {
+                    if matches!(inst.op, IrOp::LoadLocal(l) if l == loc) {
+                        is_non_escaping_val(inst.result, Some(loc))
+                    } else {
+                        true
+                    }
+                })
+            })
+        };
+
+        // Classify each `PinBuffer`'s container for provable freshness (soundness rule: never
+        // emit `!noalias` between two arbitrary parameter buffers that could alias at runtime).
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        enum FreshRoot {
+            Local(LocalId),
+            Val(ValueId),
+        }
+
+        let mut pin_roots: Vec<Option<FreshRoot>> = Vec::with_capacity(pins.len());
+        for &(_, mut cont) in &pins {
+            for _ in 0..4 {
+                if let Some(IrOp::Copy(s)) = def_op.get(&cont).copied() {
+                    cont = *s;
+                } else {
+                    break;
+                }
+            }
+            let root = if is_direct_fresh_alloc(cont) {
+                // Collect distinct locals this fresh value is stored into (at most one allowed).
+                let mut stored_locs: Vec<LocalId> = Vec::new();
+                if let Some(uses) = val_uses.get(&cont) {
+                    for op in uses {
+                        if let IrOp::StoreLocal(loc, _) = op
+                            && !stored_locs.contains(loc)
+                        {
+                            stored_locs.push(*loc);
+                        }
+                    }
+                }
+                match stored_locs.as_slice() {
+                    [] if is_non_escaping_val(cont, None) => Some(FreshRoot::Val(cont)),
+                    [loc] if is_non_escaping_val(cont, Some(*loc)) && local_loads_safe(*loc) => {
+                        Some(FreshRoot::Local(*loc))
+                    }
+                    _ => None,
+                }
+            } else if let Some(&IrOp::LoadLocal(loc)) = def_op.get(&cont).copied() {
+                let stores = local_stores.get(&loc);
+                let all_fresh = local_loads_safe(loc)
+                    && stores.is_some_and(|svs| {
+                        !svs.is_empty()
+                            && svs.iter().all(|&sv| {
+                                is_direct_fresh_alloc(sv) && is_non_escaping_val(sv, Some(loc))
+                            })
+                    });
+                if all_fresh {
+                    Some(FreshRoot::Local(loc))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            pin_roots.push(root);
+        }
+
+        // 2. Emit `!alias.scope` + `!noalias` metadata for all provably disjoint pinned buffers.
+        let has_disjoint_pair = (0..pins.len()).any(|i| {
+            ((i + 1)..pins.len()).any(|j| {
+                (pin_roots[i].is_some() || pin_roots[j].is_some()) && pin_roots[i] != pin_roots[j]
+            })
+        });
+        if has_disjoint_pair {
+            let domain_md = self.alloc_distinct_self_md("!\"pyc.buf.domain\"");
+            let mut scope_mds: Vec<usize> = Vec::with_capacity(pins.len());
+            for i in 0..pins.len() {
+                let smd = self.alloc_distinct_self_md(&format!("!{domain_md}, !\"pyc.buf.{i}\""));
+                scope_mds.push(smd);
+            }
+            let mut pin_suffix: FxHashMap<ValueId, String> = FxHashMap::default();
+            for (i, &(pin_val, _)) in pins.iter().enumerate() {
+                let mut others: Vec<String> = Vec::new();
+                for (j, &smd_j) in scope_mds.iter().enumerate() {
+                    if i != j
+                        && (pin_roots[i].is_some() || pin_roots[j].is_some())
+                        && pin_roots[i] != pin_roots[j]
+                    {
+                        others.push(format!("!{smd_j}"));
+                    }
+                }
+                if !others.is_empty() {
+                    let slist = self.alloc_md(format!("!{{!{}}}", scope_mds[i]));
+                    let nalist = self.alloc_md(format!("!{{{}}}", others.join(", ")));
+                    pin_suffix.insert(
+                        pin_val,
+                        format!(", !alias.scope !{slist}, !noalias !{nalist}"),
+                    );
+                }
+            }
+            // Propagate alias metadata from `PinBuffer` results through `Copy` and single-pin `LoadLocal`.
+            let mut loc_to_pin: FxHashMap<LocalId, ValueId> = FxHashMap::default();
+            for (&loc, svs) in &local_stores {
+                if !svs.is_empty()
+                    && svs.iter().all(|&sv| sv == svs[0])
+                    && pin_suffix.contains_key(&svs[0])
+                {
+                    loc_to_pin.insert(loc, svs[0]);
+                }
+            }
+            for (&pv, suf) in &pin_suffix {
+                hints.ptr_alias_md.insert(pv, suf.clone());
+            }
+            for &bid in rpo {
+                for inst in &ir_fn.blocks[bid.index()].insts {
+                    match inst.op {
+                        IrOp::Copy(s) => {
+                            if let Some(suf) = hints.ptr_alias_md.get(&s).cloned() {
+                                hints.ptr_alias_md.insert(inst.result, suf);
+                            }
+                        }
+                        IrOp::LoadLocal(loc) => {
+                            if let Some(&pv) = loc_to_pin.get(&loc)
+                                && let Some(suf) = pin_suffix.get(&pv)
+                            {
+                                hints.ptr_alias_md.insert(inst.result, suf.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 3. Emit `!llvm.loop` vectorization metadata on clean pinned-buffer loop back-edges.
+        let mut preds: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+        let mut backedges: Vec<(BlockId, BlockId)> = Vec::new();
+        for (rpo_idx, &bid) in rpo.iter().enumerate() {
+            let bb = &ir_fn.blocks[bid.index()];
+            bb.terminator.for_each_succ(|succ| {
+                preds.entry(succ).or_default().push(bid);
+                if rpo_pos.get(&succ).is_some_and(|&tp| tp <= rpo_idx) {
+                    backedges.push((bid, succ));
+                }
+            });
+        }
+        for (from_bb, header_bb) in backedges {
+            let mut loop_bbs: FxHashSet<BlockId> = FxHashSet::default();
+            loop_bbs.insert(header_bb);
+            let mut work = Vec::new();
+            if loop_bbs.insert(from_bb) {
+                work.push(from_bb);
+            }
+            while let Some(c) = work.pop() {
+                if let Some(ps) = preds.get(&c) {
+                    for &p in ps {
+                        if loop_bbs.insert(p) {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+            let mut has_buf_mem = false;
+            let mut has_barrier = false;
+            for &lb in &loop_bbs {
+                for inst in &ir_fn.blocks[lb.index()].insts {
+                    match inst.op {
+                        IrOp::BufLoadBool(_, _)
+                        | IrOp::BufLoadI64(_, _)
+                        | IrOp::BufLoadF64(_, _)
+                        | IrOp::BufLoadU8(_, _)
+                        | IrOp::BufLoadI32(_, _)
+                        | IrOp::BufLoadF32(_, _)
+                        | IrOp::BufStoreBool(_, _, _)
+                        | IrOp::BufStoreI64(_, _, _)
+                        | IrOp::BufStoreF64(_, _, _)
+                        | IrOp::BufStoreU8(_, _, _)
+                        | IrOp::BufStoreI32(_, _, _)
+                        | IrOp::BufStoreF32(_, _, _) => has_buf_mem = true,
+                        IrOp::CallDyn { .. }
+                        | IrOp::CallDynEx { .. }
+                        | IrOp::CallMethod { .. }
+                        | IrOp::CallDirect { .. }
+                        | IrOp::CallNative { .. }
+                        | IrOp::Raise(_)
+                        | IrOp::RaiseFrom(_, _)
+                        | IrOp::AssertFail(_) => {
+                            has_barrier = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if has_barrier {
+                    break;
+                }
+            }
+            if has_buf_mem && !has_barrier {
+                let lmd = self.alloc_loop_vec_md();
+                hints.vec_backedges.insert((from_bb, header_bb), lmd);
+            }
+        }
+
+        hints
+    }
+
     fn emit_function(&mut self, ir_fn: &IrFunction, ir_module: &IrModule, func_id_offset: u32) {
         let sym = self.fn_sym(ir_fn.id);
         let ret_ty = llvm_ty(ir_fn.return_type);
@@ -1120,6 +1459,8 @@ impl ModuleEmitter {
                                     | IrOp::BufStoreI64(_, _, _)
                                     | IrOp::BufStoreF64(_, _, _)
                                     | IrOp::BufStoreU8(_, _, _)
+                                    | IrOp::BufStoreI32(_, _, _)
+                                    | IrOp::BufStoreF32(_, _, _)
                                     | IrOp::PgoInit(_)
                                     | IrOp::PgoRecordParam { .. }
                                     | IrOp::PgoRecordBranch { .. }
@@ -1127,6 +1468,7 @@ impl ModuleEmitter {
                             )
                     })
             });
+        let simd_hints = self.compute_simd_hints(ir_fn, &rpo, &rpo_pos);
         let fn_can_raise = ir_fn.blocks.iter().any(|bb| {
             bb.insts.iter().any(|i| {
                 matches!(
@@ -1360,6 +1702,7 @@ impl ModuleEmitter {
                     &live_setlines,
                     &nonzero_floats,
                     &val_tys,
+                    &simd_hints,
                     &mut tmp_counter,
                 );
                 if let Some(sp) = sp_md {
@@ -1397,7 +1740,15 @@ impl ModuleEmitter {
                                 .or_default()
                                 .push((exit_label, args.clone()));
                         }
-                        let _ = writeln!(self.body, "  br label %bb_{}", target.0);
+                        if let Some(&lmd) = simd_hints.vec_backedges.get(&(bid, *target)) {
+                            let _ = writeln!(
+                                self.body,
+                                "  br label %bb_{}, !llvm.loop !{lmd}",
+                                target.0
+                            );
+                        } else {
+                            let _ = writeln!(self.body, "  br label %bb_{}", target.0);
+                        }
                     } else {
                         self.body.push_str("  unreachable\n");
                     }
@@ -1455,14 +1806,35 @@ impl ModuleEmitter {
                         }
                         format!("%bb_{}", else_bb.0)
                     };
-                    if let Some(&(tw, fw)) = branch_wt_map.get(&bid) {
-                        let md_id = self.alloc_prof_md(tw, fw);
-                        let _ = writeln!(
-                            self.body,
-                            "  br i1 %t{t_id}, label {tb}, label {eb}, !prof !{md_id}"
-                        );
-                    } else {
-                        let _ = writeln!(self.body, "  br i1 %t{t_id}, label {tb}, label {eb}");
+                    let loop_md = simd_hints
+                        .vec_backedges
+                        .get(&(bid, *then_bb))
+                        .or_else(|| simd_hints.vec_backedges.get(&(bid, *else_bb)))
+                        .copied();
+                    match (branch_wt_map.get(&bid), loop_md) {
+                        (Some(&(tw, fw)), Some(lmd)) => {
+                            let md_id = self.alloc_prof_md(tw, fw);
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 %t{t_id}, label {tb}, label {eb}, !prof !{md_id}, !llvm.loop !{lmd}"
+                            );
+                        }
+                        (Some(&(tw, fw)), None) => {
+                            let md_id = self.alloc_prof_md(tw, fw);
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 %t{t_id}, label {tb}, label {eb}, !prof !{md_id}"
+                            );
+                        }
+                        (None, Some(lmd)) => {
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 %t{t_id}, label {tb}, label {eb}, !llvm.loop !{lmd}"
+                            );
+                        }
+                        (None, None) => {
+                            let _ = writeln!(self.body, "  br i1 %t{t_id}, label {tb}, label {eb}");
+                        }
                     }
                 }
                 Terminator::Return(rv) => {
@@ -1667,6 +2039,7 @@ impl ModuleEmitter {
         live_setlines: &FxHashSet<ValueId>,
         nonzero_floats: &FxHashSet<ValueId>,
         val_tys: &FxHashMap<ValueId, IrType>,
+        simd_hints: &SimdHints,
         tmp: &mut u32,
     ) {
         let r = format!("%v{}", inst.result.0);
@@ -2910,7 +3283,7 @@ impl ModuleEmitter {
                 );
             }
 
-            // --- Phase 14 Direct Pinned Buffer Ops (LLVM -O3 auto-vectorizes these!) ---
+            // --- Phase 14 & 30 Direct Pinned Buffer Ops (LLVM -O3 SIMD auto-vectorized!) ---
             IrOp::PinBuffer {
                 container,
                 kind,
@@ -2920,9 +3293,11 @@ impl ModuleEmitter {
                 let c = get(*container, IrType::Dyn);
                 let w = i8::from(*writable);
                 let id = next_tmp(tmp);
+                let pin_id = inst.result.0;
                 let _ = writeln!(
                     self.body,
                     "  {r} = call i64 @pyc_rt_pin_buffer(i64 {c}, i8 {kind}, i8 {w}, ptr %pin_len_tmp)\n\
+                     \x20 %pin_p_{pin_id} = inttoptr i64 {r} to ptr\n\
                      \x20 %pl_{id} = load i64, ptr %pin_len_tmp, align 8\n\
                      \x20 store i64 %pl_{id}, ptr %loc_{}, align 8",
                     len_local.0
@@ -2931,11 +3306,21 @@ impl ModuleEmitter {
             IrOp::BufLoadBool(ptr, idx) => {
                 let (p, i) = (get(*ptr, IrType::Int64), get(*idx, IrType::Int64));
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %blp_{id} = inttoptr i64 {p} to ptr");
+                    format!("%blp_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %blp_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %blg_{id} = getelementptr inbounds i8, ptr %blp_{id}, i64 {i}\n\
-                     \x20 %blv_{id} = load i8, ptr %blg_{id}, align 1\n\
+                    "  %blg_{id} = getelementptr inbounds i8, ptr {base_ptr}, i64 {i}\n\
+                     \x20 %blv_{id} = load i8, ptr %blg_{id}, align 1{alias_md}\n\
                      \x20 %blc_{id} = icmp ne i8 %blv_{id}, 0\n\
                      \x20 {r} = zext i1 %blc_{id} to i8"
                 );
@@ -2943,32 +3328,104 @@ impl ModuleEmitter {
             IrOp::BufLoadI64(ptr, idx) => {
                 let (p, i) = (get(*ptr, IrType::Int64), get(*idx, IrType::Int64));
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bip_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bip_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bip_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %big_{id} = getelementptr inbounds i64, ptr %bip_{id}, i64 {i}\n\
-                     \x20 {r} = load i64, ptr %big_{id}, align 8"
+                    "  %big_{id} = getelementptr inbounds i64, ptr {base_ptr}, i64 {i}\n\
+                     \x20 {r} = load i64, ptr %big_{id}, align 8{alias_md}"
                 );
             }
             IrOp::BufLoadF64(ptr, idx) => {
                 let (p, i) = (get(*ptr, IrType::Int64), get(*idx, IrType::Int64));
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bfp_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bfp_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bfp_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %bfg_{id} = getelementptr inbounds double, ptr %bfp_{id}, i64 {i}\n\
-                     \x20 {r} = load double, ptr %bfg_{id}, align 8"
+                    "  %bfg_{id} = getelementptr inbounds double, ptr {base_ptr}, i64 {i}\n\
+                     \x20 {r} = load double, ptr %bfg_{id}, align 8{alias_md}"
                 );
             }
             IrOp::BufLoadU8(ptr, idx) => {
                 let (p, i) = (get(*ptr, IrType::Int64), get(*idx, IrType::Int64));
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bup_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bup_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bup_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %bug_{id} = getelementptr inbounds i8, ptr %bup_{id}, i64 {i}\n\
-                     \x20 %buv_{id} = load i8, ptr %bug_{id}, align 1\n\
+                    "  %bug_{id} = getelementptr inbounds i8, ptr {base_ptr}, i64 {i}\n\
+                     \x20 %buv_{id} = load i8, ptr %bug_{id}, align 1{alias_md}\n\
                      \x20 {r} = zext i8 %buv_{id} to i64"
+                );
+            }
+            IrOp::BufLoadI32(ptr, idx) => {
+                let (p, i) = (get(*ptr, IrType::Int64), get(*idx, IrType::Int64));
+                let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bi32p_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bi32p_{id}")
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  %bi32g_{id} = getelementptr inbounds i32, ptr {base_ptr}, i64 {i}\n\
+                     \x20 %bi32v_{id} = load i32, ptr %bi32g_{id}, align 4{alias_md}\n\
+                     \x20 {r} = sext i32 %bi32v_{id} to i64"
+                );
+            }
+            IrOp::BufLoadF32(ptr, idx) => {
+                let (p, i) = (get(*ptr, IrType::Int64), get(*idx, IrType::Int64));
+                let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bf32p_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bf32p_{id}")
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  %bf32g_{id} = getelementptr inbounds float, ptr {base_ptr}, i64 {i}\n\
+                     \x20 %bf32v_{id} = load float, ptr %bf32g_{id}, align 4{alias_md}\n\
+                     \x20 {r} = fpext float %bf32v_{id} to double"
                 );
             }
             IrOp::BufStoreBool(ptr, idx, val) => {
@@ -2978,11 +3435,21 @@ impl ModuleEmitter {
                     get(*val, IrType::Bool),
                 );
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bsp_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bsp_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bsp_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %bsg_{id} = getelementptr inbounds i8, ptr %bsp_{id}, i64 {i}\n\
-                     \x20 store i8 {v}, ptr %bsg_{id}, align 1\n\
+                    "  %bsg_{id} = getelementptr inbounds i8, ptr {base_ptr}, i64 {i}\n\
+                     \x20 store i8 {v}, ptr %bsg_{id}, align 1{alias_md}\n\
                      \x20 {r} = add i64 0, {none_bits}"
                 );
             }
@@ -2993,11 +3460,21 @@ impl ModuleEmitter {
                     get(*val, IrType::Int64),
                 );
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bsip_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bsip_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bsip_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %bsig_{id} = getelementptr inbounds i64, ptr %bsip_{id}, i64 {i}\n\
-                     \x20 store i64 {v}, ptr %bsig_{id}, align 8\n\
+                    "  %bsig_{id} = getelementptr inbounds i64, ptr {base_ptr}, i64 {i}\n\
+                     \x20 store i64 {v}, ptr %bsig_{id}, align 8{alias_md}\n\
                      \x20 {r} = add i64 0, {none_bits}"
                 );
             }
@@ -3008,11 +3485,21 @@ impl ModuleEmitter {
                     get(*val, IrType::Float64),
                 );
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bsfp_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bsfp_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bsfp_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %bsfg_{id} = getelementptr inbounds double, ptr %bsfp_{id}, i64 {i}\n\
-                     \x20 store double {v}, ptr %bsfg_{id}, align 8\n\
+                    "  %bsfg_{id} = getelementptr inbounds double, ptr {base_ptr}, i64 {i}\n\
+                     \x20 store double {v}, ptr %bsfg_{id}, align 8{alias_md}\n\
                      \x20 {r} = add i64 0, {none_bits}"
                 );
             }
@@ -3023,12 +3510,74 @@ impl ModuleEmitter {
                     get(*val, IrType::Int64),
                 );
                 let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bsup_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bsup_{id}")
+                };
                 let _ = writeln!(
                     self.body,
-                    "  %bsup_{id} = inttoptr i64 {p} to ptr\n\
-                     \x20 %bsug_{id} = getelementptr inbounds i8, ptr %bsup_{id}, i64 {i}\n\
+                    "  %bsug_{id} = getelementptr inbounds i8, ptr {base_ptr}, i64 {i}\n\
                      \x20 %bsub_{id} = trunc i64 {v} to i8\n\
-                     \x20 store i8 %bsub_{id}, ptr %bsug_{id}, align 1\n\
+                     \x20 store i8 %bsub_{id}, ptr %bsug_{id}, align 1{alias_md}\n\
+                     \x20 {r} = add i64 0, {none_bits}"
+                );
+            }
+            IrOp::BufStoreI32(ptr, idx, val) => {
+                let (p, i, v) = (
+                    get(*ptr, IrType::Int64),
+                    get(*idx, IrType::Int64),
+                    get(*val, IrType::Int64),
+                );
+                let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bsi32p_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bsi32p_{id}")
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  %bsi32g_{id} = getelementptr inbounds i32, ptr {base_ptr}, i64 {i}\n\
+                     \x20 %bsi32v_{id} = trunc i64 {v} to i32\n\
+                     \x20 store i32 %bsi32v_{id}, ptr %bsi32g_{id}, align 4{alias_md}\n\
+                     \x20 {r} = add i64 0, {none_bits}"
+                );
+            }
+            IrOp::BufStoreF32(ptr, idx, val) => {
+                let (p, i, v) = (
+                    get(*ptr, IrType::Int64),
+                    get(*idx, IrType::Int64),
+                    get(*val, IrType::Float64),
+                );
+                let id = next_tmp(tmp);
+                let alias_md = simd_hints
+                    .ptr_alias_md
+                    .get(ptr)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let base_ptr = if simd_hints.pin_direct.contains(ptr) {
+                    format!("%pin_p_{}", ptr.0)
+                } else {
+                    let _ = writeln!(self.body, "  %bsf32p_{id} = inttoptr i64 {p} to ptr");
+                    format!("%bsf32p_{id}")
+                };
+                let _ = writeln!(
+                    self.body,
+                    "  %bsf32g_{id} = getelementptr inbounds float, ptr {base_ptr}, i64 {i}\n\
+                     \x20 %bsf32v_{id} = fptrunc double {v} to float\n\
+                     \x20 store float %bsf32v_{id}, ptr %bsf32g_{id}, align 4{alias_md}\n\
                      \x20 {r} = add i64 0, {none_bits}"
                 );
             }
@@ -3345,6 +3894,10 @@ impl ModuleEmitter {
                 let n = get(*len, IrType::Int64);
                 let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_buf_alloc_f64(i64 {n})");
             }
+            IrOp::BufAllocI64(len) => {
+                let n = get(*len, IrType::Int64);
+                let _ = writeln!(self.body, "  {r} = call i64 @pyc_rt_buf_alloc_i64(i64 {n})");
+            }
             IrOp::FusedDotF64(a, b) => {
                 let (x, y) = (get(*a, IrType::Dyn), get(*b, IrType::Dyn));
                 let _ = writeln!(
@@ -3385,6 +3938,57 @@ impl ModuleEmitter {
                      \x20 br label %fb_done_{id}\n\
                      fb_done_{id}:\n\
                      \x20 {r} = phi i64 [ {stop_bits}, %fb_chk_{id} ], [ %fb_v_{id}, %fb_call_{id} ]"
+                );
+            }
+            IrOp::FusedBufReduce { op_tag, a, b } => {
+                let (va, vb) = (get(*a, IrType::Dyn), get(*b, IrType::Dyn));
+                let id = next_tmp(tmp);
+                let stop_bits = PyVal::STOP_ITER.to_bits() as i64;
+                let _ = writeln!(
+                    self.body,
+                    "  br label %fr_chk_{id}\n\
+                     fr_chk_{id}:\n\
+                     \x20 %fr_m_{id} = and i64 {va}, -281474976710656\n\
+                     \x20 %fr_o_{id} = icmp eq i64 %fr_m_{id}, -1407374883553280\n\
+                     \x20 br i1 %fr_o_{id}, label %fr_call_{id}, label %fr_done_{id}\n\
+                     fr_call_{id}:\n\
+                     \x20 %fr_v_{id} = call i64 @pyc_rt_fused_buf_reduce(i8 {op_tag}, i64 {va}, i64 {vb})\n\
+                     \x20 br label %fr_done_{id}\n\
+                     fr_done_{id}:\n\
+                     \x20 {r} = phi i64 [ {stop_bits}, %fr_chk_{id} ], [ %fr_v_{id}, %fr_call_{id} ]"
+                );
+            }
+            IrOp::FusedBufWhere {
+                cmp_tag,
+                a,
+                b,
+                x,
+                y,
+                thresh,
+                limit,
+            } => {
+                let (va, vb, vx, vy, vlim) = (
+                    get(*a, IrType::Dyn),
+                    get(*b, IrType::Dyn),
+                    get(*x, IrType::Dyn),
+                    get(*y, IrType::Dyn),
+                    get(*limit, IrType::Int64),
+                );
+                let id = next_tmp(tmp);
+                let hth = format_f64_hex(*thresh);
+                let stop_bits = PyVal::STOP_ITER.to_bits() as i64;
+                let _ = writeln!(
+                    self.body,
+                    "  br label %fw_chk_{id}\n\
+                     fw_chk_{id}:\n\
+                     \x20 %fw_m_{id} = and i64 {va}, -281474976710656\n\
+                     \x20 %fw_o_{id} = icmp eq i64 %fw_m_{id}, -1407374883553280\n\
+                     \x20 br i1 %fw_o_{id}, label %fw_call_{id}, label %fw_done_{id}\n\
+                     fw_call_{id}:\n\
+                     \x20 %fw_v_{id} = call i64 @pyc_rt_fused_buf_where(i8 {cmp_tag}, i64 {va}, i64 {vb}, i64 {vx}, i64 {vy}, double {hth}, i64 {vlim})\n\
+                     \x20 br label %fw_done_{id}\n\
+                     fw_done_{id}:\n\
+                     \x20 {r} = phi i64 [ {stop_bits}, %fw_chk_{id} ], [ %fw_v_{id}, %fw_call_{id} ]"
                 );
             }
         }
@@ -4015,10 +4619,14 @@ fn op_can_observe_line(op: &IrOp, nonzero_floats: &FxHashSet<ValueId>) -> bool {
             | IrOp::BufLoadI64(_, _)
             | IrOp::BufLoadF64(_, _)
             | IrOp::BufLoadU8(_, _)
+            | IrOp::BufLoadI32(_, _)
+            | IrOp::BufLoadF32(_, _)
             | IrOp::BufStoreBool(_, _, _)
             | IrOp::BufStoreI64(_, _, _)
             | IrOp::BufStoreF64(_, _, _)
             | IrOp::BufStoreU8(_, _, _)
+            | IrOp::BufStoreI32(_, _, _)
+            | IrOp::BufStoreF32(_, _, _)
             | IrOp::IsInt(_)
             | IrOp::IsFloat(_)
             | IrOp::IsBool(_)

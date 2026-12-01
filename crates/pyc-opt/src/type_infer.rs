@@ -509,21 +509,27 @@ fn infer_op(
         | IrOp::ValEqBits(_, _)
         | IrOp::ExcMatches(_, _) => LatticeType::Bool,
 
-        IrOp::PinBuffer { .. } | IrOp::BufLoadI64(_, _) | IrOp::BufLoadU8(_, _) => {
-            LatticeType::Int64
-        }
-        IrOp::BufLoadF64(_, _) => LatticeType::Float64,
+        IrOp::PinBuffer { .. }
+        | IrOp::BufLoadI64(_, _)
+        | IrOp::BufLoadU8(_, _)
+        | IrOp::BufLoadI32(_, _) => LatticeType::Int64,
+        IrOp::BufLoadF64(_, _) | IrOp::BufLoadF32(_, _) => LatticeType::Float64,
         IrOp::BufStoreBool(_, _, _)
         | IrOp::BufStoreI64(_, _, _)
         | IrOp::BufStoreF64(_, _, _)
         | IrOp::BufStoreU8(_, _, _)
+        | IrOp::BufStoreI32(_, _, _)
+        | IrOp::BufStoreF32(_, _, _)
         | IrOp::PgoInit(_)
         | IrOp::PgoRecordParam { .. }
         | IrOp::PgoRecordBranch { .. }
         | IrOp::PgoRecordCall { .. }
         | IrOp::BufAllocF64(_)
+        | IrOp::BufAllocI64(_)
         | IrOp::FusedDotF64(_, _)
-        | IrOp::FusedBufEval { .. } => LatticeType::Dyn,
+        | IrOp::FusedBufEval { .. }
+        | IrOp::FusedBufReduce { .. }
+        | IrOp::FusedBufWhere { .. } => LatticeType::Dyn,
 
         IrOp::BoxInt(v) => {
             if vt(*v) == LatticeType::Bot {

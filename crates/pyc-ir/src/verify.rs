@@ -666,22 +666,33 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                 IrOp::PgoRecordCall { callee, .. } => {
                     check_val(*callee, Some(IrType::Dyn), "PgoRecordCall callee", errors);
                 }
-                IrOp::BufAllocF64(n) => {
-                    check_val(*n, Some(IrType::Int64), "BufAllocF64 len", errors);
+                IrOp::BufAllocF64(n) | IrOp::BufAllocI64(n) => {
+                    check_val(*n, Some(IrType::Int64), "BufAlloc len", errors);
                 }
-                IrOp::FusedDotF64(a, b) => {
-                    check_val(*a, Some(IrType::Dyn), "FusedDotF64 a", errors);
-                    check_val(*b, Some(IrType::Dyn), "FusedDotF64 b", errors);
+                IrOp::FusedDotF64(a, b) | IrOp::FusedBufReduce { a, b, .. } => {
+                    check_val(*a, Some(IrType::Dyn), "FusedBufReduce a", errors);
+                    check_val(*b, Some(IrType::Dyn), "FusedBufReduce b", errors);
                 }
                 IrOp::FusedBufEval { a, b, c, .. } => {
                     check_val(*a, Some(IrType::Dyn), "FusedBufEval a", errors);
                     check_val(*b, Some(IrType::Dyn), "FusedBufEval b", errors);
                     check_val(*c, Some(IrType::Dyn), "FusedBufEval c", errors);
                 }
+                IrOp::FusedBufWhere {
+                    a, b, x, y, limit, ..
+                } => {
+                    check_val(*a, Some(IrType::Dyn), "FusedBufWhere a", errors);
+                    check_val(*b, Some(IrType::Dyn), "FusedBufWhere b", errors);
+                    check_val(*x, Some(IrType::Dyn), "FusedBufWhere x", errors);
+                    check_val(*y, Some(IrType::Dyn), "FusedBufWhere y", errors);
+                    check_val(*limit, Some(IrType::Int64), "FusedBufWhere limit", errors);
+                }
                 IrOp::BufLoadBool(p, i)
                 | IrOp::BufLoadI64(p, i)
                 | IrOp::BufLoadF64(p, i)
-                | IrOp::BufLoadU8(p, i) => {
+                | IrOp::BufLoadU8(p, i)
+                | IrOp::BufLoadI32(p, i)
+                | IrOp::BufLoadF32(p, i) => {
                     check_val(*p, Some(IrType::Int64), "BufLoad ptr", errors);
                     check_val(*i, Some(IrType::Int64), "BufLoad idx", errors);
                 }
@@ -690,12 +701,14 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                     check_val(*i, Some(IrType::Int64), "BufStoreBool idx", errors);
                     check_val(*v, Some(IrType::Bool), "BufStoreBool val", errors);
                 }
-                IrOp::BufStoreI64(p, i, v) | IrOp::BufStoreU8(p, i, v) => {
+                IrOp::BufStoreI64(p, i, v)
+                | IrOp::BufStoreU8(p, i, v)
+                | IrOp::BufStoreI32(p, i, v) => {
                     check_val(*p, Some(IrType::Int64), "BufStoreI64 ptr", errors);
                     check_val(*i, Some(IrType::Int64), "BufStoreI64 idx", errors);
                     check_val(*v, Some(IrType::Int64), "BufStoreI64 val", errors);
                 }
-                IrOp::BufStoreF64(p, i, v) => {
+                IrOp::BufStoreF64(p, i, v) | IrOp::BufStoreF32(p, i, v) => {
                     check_val(*p, Some(IrType::Int64), "BufStoreF64 ptr", errors);
                     check_val(*i, Some(IrType::Int64), "BufStoreF64 idx", errors);
                     check_val(*v, Some(IrType::Float64), "BufStoreF64 val", errors);

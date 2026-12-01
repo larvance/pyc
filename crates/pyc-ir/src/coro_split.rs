@@ -459,6 +459,7 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
 
         IrOp::PinBuffer { container, .. }
         | IrOp::BufAllocF64(container)
+        | IrOp::BufAllocI64(container)
         | IrOp::IsInt(container)
         | IrOp::IsFloat(container)
         | IrOp::IsBool(container)
@@ -471,10 +472,13 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         } => f(container),
         IrOp::ValEqBits(a, b)
         | IrOp::FusedDotF64(a, b)
+        | IrOp::FusedBufReduce { a, b, .. }
         | IrOp::BufLoadBool(a, b)
         | IrOp::BufLoadI64(a, b)
         | IrOp::BufLoadF64(a, b)
-        | IrOp::BufLoadU8(a, b) => {
+        | IrOp::BufLoadU8(a, b)
+        | IrOp::BufLoadI32(a, b)
+        | IrOp::BufLoadF32(a, b) => {
             f(a);
             f(b);
         }
@@ -483,10 +487,21 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
         | IrOp::BufStoreI64(a, b, c)
         | IrOp::BufStoreF64(a, b, c)
         | IrOp::BufStoreU8(a, b, c)
+        | IrOp::BufStoreI32(a, b, c)
+        | IrOp::BufStoreF32(a, b, c)
         | IrOp::FloatFma(a, b, c) => {
             f(a);
             f(b);
             f(c);
+        }
+        IrOp::FusedBufWhere {
+            a, b, x, y, limit, ..
+        } => {
+            f(a);
+            f(b);
+            f(x);
+            f(y);
+            f(limit);
         }
 
         IrOp::Copy(a)

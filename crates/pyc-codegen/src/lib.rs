@@ -6,10 +6,12 @@ pub mod lower_clif;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub use pyc_codegen_llvm::{
     LlvmEmitStage, LlvmFilterOptions, LlvmStartupConfig, LlvmSubModuleSpec,
-    compile_ir_to_llvm_object_ex, emit_llvm_stage, emit_sub_module_llvm_ir,
+    compile_ir_to_llvm_object_ex, compile_sub_module_llvm_object_ex, emit_llvm_stage,
+    emit_sub_module_llvm_ir,
 };
 use pyc_ir::{IrModule, NativeStubTable, lower_module_with_trace, verify_module};
 use pyc_opt::{optimize_module, optimize_module_with_pgo};
@@ -249,6 +251,44 @@ pub fn compile_main_object_with_config(
     }
 }
 
+/// Compiles a sub-module IR (`without main()`) using the selected backend (`Cranelift` or `Llvm`).
+pub fn compile_sub_module_object_with_backend(
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    func_id_offset: u32,
+    options: &AotOptions,
+    capture_clif: bool,
+) -> Result<CompiledObject, String> {
+    match options.backend {
+        CodegenBackend::Cranelift => compile_sub_module_object_ex(
+            ir_module,
+            sym_prefix,
+            func_id_offset,
+            capture_clif,
+            options.debug_info,
+        ),
+        CodegenBackend::Llvm => {
+            let llvm_cfg = LlvmStartupConfig {
+                optimize: options.optimize_level,
+                debug_info: options.debug_info,
+                target_triple: options.target_triple.clone(),
+                ..LlvmStartupConfig::default()
+            };
+            let obj = compile_sub_module_llvm_object_ex(
+                ir_module,
+                sym_prefix,
+                func_id_offset,
+                capture_clif,
+                &llvm_cfg,
+            )?;
+            Ok(CompiledObject {
+                object_bytes: obj.object_bytes,
+                clif_ir: obj.llvm_ir,
+            })
+        }
+    }
+}
+
 fn search_runtime_lib(names: &[&str], env_var: &str) -> Result<PathBuf, String> {
     // 1. Explicit override via env var.
     if let Ok(explicit) = std::env::var(env_var) {
@@ -315,6 +355,50 @@ pub fn find_runtime_static_archive() -> Result<PathBuf, String> {
     search_runtime_lib(&["libpyc_runtime.a"], "PYC_RT_STATIC_LIB")
 }
 
+fn find_exe_in_path(names: &[&str]) -> bool {
+    let Ok(path_env) = std::env::var("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_env) {
+        for &name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detects the fastest available linker (`mold` -> `lld` -> `None` for system `cc` default).
+/// Honors the `PYC_LINKER` environment override (`mold`, `lld`, `ld`/`default`/`bfd`).
+pub fn detect_fast_linker() -> Option<&'static str> {
+    if let Ok(raw) = std::env::var("PYC_LINKER") {
+        let norm = raw.trim().to_ascii_lowercase();
+        return match norm.as_str() {
+            "mold" => Some("mold"),
+            "lld" | "ld.lld" => Some("lld"),
+            "ld" | "bfd" | "default" | "none" => None,
+            _ => None,
+        };
+    }
+    static DETECTED: OnceLock<Option<&'static str>> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        if find_exe_in_path(&["mold", "ld.mold"]) {
+            Some("mold")
+        } else if find_exe_in_path(&["ld.lld", "lld"]) {
+            Some("lld")
+        } else {
+            None
+        }
+    })
+}
+
+/// Returns the human-readable linker selected by [`detect_fast_linker`] (`"mold"`, `"lld"`, or `"default"`).
+pub fn detected_linker_name() -> &'static str {
+    detect_fast_linker().unwrap_or("default")
+}
+
 /// Links one or more compiled ELF `.o` files against `libpyc_runtime.{so,a}` into a standalone executable.
 pub fn link_objects(
     object_paths: &[&Path],
@@ -324,15 +408,17 @@ pub fn link_objects(
     link_objects_with_options(object_paths, runtime_lib, output_exe, false)
 }
 
-/// Links compiled ELF `.o` files with optional `-Wl,--export-dynamic` (for static bundled executables
-/// that may still `dlopen` clean-room `pyc-capi` native extensions at runtime).
-pub fn link_objects_with_options(
+fn invoke_cc_link(
     object_paths: &[&Path],
     runtime_lib: &Path,
     output_exe: &Path,
     export_dynamic: bool,
-) -> Result<(), String> {
+    fuse_ld: Option<&str>,
+) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("cc");
+    if let Some(ld) = fuse_ld {
+        cmd.arg(format!("-fuse-ld={ld}"));
+    }
     for p in object_paths {
         cmd.arg(p);
     }
@@ -352,9 +438,33 @@ pub fn link_objects_with_options(
         .arg("-lm")
         .arg("-lpthread")
         .arg("-ldl");
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke system linker `cc`: {e}"))?;
+    cmd.output()
+        .map_err(|e| format!("failed to invoke system linker `cc`: {e}"))
+}
+
+/// Links compiled ELF `.o` files with optional `-Wl,--export-dynamic` (for static bundled executables
+/// that may still `dlopen` clean-room `pyc-capi` native extensions at runtime) and automatic
+/// fast-linker selection (`mold` -> `lld` -> `cc` fallback).
+pub fn link_objects_with_options(
+    object_paths: &[&Path],
+    runtime_lib: &Path,
+    output_exe: &Path,
+    export_dynamic: bool,
+) -> Result<(), String> {
+    if let Some(fast_ld) = detect_fast_linker() {
+        let out = invoke_cc_link(
+            object_paths,
+            runtime_lib,
+            output_exe,
+            export_dynamic,
+            Some(fast_ld),
+        )?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // Gracefully fall back to system default linker if `-fuse-ld=<fast_ld>` is unsupported by `cc`.
+    }
+    let out = invoke_cc_link(object_paths, runtime_lib, output_exe, export_dynamic, None)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("linker failed (status {}):\n{stderr}", out.status));

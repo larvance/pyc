@@ -544,7 +544,7 @@ pub enum IrOp {
     // --- Phase 14: Adaptive Homogeneous Containers & Zero-Copy Pinned-Buffer Loops ---
     /// Pins a homogeneous `PyList`, `bytes`, or contiguous 1D `Py_buffer`/`memoryview`.
     /// Result is raw pointer as `Int64` (`0` if incompatible); writes element count into `len_local`.
-    /// `kind`: 0=Bool (`u8`), 1=Int64 (`i64`), 2=Float64 (`f64`), 3=U8Int (`u8`).
+    /// `kind`: 0=Bool (`u8`), 1=Int64 (`i64`), 2=Float64 (`f64`), 3=U8Int (`u8`), 4=Int32 (`i32`), 5=Float32 (`f32`).
     PinBuffer {
         container: ValueId,
         kind: u8,
@@ -556,11 +556,15 @@ pub enum IrOp {
     BufLoadI64(ValueId, ValueId),
     BufLoadF64(ValueId, ValueId),
     BufLoadU8(ValueId, ValueId),
+    BufLoadI32(ValueId, ValueId),
+    BufLoadF32(ValueId, ValueId),
     /// Unchecked direct element stores into pinned buffer `(ptr_i64, idx_i64, val)`.
     BufStoreBool(ValueId, ValueId, ValueId),
     BufStoreI64(ValueId, ValueId, ValueId),
     BufStoreF64(ValueId, ValueId, ValueId),
     BufStoreU8(ValueId, ValueId, ValueId),
+    BufStoreI32(ValueId, ValueId, ValueId),
+    BufStoreF32(ValueId, ValueId, ValueId),
     /// Inline NaN-box type & identity guards returning `Bool` (zero FFI, 1–2 CPU instructions).
     IsInt(ValueId),
     IsFloat(ValueId),
@@ -595,12 +599,15 @@ pub enum IrOp {
         ret: NativeTy,
         args: Vec<ValueId>,
     },
-    // --- Phase 16: Zero-Copy Buffer Expression Fusion ---
+    // --- Phase 16 & Phase 30: Zero-Copy Multi-Dtype Buffer Expression Fusion ---
     /// Allocates a homogeneous `PyList(Float64)` of length `len_i64` in one shot.
     BufAllocF64(ValueId),
+    /// Allocates a homogeneous `PyList(Int64)` of length `len_i64` in one shot.
+    BufAllocI64(ValueId),
     /// Single-pass SIMD dot product over two equal-length `f64` buffers (`STOP_ITER` on fallback).
     FusedDotF64(ValueId, ValueId),
-    /// Single-pass zero-temporary fused operator DAG over `Py_buffer` objects (`STOP_ITER` on fallback).
+    /// Single-pass zero-temporary fused operator DAG over `f64`/`f32`/`i64`/`i32` 1D/2D `Py_buffer`
+    /// objects (`STOP_ITER` on fallback).
     FusedBufEval {
         op_tag: u8,
         a: ValueId,
@@ -610,6 +617,24 @@ pub enum IrOp {
         s1: f64,
         s2: f64,
         bias: f64,
+    },
+    /// Single-pass SIMD reduction (`0=sum`, `1=dot`, `2=min`, `3=max`, `4=norm2`) over `f64`/`f32`/
+    /// `i64`/`i32` buffers or homogeneous lists (`STOP_ITER` on fallback).
+    FusedBufReduce {
+        op_tag: u8,
+        a: ValueId,
+        b: ValueId,
+    },
+    /// Single-pass SIMD boolean mask / `where(a <cmp> (b|thresh), x, y)` over multi-dtype buffers
+    /// (`STOP_ITER` on fallback).
+    FusedBufWhere {
+        cmp_tag: u8,
+        a: ValueId,
+        b: ValueId,
+        x: ValueId,
+        y: ValueId,
+        thresh: f64,
+        limit: ValueId,
     },
 }
 
@@ -995,6 +1020,7 @@ impl IrOp {
             | Self::IsFloat(a)
             | Self::IsBool(a)
             | Self::BufAllocF64(a)
+            | Self::BufAllocI64(a)
             | Self::PgoRecordParam { val: a, .. }
             | Self::PgoRecordBranch { taken: a, .. }
             | Self::PgoRecordCall { callee: a, .. } => f(*a),
@@ -1045,8 +1071,11 @@ impl IrOp {
             | Self::BufLoadI64(a, b)
             | Self::BufLoadF64(a, b)
             | Self::BufLoadU8(a, b)
+            | Self::BufLoadI32(a, b)
+            | Self::BufLoadF32(a, b)
             | Self::ValEqBits(a, b)
-            | Self::FusedDotF64(a, b) => {
+            | Self::FusedDotF64(a, b)
+            | Self::FusedBufReduce { a, b, .. } => {
                 f(*a);
                 f(*b);
             }
@@ -1059,6 +1088,8 @@ impl IrOp {
             | Self::BufStoreI64(a, b, c)
             | Self::BufStoreF64(a, b, c)
             | Self::BufStoreU8(a, b, c)
+            | Self::BufStoreI32(a, b, c)
+            | Self::BufStoreF32(a, b, c)
             | Self::FusedBufEval { a, b, c, .. }
             | Self::CallDynEx {
                 callee: a,
@@ -1068,6 +1099,16 @@ impl IrOp {
                 f(*a);
                 f(*b);
                 f(*c);
+            }
+
+            Self::FusedBufWhere {
+                a, b, x, y, limit, ..
+            } => {
+                f(*a);
+                f(*b);
+                f(*x);
+                f(*y);
+                f(*limit);
             }
 
             Self::FormatValue { value, spec, .. } => {
