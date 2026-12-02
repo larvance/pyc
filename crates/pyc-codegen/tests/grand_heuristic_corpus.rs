@@ -21,8 +21,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pyc_codegen::{
-    AotOptions, CodegenBackend, LlvmEmitStage, LlvmFilterOptions, LlvmStartupConfig,
-    build_executable_from_bytes, emit_llvm_stage, frontend_to_ir,
+    AotOptions, CodegenBackend, LlvmEmitStage, LlvmFilterOptions, LlvmStartupConfig, OptConfig,
+    OptTier, build_executable_from_bytes, emit_llvm_stage, frontend_to_ir,
 };
 
 static CORPUS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -503,8 +503,12 @@ fn count_substr(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
-fn measure_llvm_metrics(name: &str, src: &str) -> IrMetrics {
-    let ir = match frontend_to_ir(name, src.as_bytes(), AotOptions::default()) {
+fn measure_llvm_metrics(name: &str, src: &str, opt_config: OptConfig) -> IrMetrics {
+    let opts = AotOptions {
+        opt_config,
+        ..AotOptions::default()
+    };
+    let ir = match frontend_to_ir(name, src.as_bytes(), opts) {
         Ok(ir) => ir,
         Err(e) => panic!("frontend_to_ir failed for {name}: {e}"),
     };
@@ -614,29 +618,38 @@ fn run_cpython(name: &str, src: &str) -> RunOutcome {
     }
 }
 
-fn run_pyc_backend(name: &str, src: &str, backend: CodegenBackend) -> RunOutcome {
+fn run_pyc_backend(
+    name: &str,
+    src: &str,
+    backend: CodegenBackend,
+    opt_config: OptConfig,
+) -> RunOutcome {
     let id = CORPUS_SEQ.fetch_add(1, Ordering::Relaxed);
     let tag = match backend {
         CodegenBackend::Cranelift => "clif",
         CodegenBackend::Llvm => "llvm",
     };
-    let exe =
-        std::env::temp_dir().join(format!("pyc_corp_{tag}_{name}_{}_{id}", std::process::id()));
+    let tier_tag = opt_config.tier as u8;
+    let exe = std::env::temp_dir().join(format!(
+        "pyc_corp_{tag}_t{tier_tag}_{name}_{}_{id}",
+        std::process::id()
+    ));
     let opts = AotOptions {
         backend,
+        opt_config,
         ..AotOptions::default()
     };
     let build = build_executable_from_bytes(name, src.as_bytes(), &exe, opts);
     assert!(
         build.is_ok(),
-        "{tag} build failed for {name}: {:?}",
+        "{tag}/t{tier_tag} build failed for {name}: {:?}",
         build.err()
     );
     let out = Command::new(&exe).output();
     let _ = std::fs::remove_file(&exe);
     let out = match out {
         Ok(o) => o,
-        Err(e) => panic!("failed to execute {tag} binary for {name}: {e}"),
+        Err(e) => panic!("failed to execute {tag}/t{tier_tag} binary for {name}: {e}"),
     };
     RunOutcome {
         success: out.status.success(),
@@ -663,7 +676,6 @@ fn assert_parity(name: &str, backend_label: &str, cpy: &RunOutcome, got: &RunOut
     if !cpy.success {
         let cpy_exc = last_nonempty_line(&cpy.stderr);
         let pyc_exc = last_nonempty_line(&got.stderr);
-        // Compare exact exception class name and core message.
         let cpy_cls = cpy_exc.split(':').next().unwrap_or("");
         let pyc_cls = pyc_exc.split(':').next().unwrap_or("");
         assert_eq!(
@@ -677,64 +689,89 @@ fn assert_parity(name: &str, backend_label: &str, cpy: &RunOutcome, got: &RunOut
 fn heuristic_corpus_80_examples_parity_and_llvm_metrics() {
     assert_eq!(CORPUS.len(), 80, "corpus must contain exactly 80 examples");
 
-    let mut total = IrMetrics::default();
+    let t1_cfg = OptConfig::from_tier(OptTier::Default);
+    let t2_cfg = OptConfig::from_tier(OptTier::Aggressive);
+    let mut total_t1 = IrMetrics::default();
+    let mut total_t2 = IrMetrics::default();
+
     println!(
-        "{:<26} {:<11} {:>4} {:>4} {:>4} {:>3} {:>3} {:>3} {:>3} {:>3} {:>4} {:>5} {:>3}",
+        "{:<26} {:<11} {:>4}->{:<4} {:>4}->{:<4} {:>3}->{:<3} {:>3}->{:<3} {:>3}->{:<3} {:>4}->{:<4}",
         "Example",
         "Domain",
-        "LowL",
-        "OptL",
-        "tbSy",
-        "drn",
-        "ldG",
-        "stG",
-        "exc",
-        "dyn",
-        "cDyn",
-        "optRT",
-        "thk"
+        "T1L",
+        "T2L",
+        "T1O",
+        "T2O",
+        "ld1",
+        "ld2",
+        "st1",
+        "st2",
+        "ex1",
+        "ex2",
+        "rt1",
+        "rt2"
     );
 
     for case in CORPUS {
         let cpy = run_cpython(case.name, case.src);
-        let clif = run_pyc_backend(case.name, case.src, CodegenBackend::Cranelift);
-        let llvm = run_pyc_backend(case.name, case.src, CodegenBackend::Llvm);
-        assert_parity(case.name, "cranelift", &cpy, &clif);
-        assert_parity(case.name, "llvm", &cpy, &llvm);
+        for (label, cfg) in [("t1", &t1_cfg), ("t2", &t2_cfg)] {
+            let clif = run_pyc_backend(case.name, case.src, CodegenBackend::Cranelift, cfg.clone());
+            let llvm = run_pyc_backend(case.name, case.src, CodegenBackend::Llvm, cfg.clone());
+            assert_parity(case.name, &format!("cranelift/{label}"), &cpy, &clif);
+            assert_parity(case.name, &format!("llvm/{label}"), &cpy, &llvm);
+        }
 
-        let m = measure_llvm_metrics(case.name, case.src);
+        let m1 = measure_llvm_metrics(case.name, case.src, t1_cfg.clone());
+        let m2 = measure_llvm_metrics(case.name, case.src, t2_cfg.clone());
         println!(
-            "{:<26} {:<11} {:>4} {:>4} {:>4} {:>3} {:>3} {:>3} {:>3} {:>3} {:>4} {:>5} {:>3}",
+            "{:<26} {:<11} {:>4}->{:<4} {:>4}->{:<4} {:>3}->{:<3} {:>3}->{:<3} {:>3}->{:<3} {:>4}->{:<4}",
             case.name,
             case.domain,
-            m.low_lines,
-            m.opt_lines,
-            m.tb_sync,
-            m.drain,
-            m.load_g,
-            m.store_g,
-            m.check_exc,
-            m.dyn_ops,
-            m.call_dyn,
-            m.opt_rt_calls,
-            m.thunks
+            m1.low_lines,
+            m2.low_lines,
+            m1.opt_lines,
+            m2.opt_lines,
+            m1.load_g,
+            m2.load_g,
+            m1.store_g,
+            m2.store_g,
+            m1.check_exc,
+            m2.check_exc,
+            m1.opt_rt_calls,
+            m2.opt_rt_calls,
         );
-        total.add_assign(&m);
+        total_t1.add_assign(&m1);
+        total_t2.add_assign(&m2);
     }
 
     println!(
-        "\nAGGREGATE (80 examples): low_lines={} opt_lines={} tb_sync={} set_line_opt={} drain={} load_g={} store_g={} check_exc={} dyn_ops={} call_dyn={} opt_rt_calls={} thunks={}",
-        total.low_lines,
-        total.opt_lines,
-        total.tb_sync,
-        total.set_line_opt,
-        total.drain,
-        total.load_g,
-        total.store_g,
-        total.check_exc,
-        total.dyn_ops,
-        total.call_dyn,
-        total.opt_rt_calls,
-        total.thunks
+        "\nAGGREGATE T1 (80 examples): low_lines={} opt_lines={} tb_sync={} set_line_opt={} drain={} load_g={} store_g={} check_exc={} dyn_ops={} call_dyn={} opt_rt_calls={} thunks={}",
+        total_t1.low_lines,
+        total_t1.opt_lines,
+        total_t1.tb_sync,
+        total_t1.set_line_opt,
+        total_t1.drain,
+        total_t1.load_g,
+        total_t1.store_g,
+        total_t1.check_exc,
+        total_t1.dyn_ops,
+        total_t1.call_dyn,
+        total_t1.opt_rt_calls,
+        total_t1.thunks
+    );
+    println!(
+        "AGGREGATE T2 (80 examples): low_lines={} opt_lines={} tb_sync={} set_line_opt={} drain={} load_g={} store_g={} check_exc={} dyn_ops={} call_dyn={} opt_rt_calls={} thunks={}",
+        total_t2.low_lines,
+        total_t2.opt_lines,
+        total_t2.tb_sync,
+        total_t2.set_line_opt,
+        total_t2.drain,
+        total_t2.load_g,
+        total_t2.store_g,
+        total_t2.check_exc,
+        total_t2.dyn_ops,
+        total_t2.call_dyn,
+        total_t2.opt_rt_calls,
+        total_t2.thunks
     );
 }

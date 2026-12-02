@@ -77,6 +77,22 @@ pub fn optimize_module_with_config(
         passes::optimize_all_functions(module);
         return Vec::new();
     }
+    let mut env = if config.global_opt {
+        Some(global_privatize::analyze_module_env(module))
+    } else {
+        None
+    };
+
+    if let Some(ref e) = env {
+        let mut pre_changed = global_privatize::forward_module_globals(module, e);
+        pre_changed |= global_privatize::propagate_const_globals_into_fns(module, e);
+        if pre_changed {
+            passes::optimize_all_functions(module);
+            unbox::eliminate_redundant_check_exc(module);
+            passes::optimize_all_functions(module);
+        }
+    }
+
     inline::inline_module(module);
     sroa::sroa_module(module);
     if instrument_path.is_none() && escape_opt::optimize_escapes_module(module) {
@@ -95,6 +111,11 @@ pub fn optimize_module_with_config(
         math_opt::lower_math_intrinsics(module);
         intrinsics_opt::lower_intrinsics_module(module);
         global_privatize::privatize_module_globals(module);
+    }
+    if let Some(ref e) = env
+        && global_privatize::fold_proven_zero_epochs(module, e)
+    {
+        passes::optimize_all_functions(module);
     }
     unbox::unbox_module(module);
     passes::optimize_all_functions(module);
@@ -127,5 +148,28 @@ pub fn optimize_module_with_config(
         unbox::eliminate_redundant_check_exc(module);
     }
     passes::optimize_all_functions(module);
+
+    if config.global_opt
+        && let Some(ref mut e) = env
+    {
+        // Re-run global forwarding (catches post-loop flushes from `privatize_module_globals`),
+        // epoch folding (catches epochs added by `loop_opt` / `array_fusion`), and dead `<module>`
+        // `StoreGlobal` elimination (up to 3 rounds for transitively dead helper functions).
+        let post_env = global_privatize::analyze_module_env(module);
+        e.fn_may_mutate_globals = post_env.fn_may_mutate_globals;
+        let mut post_changed = global_privatize::forward_module_globals(module, e);
+        post_changed |= global_privatize::fold_proven_zero_epochs(module, e);
+        if post_changed {
+            passes::optimize_all_functions(module);
+            unbox::eliminate_redundant_check_exc(module);
+            passes::optimize_all_functions(module);
+        }
+        for _ in 0..3 {
+            if !global_privatize::eliminate_dead_main_stores(module, e) {
+                break;
+            }
+            passes::optimize_all_functions(module);
+        }
+    }
     Vec::new()
 }

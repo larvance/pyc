@@ -20,9 +20,16 @@
 //! exits and exception unwind edges). Write-before-read loop locals (such as `for i in range(...)`)
 //! are guarded by a 1-bit `Bool` written flag so 0-trip loops never clobber or fabricate globals.
 
+pub mod analysis;
 mod bounded_acc;
+pub mod forward;
 
+pub use analysis::{ConstGlobalVal, ModuleEnvAnalysis, analyze_module_env};
 pub(crate) use bounded_acc::prove_bounded_additive_accumulators;
+pub use forward::{
+    compute_reachable_functions, eliminate_dead_main_stores, fold_proven_zero_epochs,
+    forward_module_globals, propagate_const_globals_into_fns,
+};
 
 use std::collections::BTreeSet;
 

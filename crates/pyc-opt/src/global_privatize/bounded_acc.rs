@@ -189,13 +189,10 @@ pub(crate) fn prove_bounded_additive_accumulators(
         let Some(counter_loc) = unwrap_load_local(lhs) else {
             continue;
         };
-        if !func
+        let is_range_counter = func
             .locals
             .get(counter_loc as usize)
-            .is_some_and(|d| d.name.starts_with("__range_i_"))
-        {
-            continue;
-        }
+            .is_some_and(|d| d.name.starts_with("__range_i_"));
         let Some(stop) = unwrap_const(rhs) else {
             continue;
         };
@@ -210,6 +207,7 @@ pub(crate) fn prove_bounded_additive_accumulators(
         };
         let mut init_start: Option<i64> = None;
         let mut step_val: Option<i64> = None;
+        let mut inc_blocks: Vec<BlockId> = Vec::new();
         let mut counter_ok = true;
         for &(sbb, sval) in c_stores {
             if bbs.contains(&sbb) {
@@ -239,6 +237,7 @@ pub(crate) fn prove_bounded_additive_accumulators(
                             break;
                         }
                         step_val = Some(st);
+                        inc_blocks.push(sbb);
                     }
                     _ => {
                         counter_ok = false;
@@ -259,6 +258,22 @@ pub(crate) fn prove_bounded_additive_accumulators(
         };
         if !counter_ok {
             continue;
+        }
+        if !is_range_counter {
+            // For general `while` counters, prove that every backedge latch to `header` is
+            // dominated by an increment block so the counter strictly advances on every iteration.
+            let backedge_latches: Vec<BlockId> = dom
+                .preds
+                .get(header.index())
+                .map(|ps| ps.iter().copied().filter(|p| bbs.contains(p)).collect())
+                .unwrap_or_default();
+            let all_latches_inc = !backedge_latches.is_empty()
+                && backedge_latches
+                    .iter()
+                    .all(|&latch| inc_blocks.iter().any(|&ibb| dom.dominates(ibb, latch)));
+            if !all_latches_inc {
+                continue;
+            }
         }
         let span = (stop as i128).saturating_sub(start as i128).max(0);
         let trip_count = (span + (step as i128) - 1) / (step as i128);
