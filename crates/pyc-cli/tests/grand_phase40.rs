@@ -42,7 +42,7 @@ fn cpython_bin() -> &'static str {
 }
 
 fn pyc_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_pyc-cli")
+    env!("CARGO_BIN_EXE_pyc")
 }
 
 /// Builds a real `ZIP_DEFLATED` `.whl` file using CPython 3.14's `zipfile` module so our pure-safe

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn pyc_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_pyc-cli")
+    env!("CARGO_BIN_EXE_pyc")
 }
 
 fn write_temp_py(label: &str, src: &str) -> PathBuf {

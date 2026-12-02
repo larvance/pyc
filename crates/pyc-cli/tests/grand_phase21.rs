@@ -20,7 +20,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 }
 
 fn pyc_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_pyc-cli"))
+    PathBuf::from(env!("CARGO_BIN_EXE_pyc"))
 }
 
 fn run_cmd(exe: &Path, args: &[&str]) -> (i32, String, String) {

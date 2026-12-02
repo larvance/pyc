@@ -278,7 +278,7 @@ fn phase45_deterministic_reproducible_builds_sha256_identity() -> Result<(), Str
         std::fs::write(d.join("app.py"), main_src).map_err(|e| format!("write app: {e}"))?;
     }
 
-    let pyc_bin = env!("CARGO_BIN_EXE_pyc-cli");
+    let pyc_bin = env!("CARGO_BIN_EXE_pyc");
 
     for backend in ["cranelift", "llvm"] {
         let exe_a = dir_a.join(format!("app_{backend}"));
@@ -349,7 +349,7 @@ fn phase45_pyc_profile_flamegraph_perf_map_and_ci_workflows() -> Result<(), Stri
     )
     .map_err(|e| format!("write workload.py: {e}"))?;
 
-    let pyc_bin = env!("CARGO_BIN_EXE_pyc-cli");
+    let pyc_bin = env!("CARGO_BIN_EXE_pyc");
     let out = Command::new(pyc_bin)
         .arg("profile")
         .arg("--runs")

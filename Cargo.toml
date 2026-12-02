@@ -33,7 +33,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/larvance/pyc"
-rust-version = "1.85"
+homepage = "https://github.com/larvance/pyc"
+readme = "README.md"
+description = "Pure-Rust ahead-of-time Python 3.0-3.14 compiler, free-threaded native runtime, C/C++/Cython interop toolchain, and LSP"
+keywords = ["python", "compiler", "aot", "llvm", "cranelift"]
+categories = ["compilers", "development-tools"]
+rust-version = "1.88"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

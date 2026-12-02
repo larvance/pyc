@@ -17,7 +17,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 }
 
 fn pyc_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_pyc-cli")
+    env!("CARGO_BIN_EXE_pyc")
 }
 
 fn run_cmd(

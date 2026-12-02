@@ -175,19 +175,19 @@ pub(crate) fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
                     pyc_PyType_GenericAlloc(ty_ptr, 0)
                 }
             };
-            if !inst.is_null() {
-                if let Some(tp_init) = unsafe { (*ty_ptr).tp_init } {
-                    let rc = unsafe { tp_init(inst, tup_ptr, kw_ptr) };
-                    if rc < 0 {
-                        unsafe {
-                            pyc_Py_DecRef(inst);
-                            pyc_Py_DecRef(tup_ptr);
-                            if !kw_ptr.is_null() {
-                                pyc_Py_DecRef(kw_ptr);
-                            }
+            if !inst.is_null()
+                && let Some(tp_init) = unsafe { (*ty_ptr).tp_init }
+            {
+                let rc = unsafe { tp_init(inst, tup_ptr, kw_ptr) };
+                if rc < 0 {
+                    unsafe {
+                        pyc_Py_DecRef(inst);
+                        pyc_Py_DecRef(tup_ptr);
+                        if !kw_ptr.is_null() {
+                            pyc_Py_DecRef(kw_ptr);
                         }
-                        return PyVal::NONE;
                     }
+                    return PyVal::NONE;
                 }
             }
             unsafe {
