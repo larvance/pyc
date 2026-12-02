@@ -1,16 +1,20 @@
 //! CLI runner for `pyc-bench` (`cargo run --release -p pyc-bench -- [--parity] [--bench] [--runs N]`).
 
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pyc_bench::{
-    format_bench_markdown, format_parity_markdown, run_benchmark_suite, run_parity_gauntlet,
+    format_bench_markdown, format_ecosystem_markdown, format_parity_markdown, run_benchmark_suite,
+    run_ecosystem_harness, run_parity_gauntlet,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut do_parity = false;
     let mut do_bench = false;
+    let mut do_ecosystem = false;
+    let mut corpus_dir = PathBuf::from(".pyc_corpus/wheels");
     let mut runs = 3usize;
     let mut python_bin = "/usr/bin/python3.14".to_owned();
 
@@ -19,6 +23,13 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--parity" => do_parity = true,
             "--bench" => do_bench = true,
+            "--ecosystem" => do_ecosystem = true,
+            "--corpus" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    corpus_dir = PathBuf::from(p);
+                }
+            }
             "--runs" => {
                 i += 1;
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -33,7 +44,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "USAGE: pyc-bench [--parity] [--bench] [--runs N] [--python /usr/bin/python3.14]"
+                    "USAGE: pyc-bench [--parity] [--bench] [--ecosystem] [--corpus .pyc_corpus/wheels] [--runs N] [--python /usr/bin/python3.14]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -45,7 +56,7 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if !do_parity && !do_bench {
+    if !do_parity && !do_bench && !do_ecosystem {
         do_parity = true;
         do_bench = true;
     }
@@ -85,6 +96,24 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("benchmark suite error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if do_ecosystem {
+        if do_parity || do_bench {
+            println!();
+        }
+        match run_ecosystem_harness(&corpus_dir) {
+            Ok(rep) => {
+                print!("{}", format_ecosystem_markdown(&rep));
+                if rep.failed_count() > 0 {
+                    failed = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("ecosystem harness error: {e}");
                 return ExitCode::FAILURE;
             }
         }

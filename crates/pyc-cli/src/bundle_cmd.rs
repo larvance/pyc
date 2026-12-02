@@ -137,6 +137,9 @@ pub(crate) fn cmd_bundle(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if let Some(ref vd) = venv_dir {
+        assets.extend(pyc_linker::packaging::collect_venv_bundle_assets(vd));
+    }
 
     let out_exe = output.unwrap_or_else(|| {
         let stem = entry

@@ -3618,6 +3618,11 @@ fn collect_search_dirs() -> Vec<PathBuf> {
         }
         dirs.push(PathBuf::from("."));
     }
+    if let Some(ext_dir) = pyc_rt::heap::materialize_bundled_ext_dir()
+        && !dirs.contains(&ext_dir)
+    {
+        dirs.insert(0, ext_dir);
+    }
     dirs
 }
 

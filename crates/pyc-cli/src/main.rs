@@ -20,6 +20,7 @@ mod bundle_cmd;
 mod cc_cmd;
 mod emit_cmd;
 mod python_cli;
+mod wheel_cmd;
 
 use std::env;
 use std::fs;
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         "build" => cmd_build(rest),
         "run" => cmd_run(rest),
         "bundle" => bundle_cmd::cmd_bundle(rest),
+        "pip" => wheel_cmd::cmd_pip(rest),
         "check" => cmd_check(rest),
         "bindgen" => bindgen_cmd::cmd_bindgen(rest),
         "cc" => cc_cmd::cmd_cc(rest),
@@ -99,9 +101,10 @@ SUBCOMMANDS:
     build     [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
     run       [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
     bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [-O|-OO] [-g] <FILE>
+    pip       <tags|venv|list|install> [OPTIONS...]
     check     [--version 3.14] [--type-comments] <FILE_OR_DIR>...
     bindgen   <HEADER>... -l <LIB> [-I <DIR>] [-D <MACRO>] [-o <OUTDIR>] [--module <NAME>] [--prefix <P>] [--only <a,b>] [--c++] [--follow-includes]
-    cc        <FILE.pyx|FILE.c> [-o <OUTDIR>] [--module <NAME>] [-I <DIR>] [-D <MACRO>] [--no-extract] [--no-compile]
+    cc        <FILE.pyx|FILE.c|FILE.cpp> [-o <OUTDIR>] [--module <NAME>] [-I <DIR>] [-D <MACRO>] [--no-extract] [--no-compile]
     diff-test --python <PY> --version <VER> --dir <DIR> [--include-attributes] [--type-comments] [--max-mismatches 20]"
     );
 }

@@ -983,6 +983,7 @@ name = "pyc-cli"
 version = "0.1.0"
 dependencies = [
  "pyc-ast",
+ "pyc-bench",
  "pyc-bindgen",
  "pyc-cc",
  "pyc-codegen",

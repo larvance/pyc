@@ -16,8 +16,10 @@ pub struct VenvInfo {
     pub home: Option<PathBuf>,
     /// Value of `include-system-site-packages` (defaults to `false` per PEP 405).
     pub include_system_site_packages: bool,
-    /// Ordered list of discovered `site-packages` directories plus valid `.pth` entries.
+    /// Ordered list of discovered `site-packages` directories plus valid `.pth` & PEP 660 entries.
     pub site_packages: Vec<PathBuf>,
+    /// PEP 660 editable package mappings `(package_name, package_dir)` parsed from `__editable__.*.py`.
+    pub editable_mappings: Vec<(String, PathBuf)>,
 }
 
 /// Discovers an active PEP 405 virtual environment.
@@ -86,19 +88,21 @@ pub fn inspect_venv_root(dir: &Path) -> Option<VenvInfo> {
     }
 
     let root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let site_packages = collect_site_packages(&root);
+    let (site_packages, editable_mappings) = collect_site_packages(&root);
 
     Some(VenvInfo {
         root,
         home,
         include_system_site_packages,
         site_packages,
+        editable_mappings,
     })
 }
 
-fn collect_site_packages(root: &Path) -> Vec<PathBuf> {
+fn collect_site_packages(root: &Path) -> (Vec<PathBuf>, Vec<(String, PathBuf)>) {
     let mut base_dirs: Vec<PathBuf> = Vec::new();
     let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut editable_mappings: Vec<(String, PathBuf)> = Vec::new();
 
     let mut push_unique = |p: PathBuf, out: &mut Vec<PathBuf>| {
         if !p.is_dir() {
@@ -143,15 +147,123 @@ fn collect_site_packages(root: &Path) -> Vec<PathBuf> {
     // Windows / alternate layout: <venv>/Lib/site-packages.
     push_unique(root.join("Lib").join("site-packages"), &mut base_dirs);
 
-    // Expand `.pth` files inside each discovered `site-packages` (supporting editable installs).
+    // Expand `.pth` files inside each discovered `site-packages` (supporting PEP 660 editable hooks).
     let mut all_paths = base_dirs.clone();
     for sp in &base_dirs {
-        expand_pth_files(sp, &mut all_paths, &mut seen_canon);
+        expand_pth_files(sp, &mut all_paths, &mut seen_canon, &mut editable_mappings);
     }
-    all_paths
+    (all_paths, editable_mappings)
 }
 
-fn expand_pth_files(site_pkg: &Path, out: &mut Vec<PathBuf>, seen_canon: &mut Vec<PathBuf>) {
+fn push_dir_if_new(resolved: PathBuf, out: &mut Vec<PathBuf>, seen_canon: &mut Vec<PathBuf>) {
+    if !resolved.is_dir() {
+        return;
+    }
+    let canon = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    if !seen_canon.contains(&canon) {
+        seen_canon.push(canon);
+        out.push(resolved);
+    }
+}
+
+/// Extracts single- or double-quoted string literals from a Python snippet.
+fn extract_py_strings(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\'' || b[i] == b'"' {
+            let q = b[i];
+            i += 1;
+            let mut buf = String::new();
+            while i < b.len() && b[i] != q {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    match b[i] {
+                        b'n' => buf.push('\n'),
+                        b't' => buf.push('\t'),
+                        b'r' => buf.push('\r'),
+                        other => buf.push(other as char),
+                    }
+                } else {
+                    buf.push(b[i] as char);
+                }
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            out.push(buf);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parses a PEP 660 `__editable__.*.py` hook file (setuptools `MAPPING = {...}`, hatchling/flit
+/// `PATHS = [...]`, `sys.path.insert(...)`, `add_to_path(...)`) to extract editable source paths.
+fn parse_editable_hook_file(
+    hook_py: &Path,
+    out: &mut Vec<PathBuf>,
+    seen_canon: &mut Vec<PathBuf>,
+    editable_mappings: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(text) = fs::read_to_string(hook_py) else {
+        return;
+    };
+
+    // 1. Parse `MAPPING ... = { 'pkg': '/abs/path/to/pkg', ... }` (setuptools PEP 660).
+    if let Some(mpos) = text.find("MAPPING")
+        && let Some(open_rel) = text[mpos..].find('{')
+        && let Some(close_rel) = text[mpos + open_rel..].find('}')
+    {
+        let dict_body = &text[mpos + open_rel + 1..mpos + open_rel + close_rel];
+        for entry in dict_body.split(',') {
+            let Some((k_part, v_part)) = entry.split_once(':') else {
+                continue;
+            };
+            let ks = extract_py_strings(k_part);
+            let vs = extract_py_strings(v_part);
+            if let (Some(pkg), Some(val)) = (ks.first(), vs.first()) {
+                let target = PathBuf::from(val);
+                if target.exists() {
+                    editable_mappings.push((pkg.clone(), target.clone()));
+                    // If `<parent>/<pkg>` (or `<parent>/<pkg>.py`), adding `<parent>` makes
+                    // both AOT discovery and runtime `import pkg` resolve cleanly!
+                    if let Some(parent) = target.parent() {
+                        push_dir_if_new(parent.to_path_buf(), out, seen_canon);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Parse `PATHS = [...]`, `sys.path.insert(..., '...')`, `sys.path.append('...')`,
+    //    `add_to_path('...')` (hatchling / flit / editables PEP 660).
+    for line in text.lines() {
+        let t = line.trim();
+        if t.contains("sys.path.insert")
+            || t.contains("sys.path.append")
+            || t.contains("add_to_path")
+            || t.starts_with("PATHS")
+        {
+            for cand in extract_py_strings(t) {
+                let p = PathBuf::from(&cand);
+                if p.is_dir() {
+                    push_dir_if_new(p, out, seen_canon);
+                }
+            }
+        }
+    }
+}
+
+fn expand_pth_files(
+    site_pkg: &Path,
+    out: &mut Vec<PathBuf>,
+    seen_canon: &mut Vec<PathBuf>,
+    editable_mappings: &mut Vec<(String, PathBuf)>,
+) {
     let Ok(entries) = fs::read_dir(site_pkg) else {
         return;
     };
@@ -168,11 +280,32 @@ fn expand_pth_files(site_pkg: &Path, out: &mut Vec<PathBuf>, seen_canon: &mut Ve
         };
         for raw in content.lines() {
             let line = raw.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with("import ")
-                || line.starts_with("import\t")
-            {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("import ") || line.starts_with("import\t") {
+                // PEP 660 editable `.pth` executable line, e.g.:
+                // `import __editable___pkg_1_0_0_finder; __editable___pkg_1_0_0_finder.install()`
+                let after_import = line["import".len()..].trim_start();
+                let mod_name: String = after_import
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !mod_name.is_empty() {
+                    let hook_py = site_pkg.join(format!("{mod_name}.py"));
+                    if hook_py.is_file() {
+                        parse_editable_hook_file(&hook_py, out, seen_canon, editable_mappings);
+                    }
+                }
+                // Also support inline `import sys; sys.path.insert(0, '/path')` in `.pth` files.
+                if line.contains("sys.path") {
+                    for cand in extract_py_strings(line) {
+                        let p = PathBuf::from(&cand);
+                        if p.is_dir() {
+                            push_dir_if_new(p, out, seen_canon);
+                        }
+                    }
+                }
                 continue;
             }
             let candidate = Path::new(line);
@@ -181,14 +314,7 @@ fn expand_pth_files(site_pkg: &Path, out: &mut Vec<PathBuf>, seen_canon: &mut Ve
             } else {
                 site_pkg.join(candidate)
             };
-            if !resolved.is_dir() {
-                continue;
-            }
-            let canon = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-            if !seen_canon.contains(&canon) {
-                seen_canon.push(canon);
-                out.push(resolved);
-            }
+            push_dir_if_new(resolved, out, seen_canon);
         }
     }
 }

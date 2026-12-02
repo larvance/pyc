@@ -2914,6 +2914,13 @@ fn sync_pyc_sys_path_to_cpython(api: &CPyApi) {
         }
         rt.sys_path.clone()
     });
+    let mut live_paths = live_paths;
+    if let Some(ext_dir) = pyc_rt::heap::materialize_bundled_ext_dir() {
+        let s = ext_dir.to_string_lossy().into_owned();
+        if !live_paths.contains(&s) {
+            live_paths.insert(0, s);
+        }
+    }
 
     let isolated = with_rt(|rt| rt.isolated);
 

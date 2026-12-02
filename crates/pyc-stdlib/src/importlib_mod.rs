@@ -2161,6 +2161,92 @@ fn discover_distributions() -> Vec<DistRecord> {
             }
         }
     }
+    // Also discover `.dist-info` metadata embedded by `pyc bundle --venv` in `rt.bundled_assets`!
+    let bundled: Vec<(String, Vec<u8>)> = with_rt(|rt| {
+        rt.bundled_assets
+            .iter()
+            .filter(|(k, _)| k.contains(".dist-info/") || k.contains(".egg-info/"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    if !bundled.is_empty() {
+        let bmap: std::collections::BTreeMap<String, Vec<u8>> = bundled.into_iter().collect();
+        let mut dist_prefixes: Vec<String> = bmap
+            .keys()
+            .filter_map(|k| {
+                let (dir, file) = k.rsplit_once('/')?;
+                if (dir.ends_with(".dist-info") || dir.ends_with(".egg-info"))
+                    && (file == "METADATA" || file == "PKG-INFO")
+                {
+                    Some(dir.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        dist_prefixes.sort();
+        dist_prefixes.dedup();
+        for dpfx in dist_prefixes {
+            let meta_raw = bmap
+                .get(&format!("{dpfx}/METADATA"))
+                .or_else(|| bmap.get(&format!("{dpfx}/PKG-INFO")))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            let metadata = parse_rfc822_headers(&meta_raw);
+            let Some(name) = metadata
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name"))
+                .map(|(_, v)| v.clone())
+            else {
+                continue;
+            };
+            let norm_name = normalize_dist_name(&name);
+            if seen_norm.contains(&norm_name) {
+                continue;
+            }
+            let version = metadata
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("version"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let entry_points = bmap
+                .get(&format!("{dpfx}/entry_points.txt"))
+                .map(|b| parse_entry_points_ini(&String::from_utf8_lossy(b)))
+                .unwrap_or_default();
+            let record_files = bmap
+                .get(&format!("{dpfx}/RECORD"))
+                .map(|b| {
+                    String::from_utf8_lossy(b)
+                        .lines()
+                        .filter_map(|l| l.split(',').next().map(str::trim))
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let top_level = bmap
+                .get(&format!("{dpfx}/top_level.txt"))
+                .map(|b| {
+                    String::from_utf8_lossy(b)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            seen_norm.push(norm_name.clone());
+            dists.push(DistRecord {
+                name,
+                norm_name,
+                version,
+                metadata,
+                entry_points,
+                record_files,
+                top_level,
+            });
+        }
+    }
     dists
 }
 

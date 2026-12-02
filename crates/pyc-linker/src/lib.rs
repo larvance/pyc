@@ -6,6 +6,8 @@
 //! debug sections, and links either against `libpyc_runtime.so` (fast dev builds) or strictly
 //! against `libpyc_runtime.a` (`pyc bundle` self-contained single-file executables).
 
+pub mod packaging;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

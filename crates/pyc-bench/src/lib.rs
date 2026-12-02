@@ -5,6 +5,7 @@
 //! workloads comparing `/usr/bin/python3.14` against Cranelift, LLVM `-O3`, and PGO + LLVM `-O3`).
 
 pub mod benchmarks;
+pub mod ecosystem;
 pub mod parity;
 
 use std::fmt::Write as _;
@@ -18,6 +19,9 @@ use pyc_codegen::{AotOptions, CodegenBackend};
 use pyc_linker::{LinkOptions, build_project_executable};
 
 pub use benchmarks::{MACRO_BENCHMARKS, MacroBenchmark};
+pub use ecosystem::{
+    EcosystemReport, WheelCompatResult, format_ecosystem_markdown, run_ecosystem_harness,
+};
 pub use parity::{PARITY_SUITES, ParitySuite};
 
 static WORK_SEQ: AtomicU64 = AtomicU64::new(1);

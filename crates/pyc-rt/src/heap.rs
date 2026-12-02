@@ -2511,3 +2511,36 @@ pub fn register_thunk(func_id: u32, thunk: CompiledThunk) {
         rt.thunks.insert(func_id, thunk);
     });
 }
+
+/// Extracts any bundled native C/abi3 extension assets (`__pyc_ext__/<rel>`) embedded by
+/// `pyc bundle --venv` into a per-process temporary directory once and returns that directory
+/// so both `pyc-capi` and `pyc-capi-bridge` can `dlopen` them in standalone bundled binaries.
+pub fn materialize_bundled_ext_dir() -> Option<std::path::PathBuf> {
+    static EXT_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    EXT_DIR
+        .get_or_init(|| {
+            let exts: Vec<(String, Vec<u8>)> = with_rt(|rt| {
+                rt.bundled_assets
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        k.strip_prefix("__pyc_ext__/")
+                            .map(|rel| (rel.to_owned(), v.clone()))
+                    })
+                    .collect()
+            });
+            if exts.is_empty() {
+                return None;
+            }
+            let dir = std::env::temp_dir().join(format!("pyc_bundle_ext_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).ok()?;
+            for (rel, bytes) in exts {
+                let target = dir.join(&rel);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&target, &bytes);
+            }
+            Some(dir)
+        })
+        .clone()
+}
