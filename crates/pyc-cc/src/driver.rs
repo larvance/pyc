@@ -45,7 +45,8 @@ pub struct CompileOutput {
     pub extraction: Option<Extraction>,
 }
 
-/// Locates `include/pyc_capi` (env override, workspace layout, then ancestors of cwd / the exe).
+/// Locates `include/pyc_capi` (env override, ancestors of canonicalized exe/symlink, cwd, then
+/// debug-only workspace fallback).
 pub fn capi_include_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PYC_CAPI_INCLUDE") {
         let p = PathBuf::from(p);
@@ -53,12 +54,19 @@ pub fn capi_include_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut roots: Vec<PathBuf> = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")];
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(canon) = std::fs::canonicalize(&exe) {
+            roots.extend(canon.ancestors().map(Path::to_path_buf));
+        }
+        roots.extend(exe.ancestors().map(Path::to_path_buf));
+    }
     if let Ok(cwd) = std::env::current_dir() {
         roots.extend(cwd.ancestors().map(Path::to_path_buf));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        roots.extend(exe.ancestors().map(Path::to_path_buf));
+    #[cfg(debug_assertions)]
+    {
+        roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     }
     roots
         .into_iter()
