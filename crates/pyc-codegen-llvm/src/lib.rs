@@ -112,15 +112,17 @@ pub fn emit_llvm_ir_ex(
     config: &LlvmStartupConfig,
 ) -> String {
     let mut ctx = ModuleEmitter::new("pyc_main_");
+    let triple = resolve_llvm_triple(config.target_triple.as_deref());
+    let is_windows = pyc_sys::TargetSpec::resolve(config.target_triple.as_deref())
+        .is_ok_and(|s| s.os == pyc_sys::TargetOs::Windows);
     if config.debug_info {
         let src_path = if !main_file.is_empty() {
             main_file
         } else {
             &ir_module.file_name
         };
-        ctx.init_debug_info(src_path);
+        ctx.init_debug_info(src_path, is_windows);
     }
-    let triple = resolve_llvm_triple(config.target_triple.as_deref());
     ctx.emit_header_decls(sub_modules, &triple);
 
     // Emit every IR function.
@@ -163,10 +165,12 @@ pub fn emit_sub_module_llvm_ir(
     config: &LlvmStartupConfig,
 ) -> String {
     let mut ctx = ModuleEmitter::new(sym_prefix);
-    if config.debug_info {
-        ctx.init_debug_info(&ir_module.file_name);
-    }
     let triple = resolve_llvm_triple(config.target_triple.as_deref());
+    let is_windows = pyc_sys::TargetSpec::resolve(config.target_triple.as_deref())
+        .is_ok_and(|s| s.os == pyc_sys::TargetOs::Windows);
+    if config.debug_info {
+        ctx.init_debug_info(&ir_module.file_name, is_windows);
+    }
     ctx.emit_header_decls(&[], &triple);
 
     for func in &ir_module.functions {
@@ -259,6 +263,11 @@ pub fn emit_llvm_stage(
             }
             if config.debug_info {
                 cmd.arg("-g");
+                if pyc_sys::TargetSpec::resolve(config.target_triple.as_deref())
+                    .is_ok_and(|s| s.os == pyc_sys::TargetOs::Windows)
+                {
+                    cmd.arg("-gcodeview");
+                }
             }
             let out = cmd
                 .arg(&ll_path)
@@ -550,6 +559,11 @@ fn compile_ll_text_to_object(
     }
     if config.debug_info {
         cmd.arg("-g");
+        if pyc_sys::TargetSpec::resolve(config.target_triple.as_deref())
+            .is_ok_and(|s| s.os == pyc_sys::TargetOs::Windows)
+        {
+            cmd.arg("-gcodeview");
+        }
     }
     let out = cmd
         .arg(&ll_path)
@@ -632,7 +646,7 @@ impl ModuleEmitter {
         id
     }
 
-    fn init_debug_info(&mut self, source_path: &str) {
+    fn init_debug_info(&mut self, source_path: &str, is_windows: bool) {
         let p = std::path::Path::new(source_path);
         let dir = p
             .parent()
@@ -655,7 +669,11 @@ impl ModuleEmitter {
         ));
         let empty = self.alloc_md("!{}".to_owned());
         let sub_ty = self.alloc_md(format!("!DISubroutineType(types: !{empty})"));
-        let dwarf_ver = self.alloc_md("!{i32 2, !\"Dwarf Version\", i32 4}".to_owned());
+        let dwarf_ver = if is_windows {
+            self.alloc_md("!{i32 2, !\"CodeView\", i32 1}".to_owned())
+        } else {
+            self.alloc_md("!{i32 2, !\"Dwarf Version\", i32 4}".to_owned())
+        };
         let dbg_ver = self.alloc_md("!{i32 2, !\"Debug Info Version\", i32 3}".to_owned());
         self.debug = Some(DebugUnitIds {
             cu,

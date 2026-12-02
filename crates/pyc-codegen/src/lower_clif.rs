@@ -76,12 +76,22 @@ fn make_target_object_module(
     target_triple: Option<&str>,
 ) -> Result<(ObjectModule, Type), String> {
     let spec = pyc_sys::TargetSpec::resolve(target_triple)?;
+    if spec.os == pyc_sys::TargetOs::Windows && spec.arch == pyc_sys::TargetArch::AArch64 {
+        return Err(
+            "cranelift-object does not yet support AArch64 COFF relocations; use --backend llvm for aarch64-pc-windows-msvc".to_owned(),
+        );
+    }
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
+    let is_pic = if spec.os == pyc_sys::TargetOs::Windows {
+        "false"
+    } else {
+        "true"
+    };
     flag_builder
-        .set("is_pic", "true")
+        .set("is_pic", is_pic)
         .map_err(|e| format!("cranelift flag error: {e}"))?;
     let isa_builder = if spec.is_host() {
         cranelift_native::builder().map_err(|e| format!("unsupported host ISA: {e}"))?

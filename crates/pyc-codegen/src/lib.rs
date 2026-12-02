@@ -4,8 +4,13 @@
 pub mod dwarf;
 pub mod lower_clif;
 pub mod macos;
+pub mod windows;
 
 pub use macos::{MACHO_FAT_MAGIC, MacOsLinkPlan, build_macos_link_plan, write_macho_universal_fat};
+pub use windows::{
+    CrossSysrootPlan, WindowsLinkPlan, build_cross_sysroot_plan, build_windows_link_plan,
+    generate_msvc_def_file,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -205,7 +210,7 @@ pub fn compile_main_object_with_config(
         unbuffered: flags.unbuffered,
         frozen: flags.frozen,
     };
-    match options.backend {
+    match effective_backend(options) {
         CodegenBackend::Cranelift => compile_multi_main_object_for_target(
             main_ir,
             main_file,
@@ -255,6 +260,20 @@ pub fn compile_main_object_with_config(
     }
 }
 
+fn effective_backend(options: &AotOptions) -> CodegenBackend {
+    if options.backend == CodegenBackend::Cranelift
+        && pyc_sys::TargetSpec::resolve(options.target_triple.as_deref()).is_ok_and(|s| {
+            s.os == pyc_sys::TargetOs::Windows && s.arch == pyc_sys::TargetArch::AArch64
+        })
+    {
+        // Upstream `cranelift-object 0.138` does not yet implement AArch64 COFF relocation
+        // encodings; transparently route `aarch64-pc-windows-msvc` to LLVM COFF emission.
+        CodegenBackend::Llvm
+    } else {
+        options.backend
+    }
+}
+
 /// Compiles a sub-module IR (`without main()`) using the selected backend (`Cranelift` or `Llvm`).
 pub fn compile_sub_module_object_with_backend(
     ir_module: &IrModule,
@@ -263,7 +282,7 @@ pub fn compile_sub_module_object_with_backend(
     options: &AotOptions,
     capture_clif: bool,
 ) -> Result<CompiledObject, String> {
-    match options.backend {
+    match effective_backend(options) {
         CodegenBackend::Cranelift => compile_sub_module_object_for_target(
             ir_module,
             sym_prefix,

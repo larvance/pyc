@@ -51,6 +51,7 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "io" | "_io" => Some(io_mod::build_io_module(name)),
         "os" | "posix" => Some(os_mod::build_os_module(name)),
         "os.path" | "posixpath" => Some(os_mod::build_os_path_module(name)),
+        "ntpath" => Some(os_mod::build_ntpath_module()),
         "pathlib" => Some(os_mod::build_pathlib_module()),
         "shutil" => Some(os_mod::build_shutil_module()),
         "tempfile" => Some(os_mod::build_tempfile_module()),

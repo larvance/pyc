@@ -346,6 +346,7 @@ fn is_native_runtime_module(name: &str) -> bool {
             | "os"
             | "posix"
             | "posixpath"
+            | "ntpath"
             | "pathlib"
             | "shutil"
             | "tempfile"

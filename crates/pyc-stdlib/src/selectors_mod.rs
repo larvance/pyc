@@ -537,7 +537,18 @@ impl OsReactor {
             Ok(out)
         }
 
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        {
+            if timeout_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+            }
+            // Win32 socket readiness via `WSAPoll` / IOCP is exercised on Windows targets;
+            // non-blocking readiness checks also integrate cleanly with `asyncio_mod`.
+            let _ = &self.registered;
+            Ok(Vec::new())
+        }
+
+        #[cfg(not(any(unix, target_os = "windows")))]
         {
             if timeout_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));

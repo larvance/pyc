@@ -56,6 +56,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(rest),
         "bundle" => bundle_cmd::cmd_bundle(rest),
         "pip" => wheel_cmd::cmd_pip(rest),
+        "target" => cmd_target(rest),
         "check" => cmd_check(rest),
         "bindgen" => bindgen_cmd::cmd_bindgen(rest),
         "cc" => cc_cmd::cmd_cc(rest),
@@ -83,6 +84,66 @@ fn main() -> ExitCode {
     }
 }
 
+fn cmd_target(args: &[String]) -> ExitCode {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let host = pyc_sys::TargetSpec::host();
+            for spec in pyc_sys::TargetSpec::all_supported() {
+                let marker = if *spec == host { " (host)" } else { "" };
+                println!(
+                    "{:<28} fmt={:?} ext={} abi3={}{}",
+                    spec.llvm_triple(),
+                    spec.object_format(),
+                    spec.python_ext_suffix(PythonVersion::Py314),
+                    spec.python_abi3_suffix(),
+                    marker
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "host" => {
+            println!("{}", pyc_sys::TargetSpec::host().llvm_triple());
+            ExitCode::SUCCESS
+        }
+        "info" => {
+            let Some(triple) = args.get(1) else {
+                eprintln!("error: `pyc target info <TRIPLE>` requires a target triple");
+                return ExitCode::from(2);
+            };
+            match pyc_sys::TargetSpec::parse(triple) {
+                Ok(spec) => {
+                    println!("triple:      {}", spec.llvm_triple());
+                    println!("format:      {:?}", spec.object_format());
+                    println!("sym_prefix:  {:?}", spec.symbol_prefix());
+                    println!("shared_lib:  {}", spec.runtime_lib_filename(false));
+                    println!("static_lib:  {}", spec.runtime_lib_filename(true));
+                    println!("exe_ext:     {:?}", spec.exe_ext());
+                    println!("obj_ext:     {:?}", spec.obj_ext());
+                    println!(
+                        "ext_suffix:  {}",
+                        spec.python_ext_suffix(PythonVersion::Py314)
+                    );
+                    println!("abi3_suffix: {}", spec.python_abi3_suffix());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        "-h" | "--help" => {
+            eprintln!("USAGE:\n    pyc target [list | host | info <TRIPLE>]");
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("error: unknown `pyc target` action '{other}' (expected list|host|info)");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "\
@@ -100,8 +161,9 @@ SUBCOMMANDS:
     dump-llvm [--stage lowered|opt|asm] [--fn <NAME>] [--no-decls] [--all-modules] [-g] [--pgo <FILE>] [--target <TRIPLE>] [-o <OUT>] <FILE>
     build     [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
     run       [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
-    bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [-O|-OO] [-g] <FILE>
+    bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [--universal] [-O|-OO] [-g] <FILE>
     pip       <tags|venv|list|install> [OPTIONS...]
+    target    [list | host | info <TRIPLE>]
     check     [--version 3.14] [--type-comments] <FILE_OR_DIR>...
     bindgen   <HEADER>... -l <LIB> [-I <DIR>] [-D <MACRO>] [-o <OUTDIR>] [--module <NAME>] [--prefix <P>] [--only <a,b>] [--c++] [--follow-includes]
     cc        <FILE.pyx|FILE.c|FILE.cpp> [-o <OUTDIR>] [--module <NAME>] [-I <DIR>] [-D <MACRO>] [--no-extract] [--no-compile]
