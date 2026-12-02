@@ -98,12 +98,50 @@ pub fn analyze_static_errors(module: &IrModule) -> Vec<StaticDiagnostic> {
         // Precompute which blocks are exception catch handlers (`try/except`).
         let catch_bbs = compute_catch_handler_blocks(func);
 
+        // Propagate active `SetLine` across CFG blocks in RPO order so ops inside
+        // `CheckExc`-split continuation blocks report their exact source line.
+        let mut block_preds: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+        for &bid in &dom.rpo {
+            if !reachable_bbs.contains(&bid) {
+                continue;
+            }
+            func.blocks[bid.index()].terminator.for_each_succ(|succ| {
+                if reachable_bbs.contains(&succ) {
+                    block_preds.entry(succ).or_default().push(bid);
+                }
+            });
+        }
+        let mut block_line_out: FxHashMap<BlockId, u32> = FxHashMap::default();
+        let default_line = func.source_line.max(1);
+
         for &bid in &dom.rpo {
             if !reachable_bbs.contains(&bid) {
                 continue;
             }
             let bb = &func.blocks[bid.index()];
-            let mut cur_line = func.source_line.max(1);
+            let mut cur_line = if bid == BlockId(0) {
+                default_line
+            } else {
+                let pred_lines: Vec<u32> = block_preds
+                    .get(&bid)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| block_line_out.get(p).copied())
+                    .collect();
+                if let Some(&first) = pred_lines.first()
+                    && pred_lines.iter().all(|&l| l == first)
+                {
+                    first
+                } else {
+                    dom.idom
+                        .get(bid.index())
+                        .copied()
+                        .flatten()
+                        .and_then(|d| block_line_out.get(&d).copied())
+                        .or_else(|| pred_lines.first().copied())
+                        .unwrap_or(default_line)
+                }
+            };
             let unconditional = dom.dominates(bid, BlockId(0)) || bid == BlockId(0);
 
             for (idx, inst) in bb.insts.iter().enumerate() {
@@ -266,6 +304,7 @@ pub fn analyze_static_errors(module: &IrModule) -> Vec<StaticDiagnostic> {
                     _ => {}
                 }
             }
+            block_line_out.insert(bid, cur_line);
         }
     }
 

@@ -546,6 +546,10 @@ fn measure_llvm_metrics(name: &str, src: &str, opt_config: OptConfig) -> IrMetri
         Ok(s) => s,
         Err(e) => panic!("emit_llvm_stage(Lowered) failed for {name}: {e}"),
     };
+    let opt_filter = LlvmFilterOptions {
+        fn_filter: None,
+        strip_decls: true,
+    };
     let opt = match emit_llvm_stage(
         &ir,
         "pyc_main_",
@@ -556,7 +560,7 @@ fn measure_llvm_metrics(name: &str, src: &str, opt_config: OptConfig) -> IrMetri
         true,
         &LlvmStartupConfig::default(),
         LlvmEmitStage::Optimized,
-        &main_filter,
+        &opt_filter,
     ) {
         Ok(s) => s,
         Err(e) => panic!("emit_llvm_stage(Optimized) failed for {name}: {e}"),
@@ -689,8 +693,22 @@ fn assert_parity(name: &str, backend_label: &str, cpy: &RunOutcome, got: &RunOut
 fn heuristic_corpus_80_examples_parity_and_llvm_metrics() {
     assert_eq!(CORPUS.len(), 80, "corpus must contain exactly 80 examples");
 
+    let t0_cfg = OptConfig::from_tier(OptTier::None);
     let t1_cfg = OptConfig::from_tier(OptTier::Default);
     let t2_cfg = OptConfig::from_tier(OptTier::Aggressive);
+    let t3_cfg = OptConfig::from_tier(OptTier::Max);
+    let t0_spot_cases = [
+        "01_print_const_int",
+        "03_type_error_str_int",
+        "21_for_range_sum",
+        "29_fn_recursion_fib",
+        "32_closures_nonlocal",
+        "49_value_class",
+        "58_try_except_div0",
+        "65_generator_fn",
+        "73_bigint_exponential",
+        "78_sys_stdout_redirect",
+    ];
     let mut total_t1 = IrMetrics::default();
     let mut total_t2 = IrMetrics::default();
 
@@ -720,6 +738,31 @@ fn heuristic_corpus_80_examples_parity_and_llvm_metrics() {
             assert_parity(case.name, &format!("cranelift/{label}"), &cpy, &clif);
             assert_parity(case.name, &format!("llvm/{label}"), &cpy, &llvm);
         }
+        // Tier 3 (`--opt-tier=3` / `--fast-i64`) verifies exact parity on all 79 corpus programs
+        // that stay within signed 64-bit integer range (skipping only `73_bigint_exponential`).
+        if case.name != "73_bigint_exponential" {
+            let clif3 = run_pyc_backend(
+                case.name,
+                case.src,
+                CodegenBackend::Cranelift,
+                t3_cfg.clone(),
+            );
+            let llvm3 = run_pyc_backend(case.name, case.src, CodegenBackend::Llvm, t3_cfg.clone());
+            assert_parity(case.name, "cranelift/t3", &cpy, &clif3);
+            assert_parity(case.name, "llvm/t3", &cpy, &llvm3);
+        }
+        // Tier 0 (`--opt-tier=0`) cross-domain spot-check across both backends.
+        if t0_spot_cases.contains(&case.name) {
+            let clif0 = run_pyc_backend(
+                case.name,
+                case.src,
+                CodegenBackend::Cranelift,
+                t0_cfg.clone(),
+            );
+            let llvm0 = run_pyc_backend(case.name, case.src, CodegenBackend::Llvm, t0_cfg.clone());
+            assert_parity(case.name, "cranelift/t0", &cpy, &clif0);
+            assert_parity(case.name, "llvm/t0", &cpy, &llvm0);
+        }
 
         let m1 = measure_llvm_metrics(case.name, case.src, t1_cfg.clone());
         let m2 = measure_llvm_metrics(case.name, case.src, t2_cfg.clone());
@@ -740,6 +783,34 @@ fn heuristic_corpus_80_examples_parity_and_llvm_metrics() {
             m1.opt_rt_calls,
             m2.opt_rt_calls,
         );
+
+        // Hard single-program minimalism guards for showcase cases.
+        if case.name == "01_print_const_int" {
+            assert!(
+                m2.low_lines <= 12 && m2.tb_sync == 0 && m2.load_g == 0 && m2.store_g == 0,
+                "01_print_const_int regressed at Tier 2: low_lines={} tb_sync={} load_g={} store_g={}",
+                m2.low_lines,
+                m2.tb_sync,
+                m2.load_g,
+                m2.store_g
+            );
+        }
+        if case.name == "03_type_error_str_int" {
+            assert!(
+                m2.low_lines <= 14
+                    && m2.tb_sync == 0
+                    && m2.load_g == 0
+                    && m2.store_g == 0
+                    && m2.check_exc == 0,
+                "03_type_error_str_int regressed at Tier 2: low_lines={} tb_sync={} load_g={} store_g={} check_exc={}",
+                m2.low_lines,
+                m2.tb_sync,
+                m2.load_g,
+                m2.store_g,
+                m2.check_exc
+            );
+        }
+
         total_t1.add_assign(&m1);
         total_t2.add_assign(&m2);
     }
@@ -774,20 +845,83 @@ fn heuristic_corpus_80_examples_parity_and_llvm_metrics() {
         total_t2.opt_rt_calls,
         total_t2.thunks
     );
+
+    // Hard quantitative non-regression gates comparing Tier 2 against Tier 1 baseline.
+    assert!(
+        total_t2.low_lines * 100 <= total_t1.low_lines * 50,
+        "expected >= 50% reduction in lowered IR lines: T1={} T2={}",
+        total_t1.low_lines,
+        total_t2.low_lines
+    );
+    assert!(
+        total_t2.opt_lines * 100 <= total_t1.opt_lines * 70,
+        "expected >= 30% reduction in full-module post-LLVM -O3 lines: T1={} T2={}",
+        total_t1.opt_lines,
+        total_t2.opt_lines
+    );
+    assert!(
+        total_t2.tb_sync * 20 <= total_t1.tb_sync,
+        "expected >= 95% reduction in tb_sync diamonds: T1={} T2={}",
+        total_t1.tb_sync,
+        total_t2.tb_sync
+    );
+    assert!(
+        total_t2.drain * 4 <= total_t1.drain,
+        "expected >= 75% reduction in drain_temps calls: T1={} T2={}",
+        total_t1.drain,
+        total_t2.drain
+    );
+    assert!(
+        total_t2.load_g * 2 <= total_t1.load_g,
+        "expected >= 50% reduction in load_global calls: T1={} T2={}",
+        total_t1.load_g,
+        total_t2.load_g
+    );
+    assert!(
+        total_t2.store_g * 3 <= total_t1.store_g,
+        "expected >= 66% reduction in store_global calls: T1={} T2={}",
+        total_t1.store_g,
+        total_t2.store_g
+    );
+    assert!(
+        total_t2.check_exc * 2 <= total_t1.check_exc,
+        "expected >= 50% reduction in check_exc calls: T1={} T2={}",
+        total_t1.check_exc,
+        total_t2.check_exc
+    );
+    assert!(
+        total_t2.opt_rt_calls * 100 <= total_t1.opt_rt_calls * 66,
+        "expected >= 34% reduction in full-module post-O3 runtime calls: T1={} T2={}",
+        total_t1.opt_rt_calls,
+        total_t2.opt_rt_calls
+    );
+    assert!(
+        total_t2.thunks * 2 <= total_t1.thunks,
+        "expected >= 50% reduction in unused thunks: T1={} T2={}",
+        total_t1.thunks,
+        total_t2.thunks
+    );
 }
 
 #[test]
 fn static_error_detection_and_zero_false_positives() {
     use pyc_codegen::StaticErrorMode;
 
-    // 1. ZERO false positives across all 76 non-uncaught-error corpus programs at BOTH Tier 1 & Tier 2!
+    let all_tiers = [
+        OptTier::None,
+        OptTier::Default,
+        OptTier::Aggressive,
+        OptTier::Max,
+    ];
+
+    // 1. ZERO false positives across all 76 non-uncaught-error corpus programs at ALL 4 tiers!
     let uncaught_error_cases = [
         "03_type_error_str_int",
         "62_assert_false_err",
         "77_zero_trip_loop_nameerr",
         "79_del_global_nameerr",
     ];
-    for tier in [OptTier::Default, OptTier::Aggressive] {
+    for tier in all_tiers {
         for case in CORPUS {
             if uncaught_error_cases.contains(&case.name) {
                 continue;
@@ -809,7 +943,7 @@ fn static_error_detection_and_zero_false_positives() {
         }
     }
 
-    // 2. 100% detection of mathematically proven uncaught built-in errors at BOTH Tier 1 & Tier 2!
+    // 2. 100% detection of mathematically proven uncaught built-in errors across ALL 4 tiers!
     let sure_errors: &[(&str, &str, &str)] = &[
         (
             "str_plus_int",
@@ -832,7 +966,7 @@ fn static_error_detection_and_zero_false_positives() {
         ("undef_global", "print(definitely_undefined_var)\n", "E4006"),
         ("del_global", "x = 5\ndel x\nprint(x)\n", "E4006"),
     ];
-    for tier in [OptTier::Default, OptTier::Aggressive] {
+    for tier in all_tiers {
         for &(name, src, expected_code) in sure_errors {
             let mut opt_config = OptConfig::from_tier(tier);
             opt_config.static_errors = StaticErrorMode::Error;
@@ -881,7 +1015,7 @@ fn static_error_detection_and_zero_false_positives() {
             "xs = [1]\nxs.append(2)\nprint(xs[1])\n",
         ),
     ];
-    for tier in [OptTier::Default, OptTier::Aggressive] {
+    for tier in all_tiers {
         for &(name, src) in safe_cases {
             let mut opt_config = OptConfig::from_tier(tier);
             opt_config.static_errors = StaticErrorMode::Error;
