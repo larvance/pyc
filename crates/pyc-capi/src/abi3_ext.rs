@@ -872,6 +872,35 @@ fn extract_capsule(v: PyVal) -> Option<Arc<CapsulePayload>> {
     .flatten()
 }
 
+fn extract_dlpack_capsule(v: PyVal) -> Option<Arc<pyc_rt::dlpack::DlPackCapsulePayload>> {
+    let id = v.as_obj()?;
+    pyc_rt::arena::with_obj(id, |o| match o {
+        PycObj::NativeObj {
+            type_name, payload, ..
+        } if type_name == "PyCapsule" => Arc::clone(&payload.0)
+            .downcast::<pyc_rt::dlpack::DlPackCapsulePayload>()
+            .ok(),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// Hook registered with `pyc_rt::dlpack` so `from_dlpack()` consumes clean-room C-API `"dltensor"` capsules.
+pub(crate) fn consume_capi_dlpack_capsule(cap: PyVal) -> Option<usize> {
+    let payload = extract_capsule(cap)?;
+    let mut name_g = payload.name.lock().ok()?;
+    let is_dltensor = name_g.as_ref().is_some_and(|c| c.to_bytes() == b"dltensor");
+    if !is_dltensor {
+        return None;
+    }
+    let ptr_addr = payload.ptr.lock().ok().map_or(0, |g| *g);
+    if ptr_addr == 0 {
+        return None;
+    }
+    *name_g = CString::new("used_dltensor").ok();
+    Some(ptr_addr)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyCapsule_New(
     pointer: *mut c_void,
@@ -925,6 +954,15 @@ fn capsule_name_matches(cap: &CapsulePayload, name: *const c_char) -> bool {
     capsule_name_matches_opt(stored.as_ref(), name)
 }
 
+fn dlpack_name_matches(cap: &pyc_rt::dlpack::DlPackCapsulePayload, name: *const c_char) -> bool {
+    let stored = cap.name.lock().ok().map(|g| g.clone()).unwrap_or_default();
+    if name.is_null() {
+        stored.is_empty()
+    } else {
+        unsafe { CStr::from_ptr(name) }.to_bytes() == stored.as_bytes()
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyCapsule_GetPointer(
     capsule: *mut PycPyObject,
@@ -939,6 +977,16 @@ pub unsafe extern "C" fn pyc_PyCapsule_GetPointer(
         return std::ptr::null_mut();
     }
     let v = unsafe { ptr_to_pyval_borrowed(capsule) };
+    if let Some(dlcap) = extract_dlpack_capsule(v) {
+        if !dlpack_name_matches(&dlcap, name) {
+            let _ = pyc_rt::heap::raise_msg(
+                "ValueError",
+                "PyCapsule_GetPointer called with incorrect name",
+            );
+            return std::ptr::null_mut();
+        }
+        return dlcap.managed.lock().ok().map_or(0, |g| *g) as *mut c_void;
+    }
     let Some(cap) = extract_capsule(v) else {
         let _ = pyc_rt::heap::raise_msg(
             "ValueError",
@@ -966,6 +1014,32 @@ pub unsafe extern "C" fn pyc_PyCapsule_GetName(capsule: *mut PycPyObject) -> *co
             .map_or(std::ptr::null(), |c| c.as_ptr());
     }
     let v = unsafe { ptr_to_pyval_borrowed(capsule) };
+    if let Some(dlcap) = extract_dlpack_capsule(v) {
+        let name_s = dlcap
+            .name
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if name_s.is_empty() {
+            return std::ptr::null();
+        }
+        if name_s == "dltensor" {
+            return c"dltensor".as_ptr();
+        }
+        if name_s == "used_dltensor" {
+            return c"used_dltensor".as_ptr();
+        }
+        static DL_NAME_POOL: OnceLock<Mutex<Vec<CString>>> = OnceLock::new();
+        let pool = DL_NAME_POOL.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(cs) = CString::new(name_s)
+            && let Ok(mut g) = pool.lock()
+        {
+            g.push(cs);
+            return g.last().map_or(std::ptr::null(), |c| c.as_ptr());
+        }
+        return std::ptr::null();
+    }
     let Some(cap) = extract_capsule(v) else {
         let _ = pyc_rt::heap::raise_msg(
             "ValueError",
@@ -977,6 +1051,45 @@ pub unsafe extern "C" fn pyc_PyCapsule_GetName(capsule: *mut PycPyObject) -> *co
         return std::ptr::null();
     };
     g.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyc_PyCapsule_SetName(
+    capsule: *mut PycPyObject,
+    name: *const c_char,
+) -> c_int {
+    let v = unsafe { ptr_to_pyval_borrowed(capsule) };
+    if let Some(dlcap) = extract_dlpack_capsule(v) {
+        let new_name = if name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        if let Ok(mut g) = dlcap.name.lock() {
+            *g = new_name;
+            return 0;
+        }
+        return -1;
+    }
+    let Some(cap) = extract_capsule(v) else {
+        let _ = pyc_rt::heap::raise_msg(
+            "ValueError",
+            "PyCapsule_SetName called with invalid PyCapsule object",
+        );
+        return -1;
+    };
+    let cname = if name.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(name) }.to_owned())
+    };
+    if let Ok(mut g) = cap.name.lock() {
+        *g = cname;
+        return 0;
+    }
+    -1
 }
 
 #[unsafe(no_mangle)]
@@ -1030,6 +1143,13 @@ pub unsafe extern "C" fn pyc_PyCapsule_SetPointer(
         return -1;
     }
     let v = unsafe { ptr_to_pyval_borrowed(capsule) };
+    if let Some(dlcap) = extract_dlpack_capsule(v) {
+        if let Ok(mut g) = dlcap.managed.lock() {
+            *g = pointer as usize;
+            return 0;
+        }
+        return -1;
+    }
     let Some(cap) = extract_capsule(v) else {
         let _ = pyc_rt::heap::raise_msg(
             "ValueError",
@@ -1049,7 +1169,16 @@ pub unsafe extern "C" fn pyc_PyCapsule_IsValid(
     capsule: *mut PycPyObject,
     name: *const c_char,
 ) -> c_int {
+    if let Ok(g) = dtor_capsules().lock()
+        && let Some((p_val, stored_name, _)) = g.get(&(capsule as usize))
+    {
+        return c_int::from(*p_val != 0 && capsule_name_matches_opt(stored_name.as_ref(), name));
+    }
     let v = unsafe { ptr_to_pyval_borrowed(capsule) };
+    if let Some(dlcap) = extract_dlpack_capsule(v) {
+        let valid_ptr = dlcap.managed.lock().ok().is_some_and(|g| *g != 0);
+        return c_int::from(valid_ptr && dlpack_name_matches(&dlcap, name));
+    }
     let Some(cap) = extract_capsule(v) else {
         return 0;
     };
@@ -1060,7 +1189,7 @@ pub unsafe extern "C" fn pyc_PyCapsule_IsValid(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pyc_PyCapsule_CheckExact(o: *mut PycPyObject) -> c_int {
     let v = unsafe { ptr_to_pyval_borrowed(o) };
-    c_int::from(extract_capsule(v).is_some())
+    c_int::from(extract_capsule(v).is_some() || extract_dlpack_capsule(v).is_some())
 }
 
 // =========================================================================

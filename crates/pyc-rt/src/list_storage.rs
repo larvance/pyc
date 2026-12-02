@@ -532,7 +532,26 @@ pub fn pin_buffer(container: PyVal, kind: u8, writable: bool) -> Option<(usize, 
         return res;
     }
 
-    // 2. Buffer Protocol path (`memoryview`, `array.array`, Phase 10/11 C extensions, NumPy):
+    // 2. Native `NdTensor` zero-copy C-contiguous path:
+    if let Some(view) = crate::dlpack::acquire_nd_buffer_view(container, writable)
+        && view.ptr != 0
+        && view.is_c_contiguous()
+    {
+        let expected_dtype = match kind {
+            BUF_KIND_BOOL => Some(crate::dlpack::NdDtype::Bool),
+            BUF_KIND_U8 => Some(crate::dlpack::NdDtype::U8),
+            BUF_KIND_I32 => Some(crate::dlpack::NdDtype::I32),
+            BUF_KIND_F32 => Some(crate::dlpack::NdDtype::F32),
+            BUF_KIND_I64 => Some(crate::dlpack::NdDtype::I64),
+            BUF_KIND_F64 => Some(crate::dlpack::NdDtype::F64),
+            _ => None,
+        };
+        if expected_dtype == Some(view.dtype) {
+            return Some((view.ptr, view.total_elems()));
+        }
+    }
+
+    // 3. Buffer Protocol path (`memoryview`, `array.array`, Phase 10/11 C extensions, NumPy):
     let view = acquire_buffer_view_nocopy(container)?;
     if writable && view.readonly {
         return None;

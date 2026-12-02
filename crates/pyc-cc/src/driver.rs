@@ -67,6 +67,9 @@ pub fn capi_include_dir() -> Option<PathBuf> {
 }
 
 fn detect(src: &str) -> Result<(Abi, String), String> {
+    if let Some((abi, name)) = crate::cpp_extract::detect_cpp_module(src) {
+        return Ok((abi, name));
+    }
     let find = |marker: &str| -> Option<String> {
         let at = src.find(marker)?;
         let rest = &src[at + marker.len()..];
@@ -92,7 +95,7 @@ fn detect(src: &str) -> Result<(Abi, String), String> {
     if let Some(n) = find("PyInit_") {
         return Ok((Abi::CApi, n));
     }
-    Err("no PyInit_<name> / HPyInit_<name> entry point found".into())
+    Err("no PyInit_<name> / HPyInit_<name> / PYBIND11_MODULE / NB_MODULE entry point found".into())
 }
 
 /// Compiles an extension for pyc (and optionally splits unboxed kernels).
@@ -107,9 +110,10 @@ pub fn compile_extension(req: &CompileRequest) -> Result<CompileOutput, String> 
     let mut include_dirs = vec![inc];
     include_dirs.extend(req.include_dirs.iter().cloned());
 
+    let is_cpp = matches!(abi, Abi::Pybind11 | Abi::Nanobind);
     let so_name = match abi {
         Abi::Hpy => format!("{module}.hpy.so"),
-        Abi::CApi => format!("{module}.pyc_capi.so"),
+        Abi::CApi | Abi::Pybind11 | Abi::Nanobind => format!("{module}.pyc_capi.so"),
     };
     let so_path = req.out_dir.join(&so_name);
 
@@ -121,7 +125,8 @@ pub fn compile_extension(req: &CompileRequest) -> Result<CompileOutput, String> 
                 defines: req.defines.clone(),
             },
         )?;
-        let dual = req.out_dir.join(format!("{module}_dual.c"));
+        let ext = if is_cpp { "cpp" } else { "c" };
+        let dual = req.out_dir.join(format!("{module}_dual.{ext}"));
         fs::write(&dual, &ex.dual_source)
             .map_err(|e| format!("cannot write {}: {e}", dual.display()))?;
         (dual, Some(ex))
@@ -131,8 +136,12 @@ pub fn compile_extension(req: &CompileRequest) -> Result<CompileOutput, String> 
 
     let mut built = None;
     if !req.no_compile {
-        let mut cmd = Command::new("cc");
-        cmd.args(["-shared", "-fPIC", "-O2"]);
+        let compiler = if is_cpp { "c++" } else { "cc" };
+        let mut cmd = Command::new(compiler);
+        if is_cpp {
+            cmd.arg("-std=c++20");
+        }
+        cmd.args(["-shared", "-fPIC", "-O3"]);
         for dir in &include_dirs {
             cmd.arg("-I").arg(dir);
         }
@@ -148,10 +157,10 @@ pub fn compile_extension(req: &CompileRequest) -> Result<CompileOutput, String> 
         cmd.arg("-o").arg(&so_path).arg(&compiled_source).arg("-lm");
         let out = cmd
             .output()
-            .map_err(|e| format!("failed to run the C compiler `cc`: {e}"))?;
+            .map_err(|e| format!("failed to run the compiler `{compiler}`: {e}"))?;
         if !out.status.success() {
             return Err(format!(
-                "C compilation failed:\n{}",
+                "compilation failed:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }

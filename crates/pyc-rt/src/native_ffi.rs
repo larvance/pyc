@@ -172,11 +172,101 @@ fn view_ptr(v: PyVal, itemsize: usize, formats: &[&str]) -> Option<u64> {
     Some(view.ptr as u64)
 }
 
+fn nd_tensor_ptr(v: PyVal, expected: crate::dlpack::NdDtype) -> Option<u64> {
+    let view = crate::dlpack::acquire_nd_buffer_view(v, false)?;
+    if view.ptr != 0 && view.dtype == expected && view.is_c_contiguous() {
+        Some(view.ptr as u64)
+    } else {
+        None
+    }
+}
+
+fn fast_native_buf_ptr(v: PyVal, code: i32) -> Option<u64> {
+    let id = v.as_obj()?;
+    crate::arena::with_obj(id, |o| match o {
+        PyObject::List(pl) => match (code, &pl.storage) {
+            (CODE_BUF_F64, crate::list_storage::ListStorage::Float64(vec)) => {
+                Some(if vec.is_empty() {
+                    8
+                } else {
+                    vec.as_ptr() as u64
+                })
+            }
+            (CODE_BUF_I64, crate::list_storage::ListStorage::Int64(vec)) => {
+                Some(if vec.is_empty() {
+                    8
+                } else {
+                    vec.as_ptr() as u64
+                })
+            }
+            (CODE_BUF_U8, crate::list_storage::ListStorage::Bool(vec)) => Some(if vec.is_empty() {
+                8
+            } else {
+                vec.as_ptr() as u64
+            }),
+            _ => None,
+        },
+        PyObject::NativeObj {
+            type_name, payload, ..
+        } if type_name == "memoryview" => {
+            let view = payload.0.downcast_ref::<crate::hooks::PyBufferView>()?;
+            if view.ptr == 0 || view.ndim != 1 {
+                return None;
+            }
+            let fmt = view
+                .format
+                .strip_prefix(['@', '=', '<'])
+                .unwrap_or(&view.format);
+            let (expected_itemsize, ok_fmt) = match code {
+                CODE_BUF_F64 => (8, fmt == "d"),
+                CODE_BUF_F32 => (4, fmt == "f"),
+                CODE_BUF_I64 => (8, fmt == "q" || fmt == "l"),
+                CODE_BUF_I32 => (4, fmt == "i" || fmt == "l"),
+                CODE_BUF_U8 => (1, fmt == "B" || fmt == "b" || fmt == "c"),
+                _ => return None,
+            };
+            if view.itemsize == expected_itemsize
+                && ok_fmt
+                && view.strides.first().copied() == Some(expected_itemsize as isize)
+            {
+                Some(view.ptr as u64)
+            } else {
+                None
+            }
+        }
+        PyObject::NativeObj {
+            type_name, payload, ..
+        } if type_name == "NdTensor" => {
+            let t = payload.0.downcast_ref::<crate::dlpack::NdTensorPayload>()?;
+            let expected = match code {
+                CODE_BUF_F64 => crate::dlpack::NdDtype::F64,
+                CODE_BUF_F32 => crate::dlpack::NdDtype::F32,
+                CODE_BUF_I64 => crate::dlpack::NdDtype::I64,
+                CODE_BUF_I32 => crate::dlpack::NdDtype::I32,
+                CODE_BUF_U8 => crate::dlpack::NdDtype::U8,
+                _ => return None,
+            };
+            if t.ptr != 0 && t.dtype == expected && t.as_view().is_c_contiguous() {
+                Some(t.ptr as u64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+    .flatten()
+}
+
 /// Converts `v` into a raw pointer according to `code` (`cstr` or one of the contiguous buffer kinds).
 /// `None` maps to a NULL pointer. Returns `0` with a pending `TypeError` when the object is unsuitable.
 pub fn native_arg_ptr(v: PyVal, code: i32) -> u64 {
     if v == PyVal::NONE {
         return 0;
+    }
+    if code >= CODE_BUF_U8
+        && let Some(p) = fast_native_buf_ptr(v, code)
+    {
+        return p;
     }
     let ptr = match code {
         CODE_CSTR => {
@@ -193,15 +283,22 @@ pub fn native_arg_ptr(v: PyVal, code: i32) -> u64 {
         }
         CODE_BUF_U8 => pin_buffer(v, BUF_KIND_U8, false)
             .map(|(p, _)| p as u64)
-            .or_else(|| view_ptr(v, 1, &["B", "b", "c"])),
+            .or_else(|| view_ptr(v, 1, &["B", "b", "c"]))
+            .or_else(|| nd_tensor_ptr(v, crate::dlpack::NdDtype::U8)),
         CODE_BUF_I64 => pin_buffer(v, BUF_KIND_I64, false)
             .map(|(p, _)| p as u64)
-            .or_else(|| view_ptr(v, 8, &["q", "l"])),
+            .or_else(|| view_ptr(v, 8, &["q", "l"]))
+            .or_else(|| nd_tensor_ptr(v, crate::dlpack::NdDtype::I64)),
         CODE_BUF_F64 => pin_buffer(v, BUF_KIND_F64, false)
             .map(|(p, _)| p as u64)
-            .or_else(|| view_ptr(v, 8, &["d"])),
-        CODE_BUF_I32 => view_ptr(v, 4, &["i", "l"]),
-        CODE_BUF_F32 => view_ptr(v, 4, &["f"]),
+            .or_else(|| view_ptr(v, 8, &["d"]))
+            .or_else(|| nd_tensor_ptr(v, crate::dlpack::NdDtype::F64)),
+        CODE_BUF_I32 => {
+            view_ptr(v, 4, &["i", "l"]).or_else(|| nd_tensor_ptr(v, crate::dlpack::NdDtype::I32))
+        }
+        CODE_BUF_F32 => {
+            view_ptr(v, 4, &["f"]).or_else(|| nd_tensor_ptr(v, crate::dlpack::NdDtype::F32))
+        }
         _ => None,
     };
     match ptr {

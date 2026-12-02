@@ -3693,4 +3693,5 @@ fn native_capi_import_hook(mod_name: &str) -> Option<PyVal> {
 pub fn init_native_capi() {
     register_native_capi_import_hook(native_capi_import_hook);
     register_native_buffer_hook(acquire_native_buffer);
+    pyc_rt::dlpack::register_capi_dlpack_hook(abi3_ext::consume_capi_dlpack_capsule);
 }

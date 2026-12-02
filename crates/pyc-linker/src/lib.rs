@@ -391,6 +391,7 @@ fn is_native_runtime_module(name: &str) -> bool {
             | "ctypes"
             | "_ctypes"
             | "array"
+            | "pyc_dlpack"
             | "_decimal"
             | "decimal"
             | "warnings"

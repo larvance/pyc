@@ -268,7 +268,7 @@ struct CPyApi {
     ) -> *mut CPythonObject,
     capsule_get_ptr: unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> *mut c_void,
     capsule_get_name: unsafe extern "C" fn(*mut CPythonObject) -> *const c_char,
-    #[allow(dead_code)]
+    capsule_set_name: unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> c_int,
     capsule_is_valid: unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> c_int,
     weakref_new: unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> *mut CPythonObject,
     eval_builtins: *mut CPythonObject,
@@ -618,6 +618,10 @@ fn load_cpy() -> Option<&'static CPyApi> {
                 capsule_get_name: load_fn!(
                     "PyCapsule_GetName",
                     unsafe extern "C" fn(*mut CPythonObject) -> *const c_char
+                ),
+                capsule_set_name: load_fn!(
+                    "PyCapsule_SetName",
+                    unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> c_int
                 ),
                 capsule_is_valid: load_fn!(
                     "PyCapsule_IsValid",
@@ -2761,6 +2765,60 @@ fn make_memoryview_from_view(view: PyBufferView, owner: Option<PyVal>) -> PyVal 
     let ndim_v = pyc_rt::heap::make_int(view_arc.ndim as i64);
     let ro_v = PyVal::from_bool(view_arc.readonly);
 
+    let v_dl = Arc::clone(&view_arc);
+    let r_dl = Arc::clone(&released);
+    let ow_dl = Arc::clone(&owner_arc);
+    let dlpack_fn = make_fn("__dlpack__", move |_, _| {
+        if r_dl.lock().ok().is_some_and(|g| *g) {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            );
+        }
+        if v_dl.ptr == 0 || !v_dl.suboffsets.is_empty() || v_dl.itemsize == 0 {
+            return pyc_rt::heap::raise_msg(
+                "BufferError",
+                "memoryview.__dlpack__ requires a direct contiguous or strided CPU pointer",
+            );
+        }
+        let Some(dtype) = pyc_rt::dlpack::NdDtype::from_format(&v_dl.format, v_dl.itemsize) else {
+            return pyc_rt::heap::raise_msg(
+                "BufferError",
+                format!("unsupported DLPack format {:?}", v_dl.format),
+            );
+        };
+        let itemsize = v_dl.itemsize as isize;
+        let strides_elems: Option<Vec<isize>> = v_dl
+            .strides
+            .iter()
+            .map(|&s| (s % itemsize == 0).then_some(s / itemsize))
+            .collect();
+        let Some(strides_elems) = strides_elems else {
+            return pyc_rt::heap::raise_msg(
+                "BufferError",
+                "memoryview strides are not multiples of itemsize",
+            );
+        };
+        let nd_view = pyc_rt::dlpack::NdBufferView {
+            ptr: v_dl.ptr,
+            dtype,
+            shape: v_dl.shape.iter().map(|&d| d.max(0) as usize).collect(),
+            strides_elems,
+            readonly: v_dl.readonly,
+            _dlpack_guard: None,
+            _owned_backing: None,
+        };
+        pyc_rt::dlpack::export_nd_view_as_dlpack(&nd_view, ow_dl.0)
+    });
+
+    let dlpack_dev_fn = make_fn("__dlpack_device__", move |_, _| {
+        with_rt_mut(|rt| {
+            let d = rt.make_int(i64::from(pyc_rt::dlpack::K_DL_CPU));
+            let id = rt.make_int(0);
+            rt.alloc(PycObj::Tuple(vec![d, id]))
+        })
+    });
+
     let self_holder: Arc<Mutex<Option<PyVal>>> = Arc::new(Mutex::new(None));
     let sh_enter = Arc::clone(&self_holder);
     let enter_fn = make_fn("__enter__", move |_, _| {
@@ -2790,6 +2848,8 @@ fn make_memoryview_from_view(view: PyBufferView, owner: Option<PyVal>) -> PyVal 
                 ("tolist".to_owned(), tolist_fn),
                 ("cast".to_owned(), cast_fn),
                 ("release".to_owned(), release_fn),
+                ("__dlpack__".to_owned(), dlpack_fn),
+                ("__dlpack_device__".to_owned(), dlpack_dev_fn),
                 ("__enter__".to_owned(), enter_fn),
                 ("__exit__".to_owned(), exit_fn),
                 ("__len__".to_owned(), len_fn),
@@ -2914,12 +2974,35 @@ fn cpython_ext_import_hook(mod_name: &str) -> Option<PyVal> {
     Some(unsafe { cpy_to_pyval_owned(api, m) })
 }
 
-/// Registers the Phase 10 + Phase 36 Tier-1 C-API Bridge (`ext` importer, N-D `Py_buffer`,
-/// `memoryview`, foreign subclassing, and foreign weakrefs).
+fn consume_foreign_dlpack_capsule(cap: PyVal) -> Option<usize> {
+    let raw_addr = extract_foreign_ptr(cap)?;
+    let api = load_cpy()?;
+    let _gil = GilGuard::acquire(api);
+    let raw = raw_addr as *mut CPythonObject;
+    unsafe {
+        if (api.capsule_is_valid)(raw, c"dltensor".as_ptr()) == 0 {
+            return None;
+        }
+        let managed = (api.capsule_get_ptr)(raw, c"dltensor".as_ptr());
+        if managed.is_null() {
+            (api.err_clear)();
+            return None;
+        }
+        let _ = (api.capsule_set_name)(raw, c"used_dltensor".as_ptr());
+        if !(api.err_occurred)().is_null() {
+            (api.err_clear)();
+        }
+        Some(managed as usize)
+    }
+}
+
+/// Registers the Phase 10 + Phase 36 + Phase 39 Tier-1 C-API Bridge (`ext` importer, N-D
+/// `Py_buffer`, `memoryview`, foreign subclassing, foreign weakrefs, and DLPack zero-copy hook).
 pub fn init_capi_bridge() {
     register_ext_import_hook(cpython_ext_import_hook);
     register_buffer_hook(acquire_foreign_buffer);
     register_memoryview_hook(memoryview_ctor);
     register_foreign_subclass_hook(foreign_subclass_hook);
     register_foreign_weakref_hook(foreign_weakref_hook);
+    pyc_rt::dlpack::register_foreign_dlpack_hook(consume_foreign_dlpack_capsule);
 }

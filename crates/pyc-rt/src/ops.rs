@@ -422,10 +422,26 @@ pub fn py_len(v: PyVal) -> Option<i64> {
     let l = crate::arena::with_obj(id, |o| match o {
         PyObject::Instance(inst) => L::Inst(inst.class),
         PyObject::Class(c) => L::Inst(c.metaclass),
-        PyObject::NativeObj { attrs, .. } => match attrs.iter().find(|(k, _)| k == "__len__") {
-            Some((_, m)) => L::Custom(*m),
-            None => L::Val(None),
-        },
+        PyObject::NativeObj {
+            type_name,
+            attrs,
+            payload,
+        } => {
+            if type_name == "memoryview"
+                && let Some(v) = payload.0.downcast_ref::<crate::hooks::PyBufferView>()
+            {
+                L::Val(Some(v.shape.first().copied().unwrap_or(0) as i64))
+            } else if type_name == "NdTensor"
+                && let Some(t) = payload.0.downcast_ref::<crate::dlpack::NdTensorPayload>()
+            {
+                L::Val(Some(t.shape.first().copied().unwrap_or(0) as i64))
+            } else {
+                match attrs.iter().find(|(k, _)| k == "__len__") {
+                    Some((_, m)) => L::Custom(*m),
+                    None => L::Val(None),
+                }
+            }
+        }
         PyObject::Str(s) => L::Val(Some(s.char_len() as i64)),
         PyObject::Bytes(b) => L::Val(Some(b.len() as i64)),
         PyObject::List(xs) => L::Val(Some(xs.len() as i64)),

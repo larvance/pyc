@@ -456,6 +456,7 @@ extern const char *pyc_PyCapsule_GetName(PyObject *capsule);
 extern void *pyc_PyCapsule_GetContext(PyObject *capsule);
 extern int pyc_PyCapsule_SetContext(PyObject *capsule, void *context);
 extern int pyc_PyCapsule_SetPointer(PyObject *capsule, void *pointer);
+extern int pyc_PyCapsule_SetName(PyObject *capsule, const char *name);
 extern int pyc_PyCapsule_IsValid(PyObject *capsule, const char *name);
 extern int pyc_PyCapsule_CheckExact(PyObject *o);
 
@@ -642,6 +643,7 @@ extern void pyc_PyMem_Free(void *p);
 #define PyCapsule_GetContext      pyc_PyCapsule_GetContext
 #define PyCapsule_SetContext      pyc_PyCapsule_SetContext
 #define PyCapsule_SetPointer      pyc_PyCapsule_SetPointer
+#define PyCapsule_SetName         pyc_PyCapsule_SetName
 #define PyCapsule_IsValid         pyc_PyCapsule_IsValid
 #define PyCapsule_CheckExact      pyc_PyCapsule_CheckExact
 #define PyWeakref_NewRef          pyc_PyWeakref_NewRef

@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod cpp_extract;
 pub mod driver;
 pub mod extract;
 pub mod pyx;

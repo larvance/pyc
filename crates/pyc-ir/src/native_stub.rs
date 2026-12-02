@@ -20,6 +20,15 @@ use pyc_source::{Interner, SymbolId};
 use crate::ir::NativeTy;
 use crate::lower::collect_stmt_top_assigns;
 
+/// Describes how each native C parameter is derived from Python call arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StubArgMap {
+    /// Forward Python argument at index `idx` directly.
+    Param(usize),
+    /// Pass `len(arg[idx])` as an unboxed `i64` (used for buffer/span length parameters).
+    LenOf(usize),
+}
+
 /// A forwarding function resolved to its native signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeStub {
@@ -33,6 +42,10 @@ pub struct NativeStub {
     pub ret: NativeTy,
     /// Raw signature text (kept for the table fingerprint).
     pub signature: String,
+    /// Number of Python arguments expected by the wrapper function.
+    pub py_arity: usize,
+    /// Mapping from each native parameter to either a Python argument or `len(arg)`.
+    pub arg_map: Vec<StubArgMap>,
 }
 
 /// Native stubs of every project module, keyed by dotted module name then function/class name.
@@ -224,7 +237,7 @@ pub fn detect_native_stubs(
         };
         if interner.resolve(callee.id) != "__pyc_native__"
             || !call.keywords.is_empty()
-            || call.args.len() != f.args.args.len() + 3
+            || call.args.len() < 3
         {
             continue;
         }
@@ -238,16 +251,31 @@ pub fn detect_native_stubs(
         let Some((params, ret_ty)) = parse_native_signature(&sig) else {
             continue;
         };
-        if params.len() != f.args.args.len() {
+        let native_args = &call.args[3..];
+        if params.len() != native_args.len() {
             continue;
         }
-        let forwards = f
-            .args
-            .args
-            .iter()
-            .zip(&call.args[3..])
-            .all(|(p, a)| matches!(a, Expr::Name(n) if n.id == p.arg));
-        if !forwards {
+        let mut arg_map = Vec::with_capacity(native_args.len());
+        let mut ok = true;
+        for a in native_args {
+            if let Expr::Name(n) = a
+                && let Some(idx) = f.args.args.iter().position(|p| p.arg == n.id)
+            {
+                arg_map.push(StubArgMap::Param(idx));
+            } else if let Expr::Call(lc) = a
+                && lc.keywords.is_empty()
+                && lc.args.len() == 1
+                && matches!(&*lc.func, Expr::Name(ln) if interner.resolve(ln.id) == "len")
+                && let Expr::Name(target) = &lc.args[0]
+                && let Some(idx) = f.args.args.iter().position(|p| p.arg == target.id)
+            {
+                arg_map.push(StubArgMap::LenOf(idx));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
             continue;
         }
         found.insert(
@@ -258,6 +286,8 @@ pub fn detect_native_stubs(
                 params,
                 ret: ret_ty,
                 signature: sig,
+                py_arity: f.args.args.len(),
+                arg_map,
             },
         );
     }
@@ -403,6 +433,7 @@ pub fn detect_native_class_methods(
                     if !forwards {
                         continue;
                     }
+                    let arity = f.args.args.len();
                     methods.insert(
                         mname.to_owned(),
                         NativeStub {
@@ -411,6 +442,8 @@ pub fn detect_native_class_methods(
                             params,
                             ret: ret_ty,
                             signature: sig,
+                            py_arity: arity,
+                            arg_map: (0..arity).map(StubArgMap::Param).collect(),
                         },
                     );
                 }

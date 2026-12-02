@@ -4510,12 +4510,24 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             _ => return None,
         };
-        if stub.params.len() != call.args.len() {
+        if stub.py_arity != call.args.len() {
             return None;
         }
-        let mut arg_vals = Vec::with_capacity(call.args.len());
+        let mut py_vals = Vec::with_capacity(call.args.len());
         for a in &call.args {
-            arg_vals.push(self.lower_expr(a));
+            py_vals.push(self.lower_expr(a));
+        }
+        let mut arg_vals = Vec::with_capacity(stub.arg_map.len());
+        for &m in &stub.arg_map {
+            match m {
+                crate::native_stub::StubArgMap::Param(idx) => {
+                    arg_vals.push(*py_vals.get(idx)?);
+                }
+                crate::native_stub::StubArgMap::LenOf(idx) => {
+                    let target = *py_vals.get(idx)?;
+                    arg_vals.push(self.emit(IrType::Int64, IrOp::SeqLen(target)));
+                }
+            }
         }
         Some(self.emit_native_call(stub.lib, stub.sym, stub.params, stub.ret, arg_vals))
     }

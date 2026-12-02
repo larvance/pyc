@@ -9,6 +9,7 @@ pub mod builtins;
 pub mod codecs;
 pub mod coro;
 pub mod dict_storage;
+pub mod dlpack;
 pub mod ffi;
 pub mod fmt;
 #[deny(unsafe_code)]

@@ -135,6 +135,7 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "importlib.metadata" => Some(importlib_mod::build_importlib_metadata_module()),
         "zlib" => Some(zlib_ffi::build_zlib_module()),
         "ctypes" | "_ctypes" => Some(ctypes_ffi::build_ctypes_module(name)),
+        "pyc_dlpack" => Some(build_pyc_dlpack_module()),
         _ => None,
     }
 }
@@ -166,6 +167,33 @@ pub(crate) fn make_module(name: &str, mut attrs: Vec<(String, PyVal)>) -> PyVal 
             attrs: pyc_rt::OrderedAttrMap::from_vec(attrs),
         })
     })
+}
+
+fn build_pyc_dlpack_module() -> PyVal {
+    let from_dlpack = make_fn("from_dlpack", pyc_rt::dlpack::py_from_dlpack);
+    let tensor_fn = make_fn("tensor", pyc_rt::dlpack::py_make_tensor);
+    let to_dlpack = make_fn("to_dlpack", pyc_rt::dlpack::py_to_dlpack);
+    let fused_count = make_fn("fused_eval_count", |_, _| {
+        pyc_rt::heap::make_int(pyc_rt::buffer_ops::fused_nd_eval_count() as i64)
+    });
+    let reset_fused = make_fn("reset_fused_eval_count", |_, _| {
+        pyc_rt::buffer_ops::reset_fused_nd_eval_count();
+        PyVal::NONE
+    });
+    make_module(
+        "pyc_dlpack",
+        vec![
+            ("from_dlpack".to_owned(), from_dlpack),
+            ("tensor".to_owned(), tensor_fn),
+            ("to_dlpack".to_owned(), to_dlpack),
+            ("fused_eval_count".to_owned(), fused_count),
+            ("reset_fused_eval_count".to_owned(), reset_fused),
+            (
+                "K_DL_CPU".to_owned(),
+                pyc_rt::heap::make_int(i64::from(pyc_rt::dlpack::K_DL_CPU)),
+            ),
+        ],
+    )
 }
 
 pub(crate) fn make_native_obj(type_name: &str, attrs: Vec<(String, PyVal)>) -> PyVal {

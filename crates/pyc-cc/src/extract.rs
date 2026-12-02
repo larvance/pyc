@@ -33,17 +33,26 @@ pub enum Abi {
     CApi,
     /// HPy (`HPy fn(HPyContext *ctx, HPy self, ...)`).
     Hpy,
+    /// pybind11 C++ (`PYBIND11_MODULE(mod, m)`).
+    Pybind11,
+    /// nanobind C++ (`NB_MODULE(mod, m)`).
+    Nanobind,
 }
 
-/// One scalar parameter of an extracted kernel.
+/// One parameter of an extracted unboxed kernel (scalar, contiguous buffer pointer, or derived length).
 #[derive(Debug, Clone)]
 pub struct KernelParam {
-    /// C parameter name.
+    /// C parameter name (e.g. `x`, `__buf_a`, `__len_a`).
     pub name: String,
+    /// Python-visible parameter name (e.g. `x`, `a`).
+    pub py_name: String,
     /// C type spelling.
     pub c_type: String,
     /// Native ABI token.
     pub token: NativeToken,
+    /// When `true`, this parameter is NOT listed in the Python wrapper signature and is supplied
+    /// automatically as `len(<py_name>)` in `__pyc_native__`.
+    pub is_derived_len: bool,
 }
 
 /// A successfully extracted unboxed entry point.
@@ -55,7 +64,7 @@ pub struct UnboxedEntry {
     pub py_name: String,
     /// Exported unboxed C symbol (`__pyc_unboxed_<c_name>`).
     pub symbol: String,
-    /// Scalar parameters.
+    /// Unboxed native parameters (including any derived length parameters).
     pub params: Vec<KernelParam>,
     /// C return type spelling.
     pub ret_c_type: String,
@@ -66,7 +75,7 @@ pub struct UnboxedEntry {
 }
 
 impl UnboxedEntry {
-    /// `__pyc_native__` signature (`f64,i32->f64`).
+    /// `__pyc_native__` signature (`f64,i32->f64` or `buf_f64,i64,f64->f64`).
     pub fn signature(&self) -> String {
         let p: Vec<&str> = self.params.iter().map(|p| p.token.name()).collect();
         format!("{}->{}", p.join(","), self.ret.name())
@@ -98,7 +107,7 @@ pub struct Extraction {
     pub entries: Vec<UnboxedEntry>,
     /// Entry points left boxed-only.
     pub skipped: Vec<SkippedKernel>,
-    /// Rewritten dual-entry C source (original entry points preserved).
+    /// Rewritten dual-entry C/C++ source (original entry points preserved).
     pub dual_source: String,
     /// Clang error diagnostics (usually missing headers) that did not prevent extraction.
     pub warnings: Vec<String>,
@@ -130,6 +139,7 @@ const FROM_CALLS: &[(&str, &str)] = &[
 ];
 const GUARD_MARKERS: &[&str] = &[
     "PyArg_ParseTuple",
+    "PyObject_GetBuffer",
     "PyErr_Occurred",
     "HPyErr_Occurred",
     "nargs",
@@ -198,6 +208,9 @@ fn identifiers(code: &str) -> Vec<String> {
 
 fn touches_python(code: &str) -> Option<String> {
     identifiers(code).into_iter().find(|id| {
+        if id == "Py_ssize_t" {
+            return false;
+        }
         id.starts_with("Py")
             || id.starts_with("_Py")
             || id.starts_with("HPy")
@@ -220,6 +233,7 @@ struct VarInfo {
     name: String,
     c_type: String,
     token: Option<NativeToken>,
+    is_pointer: bool,
 }
 
 enum Item {
@@ -300,23 +314,50 @@ fn param_index(arg_text: &str) -> Option<usize> {
 
 fn var_info(v: &AstNode) -> Option<VarInfo> {
     let ty = v.ty.as_ref()?;
-    if ty.is_pointer {
-        return None;
-    }
     Some(VarInfo {
         name: v.spelling.clone(),
         c_type: ty.spelling.clone(),
-        token: scalar_token(ty.kind, ty.size),
+        token: if ty.is_pointer {
+            None
+        } else {
+            scalar_token(ty.kind, ty.size)
+        },
+        is_pointer: ty.is_pointer,
     })
 }
 
-fn parse_format(fmt: &str) -> Result<Vec<char>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmtItem {
+    Scalar(char),
+    BufferRo,
+    BufferRw,
+    Object,
+}
+
+fn parse_format(fmt: &str) -> Result<Vec<FmtItem>, String> {
     let mut out = Vec::new();
     let body = fmt.split([':', ';']).next().unwrap_or("");
-    for c in body.chars() {
-        match c {
-            '|' | '$' => {}
-            'd' | 'f' | 'i' | 'l' | 'L' | 'n' | 'p' => out.push(c),
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '|' | '$' => i += 1,
+            'd' | 'f' | 'i' | 'l' | 'L' | 'n' | 'p' => {
+                out.push(FmtItem::Scalar(chars[i]));
+                i += 1;
+            }
+            'y' | 's' if chars.get(i + 1) == Some(&'*') => {
+                out.push(FmtItem::BufferRo);
+                i += 2;
+            }
+            'w' if chars.get(i + 1) == Some(&'*') => {
+                out.push(FmtItem::BufferRw);
+                i += 2;
+            }
+            'O' => {
+                out.push(FmtItem::Object);
+                i += 1;
+            }
             other => return Err(format!("unsupported PyArg_ParseTuple format `{other}`")),
         }
     }
@@ -333,6 +374,66 @@ fn format_matches(code: char, tok: NativeToken) -> bool {
     }
 }
 
+fn infer_buf_elem_type(var_name: &str, body_text: &str) -> (&'static str, NativeToken) {
+    let needle_dot = format!("{var_name}.buf");
+    let needle_arr = format!("PyArray_DATA({var_name})");
+    for line in body_text.lines() {
+        if line.contains(&needle_dot) || line.contains(&needle_arr) {
+            if line.contains("double") {
+                return ("double", NativeToken::BufF64);
+            }
+            if line.contains("float") {
+                return ("float", NativeToken::BufF32);
+            }
+            if line.contains("int64_t") || line.contains("long long") {
+                return ("int64_t", NativeToken::BufI64);
+            }
+            if line.contains("int32_t") || line.contains("int *") || line.contains("int*)") {
+                return ("int32_t", NativeToken::BufI32);
+            }
+            if line.contains("uint8_t") || line.contains("unsigned char") {
+                return ("unsigned char", NativeToken::BufU8);
+            }
+        }
+    }
+    if body_text.contains("sizeof(double)") {
+        ("double", NativeToken::BufF64)
+    } else if body_text.contains("sizeof(float)") {
+        ("float", NativeToken::BufF32)
+    } else if body_text.contains("sizeof(int64_t)") || body_text.contains("sizeof(long long)") {
+        ("int64_t", NativeToken::BufI64)
+    } else if body_text.contains("sizeof(int32_t)") || body_text.contains("sizeof(int)") {
+        ("int32_t", NativeToken::BufI32)
+    } else {
+        ("unsigned char", NativeToken::BufU8)
+    }
+}
+
+fn rewrite_pyarray_macros(text: &str, arr_name: &str) -> String {
+    let mut s = text.replace(
+        &format!("PyArray_DATA({arr_name})"),
+        &format!("((void *)__buf_{arr_name})"),
+    );
+    s = s.replace(
+        &format!("PyArray_SIZE({arr_name})"),
+        &format!("((Py_ssize_t)__len_{arr_name})"),
+    );
+    s = s.replace(
+        &format!("PyArray_DIM({arr_name}, 0)"),
+        &format!("((Py_ssize_t)__len_{arr_name})"),
+    );
+    s = s.replace(
+        &format!("PyArray_DIM({arr_name},0)"),
+        &format!("((Py_ssize_t)__len_{arr_name})"),
+    );
+    s
+}
+
+fn is_py_buffer_type(ty: &str) -> bool {
+    let t = ty.trim();
+    t == "Py_buffer" || t == "struct bufferinfo" || t == "Py_buffer *"
+}
+
 fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
     let Some(body) = f.children.iter().find(|c| c.kind == "CompoundStmt") else {
         return Err("no function body".into());
@@ -340,10 +441,14 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
     let as_table = match abi {
         Abi::CApi => CAPI_AS,
         Abi::Hpy => HPY_AS,
+        Abi::Pybind11 | Abi::Nanobind => return Err("C++ module handled separately".into()),
     };
     let mut items: Vec<Item> = Vec::new();
     let mut marshalled: BTreeMap<usize, KernelParam> = BTreeMap::new();
     let mut plain_vars: Vec<VarInfo> = Vec::new();
+    let mut buffer_vars: Vec<String> = Vec::new();
+    let mut pyobj_vars: Vec<String> = Vec::new();
+    let mut obj_to_buf: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let mut parse_fmt: Option<String> = None;
     let mut parse_targets: Vec<String> = Vec::new();
     let mut ret: Option<(String, NativeToken, String)> = None;
@@ -351,6 +456,20 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
 
     for (i, st) in body.children.iter().enumerate() {
         let last = i + 1 == count;
+        let raw_st = slice(src, st).trim();
+
+        // Strip `PyBuffer_Release(&v);` and `Py_INCREF(Py_None);` marshaling cleanup.
+        if raw_st.starts_with("PyBuffer_Release(")
+            || raw_st.starts_with("pyc_PyBuffer_Release(")
+            || (raw_st.contains("Py_INCREF") && raw_st.contains("Py_None"))
+        {
+            continue;
+        }
+        if last && (raw_st.contains("Py_RETURN_NONE") || raw_st == "return Py_None;") {
+            ret = Some(("void".to_owned(), NativeToken::Void, String::new()));
+            continue;
+        }
+
         match st.kind.as_str() {
             "DeclStmt" => {
                 let vars: Vec<&AstNode> =
@@ -359,9 +478,16 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                 let mut names = Vec::new();
                 for v in &vars {
                     let info = var_info(v)
-                        .ok_or_else(|| format!("declaration `{}` is not a scalar", v.spelling))?;
+                        .ok_or_else(|| format!("declaration `{}` has unknown type", v.spelling))?;
                     names.push(info.name.clone());
-                    if let Some(call) = find_call(v, as_table) {
+                    if is_py_buffer_type(&info.c_type) {
+                        buffer_vars.push(info.name.clone());
+                    } else if info.c_type == "PyObject *" {
+                        pyobj_vars.push(info.name.clone());
+                    } else if let Some(call) = find_call(v, as_table) {
+                        if info.is_pointer {
+                            return Err(format!("declaration `{}` is not a scalar", info.name));
+                        }
                         let tok = info
                             .token
                             .ok_or_else(|| format!("unsupported type `{}`", info.c_type))?;
@@ -378,8 +504,10 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                             idx,
                             KernelParam {
                                 name: info.name.clone(),
+                                py_name: info.name.clone(),
                                 c_type: info.c_type.clone(),
                                 token: tok,
+                                is_derived_len: false,
                             },
                         );
                         marshal_count += 1;
@@ -422,29 +550,50 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                             }
                             parse_targets.push(name.to_owned());
                         }
+                    } else if cond.contains("PyObject_GetBuffer") {
+                        let call = find_call(st, &[("PyObject_GetBuffer", "")])
+                            .ok_or("malformed PyObject_GetBuffer guard")?;
+                        let call_arguments = call_args(src, call);
+                        if call_arguments.len() >= 2 {
+                            let obj_name = call_arguments[0].trim().to_owned();
+                            let buf_name = call_arguments[1]
+                                .trim()
+                                .trim_start_matches('&')
+                                .trim()
+                                .to_owned();
+                            let writable = call_arguments
+                                .get(2)
+                                .is_some_and(|flags| flags.contains("WRITABLE"));
+                            obj_to_buf.insert(obj_name, (buf_name, writable));
+                        }
                     }
                 } else {
                     items.push(Item::Stmt(statement_text(src, st)));
                 }
             }
             "ReturnStmt" if last => {
-                let call = find_call(st, FROM_CALLS)
-                    .ok_or("final return does not box a scalar with a supported *_From* call")?;
-                let c_type = FROM_CALLS
-                    .iter()
-                    .find(|(k, _)| *k == normalized(&call.spelling))
-                    .map(|(_, t)| (*t).to_owned())
-                    .ok_or("unsupported boxing call")?;
-                let call_arguments = call_args(src, call);
-                let arg_slot = usize::from(abi == Abi::Hpy);
-                let arg = call_arguments
-                    .get(arg_slot)
-                    .ok_or("missing boxed expression")?;
-                let tok = match c_type.as_str() {
-                    "double" => NativeToken::F64,
-                    _ => NativeToken::I64,
-                };
-                ret = Some((c_type, tok, arg.trim().to_owned()));
+                if raw_st.contains("Py_None") {
+                    ret = Some(("void".to_owned(), NativeToken::Void, String::new()));
+                } else {
+                    let call = find_call(st, FROM_CALLS).ok_or(
+                        "final return does not box a scalar with a supported *_From* call",
+                    )?;
+                    let c_type = FROM_CALLS
+                        .iter()
+                        .find(|(k, _)| *k == normalized(&call.spelling))
+                        .map(|(_, t)| (*t).to_owned())
+                        .ok_or("unsupported boxing call")?;
+                    let call_arguments = call_args(src, call);
+                    let arg_slot = usize::from(abi == Abi::Hpy);
+                    let arg = call_arguments
+                        .get(arg_slot)
+                        .ok_or("missing boxed expression")?;
+                    let tok = match c_type.as_str() {
+                        "double" => NativeToken::F64,
+                        _ => NativeToken::I64,
+                    };
+                    ret = Some((c_type, tok, arg.trim().to_owned()));
+                }
             }
             "ReturnStmt" => return Err("early return inside the entry point".into()),
             "NullStmt" => {}
@@ -453,7 +602,23 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
     }
 
     let (ret_type, ret_token, ret_expr) =
-        ret.ok_or("entry point does not end in a scalar boxing return")?;
+        ret.ok_or("entry point does not end in a scalar boxing return or Py_RETURN_NONE")?;
+
+    // Collect raw kernel text to infer buffer element types accurately.
+    let mut raw_body = String::new();
+    for item in &items {
+        match item {
+            Item::Decl { text, .. } | Item::Stmt(text) => {
+                raw_body.push_str(text);
+                raw_body.push('\n');
+            }
+        }
+    }
+    raw_body.push_str(&ret_expr);
+
+    let mut stripped_decl_names: Vec<String> = Vec::new();
+    let mut synth_buf_locals: Vec<(String, &'static str)> = Vec::new();
+    let mut numpy_arr_vars: Vec<String> = Vec::new();
 
     let params: Vec<KernelParam> = if let Some(fmt) = &parse_fmt {
         if !marshalled.is_empty() {
@@ -464,25 +629,110 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
             return Err("format arity does not match output arguments".into());
         }
         let mut out = Vec::new();
-        for (code, name) in codes.iter().zip(&parse_targets) {
-            let info = plain_vars
-                .iter()
-                .find(|v| &v.name == name)
-                .ok_or_else(|| format!("output `{name}` has no scalar declaration"))?;
-            let tok = info
-                .token
-                .ok_or_else(|| format!("unsupported type `{}`", info.c_type))?;
-            if !format_matches(*code, tok) {
-                return Err(format!(
-                    "format `{code}` does not match declared type `{}`",
-                    info.c_type
-                ));
+        for (item, name) in codes.iter().zip(&parse_targets) {
+            match *item {
+                FmtItem::Scalar(code) => {
+                    let info = plain_vars
+                        .iter()
+                        .find(|v| &v.name == name && !v.is_pointer)
+                        .ok_or_else(|| format!("output `{name}` has no scalar declaration"))?;
+                    let tok = info
+                        .token
+                        .ok_or_else(|| format!("unsupported type `{}`", info.c_type))?;
+                    if !format_matches(code, tok) {
+                        return Err(format!(
+                            "format `{code}` does not match declared type `{}`",
+                            info.c_type
+                        ));
+                    }
+                    stripped_decl_names.push(info.name.clone());
+                    out.push(KernelParam {
+                        name: info.name.clone(),
+                        py_name: info.name.clone(),
+                        c_type: info.c_type.clone(),
+                        token: tok,
+                        is_derived_len: false,
+                    });
+                }
+                FmtItem::BufferRo | FmtItem::BufferRw => {
+                    if !buffer_vars.contains(name) {
+                        return Err(format!("buffer output `{name}` is not a Py_buffer"));
+                    }
+                    let (elem_c, buf_tok) = infer_buf_elem_type(name, &raw_body);
+                    let const_kw = if *item == FmtItem::BufferRo {
+                        "const "
+                    } else {
+                        ""
+                    };
+                    stripped_decl_names.push(name.clone());
+                    synth_buf_locals.push((name.clone(), elem_c));
+                    out.push(KernelParam {
+                        name: format!("__buf_{name}"),
+                        py_name: name.clone(),
+                        c_type: format!("{const_kw}{elem_c} *"),
+                        token: buf_tok,
+                        is_derived_len: false,
+                    });
+                    out.push(KernelParam {
+                        name: format!("__len_{name}"),
+                        py_name: name.clone(),
+                        c_type: "long long".to_owned(),
+                        token: NativeToken::I64,
+                        is_derived_len: true,
+                    });
+                }
+                FmtItem::Object => {
+                    if !pyobj_vars.contains(name) {
+                        return Err(format!("object output `{name}` is not a PyObject *"));
+                    }
+                    if let Some((buf_var, writable)) = obj_to_buf.get(name) {
+                        if !buffer_vars.contains(buf_var) {
+                            return Err(format!("buffer `{buf_var}` has no Py_buffer declaration"));
+                        }
+                        let (elem_c, buf_tok) = infer_buf_elem_type(buf_var, &raw_body);
+                        let const_kw = if *writable { "" } else { "const " };
+                        stripped_decl_names.push(name.clone());
+                        stripped_decl_names.push(buf_var.clone());
+                        synth_buf_locals.push((buf_var.clone(), elem_c));
+                        out.push(KernelParam {
+                            name: format!("__buf_{buf_var}"),
+                            py_name: name.clone(),
+                            c_type: format!("{const_kw}{elem_c} *"),
+                            token: buf_tok,
+                            is_derived_len: false,
+                        });
+                        out.push(KernelParam {
+                            name: format!("__len_{buf_var}"),
+                            py_name: name.clone(),
+                            c_type: "long long".to_owned(),
+                            token: NativeToken::I64,
+                            is_derived_len: true,
+                        });
+                    } else if raw_body.contains(&format!("PyArray_DATA({name})")) {
+                        let (elem_c, buf_tok) = infer_buf_elem_type(name, &raw_body);
+                        stripped_decl_names.push(name.clone());
+                        numpy_arr_vars.push(name.clone());
+                        out.push(KernelParam {
+                            name: format!("__buf_{name}"),
+                            py_name: name.clone(),
+                            c_type: format!("{elem_c} *"),
+                            token: buf_tok,
+                            is_derived_len: false,
+                        });
+                        out.push(KernelParam {
+                            name: format!("__len_{name}"),
+                            py_name: name.clone(),
+                            c_type: "long long".to_owned(),
+                            token: NativeToken::I64,
+                            is_derived_len: true,
+                        });
+                    } else {
+                        return Err(format!(
+                            "object argument `{name}` is not unpacked into a Py_buffer or PyArray"
+                        ));
+                    }
+                }
             }
-            out.push(KernelParam {
-                name: info.name.clone(),
-                c_type: info.c_type.clone(),
-                token: tok,
-            });
         }
         out
     } else {
@@ -491,17 +741,35 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                 return Err("non-contiguous argument indexes".into());
             }
         }
-        marshalled.into_values().collect()
+        let collected: Vec<KernelParam> = marshalled.into_values().collect();
+        for p in &collected {
+            stripped_decl_names.push(p.name.clone());
+        }
+        collected
     };
 
-    let param_names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
     let mut body_text = String::new();
+    for (buf_var, elem_c) in &synth_buf_locals {
+        let _ = writeln!(
+            body_text,
+            "    struct {{ void *buf; Py_ssize_t len; Py_ssize_t itemsize; }} {buf_var} = {{ (void *)__buf_{buf_var}, (Py_ssize_t)(__len_{buf_var} * (long long)sizeof({elem_c})), (Py_ssize_t)sizeof({elem_c}) }};"
+        );
+    }
+
+    let rewrite_all = |s: &str| -> String {
+        let mut cur = s.to_owned();
+        for arr in &numpy_arr_vars {
+            cur = rewrite_pyarray_macros(&cur, arr);
+        }
+        cur
+    };
+
     for item in &items {
         match item {
             Item::Decl { names, text } => {
                 let hits = names
                     .iter()
-                    .filter(|n| param_names.contains(&n.as_str()))
+                    .filter(|n| stripped_decl_names.contains(n))
                     .count();
                 if hits == names.len() {
                     continue;
@@ -509,22 +777,27 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
                 if hits > 0 {
                     return Err("declaration mixes parameters and locals".into());
                 }
-                if let Some(bad) = touches_python(text) {
+                let rewritten = rewrite_all(text);
+                if let Some(bad) = touches_python(&rewritten) {
                     return Err(format!("kernel declaration touches `{bad}`"));
                 }
-                let _ = writeln!(body_text, "    {text}");
+                let _ = writeln!(body_text, "    {rewritten}");
             }
             Item::Stmt(text) => {
-                if let Some(bad) = touches_python(text) {
+                let rewritten = rewrite_all(text);
+                if let Some(bad) = touches_python(&rewritten) {
                     return Err(format!(
                         "kernel touches Python state (`{bad}`): raises or reads objects"
                     ));
                 }
-                let _ = writeln!(body_text, "    {text}");
+                let _ = writeln!(body_text, "    {rewritten}");
             }
         }
     }
-    if let Some(bad) = touches_python(&ret_expr) {
+    let final_ret_expr = rewrite_all(&ret_expr);
+    if !final_ret_expr.is_empty()
+        && let Some(bad) = touches_python(&final_ret_expr)
+    {
         return Err(format!("returned expression touches `{bad}`"));
     }
     Ok(Kernel {
@@ -532,7 +805,7 @@ fn classify(f: &AstNode, src: &str, abi: Abi) -> Result<Kernel, String> {
         body: body_text,
         ret_type,
         ret_token,
-        ret_expr,
+        ret_expr: final_ret_expr,
     })
 }
 
@@ -590,10 +863,15 @@ fn python_name(src: &str, c_name: &str) -> String {
     c_name.to_owned()
 }
 
-/// Splits every scalar-kernel extension entry point of `source` into boxed and unboxed entries.
+/// Splits every scalar- or buffer-kernel extension entry point of `source` into boxed and unboxed
+/// entries (supports CPython C-API, HPy, `pybind11`, and `nanobind`).
 pub fn extract_kernels(source: &Path, opts: &ExtractOptions) -> Result<Extraction, String> {
     let text =
         fs::read_to_string(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    if let Some((abi, _)) = crate::cpp_extract::detect_cpp_module(&text) {
+        return crate::cpp_extract::extract_cpp_bindings(&text, abi);
+    }
+
     let mut args: Vec<String> = vec!["-x".into(), "c".into()];
     for dir in &opts.include_dirs {
         args.push(format!("-I{}", dir.display()));
@@ -630,11 +908,19 @@ pub fn extract_kernels(source: &Path, opts: &ExtractOptions) -> Result<Extractio
                 } else {
                     plist.join(", ")
                 };
-                let _ = writeln!(
-                    appended,
-                    "\n__attribute__((visibility(\"default\")))\n{} {symbol}({plist}) {{\n{}    return ({});\n}}",
-                    k.ret_type, k.body, k.ret_expr
-                );
+                if k.ret_token == NativeToken::Void {
+                    let _ = writeln!(
+                        appended,
+                        "\n__attribute__((visibility(\"default\")))\nvoid {symbol}({plist}) {{\n{}}}",
+                        k.body
+                    );
+                } else {
+                    let _ = writeln!(
+                        appended,
+                        "\n__attribute__((visibility(\"default\")))\n{} {symbol}({plist}) {{\n{}    return ({});\n}}",
+                        k.ret_type, k.body, k.ret_expr
+                    );
+                }
                 entries.push(UnboxedEntry {
                     c_name: f.spelling.clone(),
                     py_name: python_name(&text, &f.spelling),
@@ -686,17 +972,26 @@ pub fn render_fast_stub(module: &str, so_path: &str, entries: &[UnboxedEntry]) -
     );
     let _ = writeln!(out);
     for e in entries {
-        let names: Vec<&str> = e.params.iter().map(|p| p.name.as_str()).collect();
-        let _ = writeln!(out, "def {}({}):", e.py_name, names.join(", "));
+        let py_names: Vec<&str> = e
+            .params
+            .iter()
+            .filter(|p| !p.is_derived_len)
+            .map(|p| p.py_name.as_str())
+            .collect();
+        let _ = writeln!(out, "def {}({}):", e.py_name, py_names.join(", "));
         let mut call = format!(
             "__pyc_native__({}, {}, {}",
             lit(so_path),
             lit(&e.symbol),
             lit(&e.signature())
         );
-        for n in &names {
+        for p in &e.params {
             call.push_str(", ");
-            call.push_str(n);
+            if p.is_derived_len {
+                let _ = write!(call, "len({})", p.py_name);
+            } else {
+                call.push_str(&p.py_name);
+            }
         }
         call.push(')');
         let _ = writeln!(out, "    return {call}\n");
