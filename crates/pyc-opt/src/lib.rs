@@ -4,6 +4,7 @@
 pub mod array_fusion;
 pub mod checked_i64;
 pub mod escape_opt;
+pub mod global_privatize;
 pub mod inline;
 pub mod intrinsics_opt;
 pub mod loop_opt;
@@ -69,6 +70,7 @@ pub fn optimize_module_with_pgo(
     if instrument_path.is_none() {
         math_opt::lower_math_intrinsics(module);
         intrinsics_opt::lower_intrinsics_module(module);
+        global_privatize::privatize_module_globals(module);
     }
     unbox::unbox_module(module);
     passes::optimize_all_functions(module);

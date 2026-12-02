@@ -338,6 +338,14 @@ fn unbox_function(func: &mut IrFunction, info: &FnTypeInfo, fast_i64: bool) {
         }
     }
 
+    if !allow_raw_i64 {
+        crate::global_privatize::prove_bounded_additive_accumulators(
+            func,
+            &mut safe_i64_locals,
+            &mut loc_counter_inc_vals,
+        );
+    }
+
     // 1. Promote monomorphic un-captured `LocalDecl` slots from `Dyn` to native scalar `IrType`.
     let mut promoted_locals: FxHashMap<u32, IrType> = FxHashMap::default();
     for (idx, decl) in func.locals.iter_mut().enumerate() {
