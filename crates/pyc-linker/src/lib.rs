@@ -19,7 +19,9 @@ use pyc_codegen::{
     emit_llvm_stage, find_runtime_static_archive, find_runtime_staticlib, frontend_to_ir,
     link_objects, link_objects_with_options,
 };
-use pyc_ir::{IrModule, NativeStubTable, detect_native_stubs, dump_module};
+use pyc_ir::{
+    IrModule, NativeStubTable, detect_native_class_methods, detect_native_stubs, dump_module,
+};
 use pyc_parser::{ParseOptions, parse_bytes};
 use pyc_sema::analyze;
 use pyc_source::Interner;
@@ -543,14 +545,21 @@ pub fn lower_project_ir(
             return Ok(None);
         }
         let sema = analyze(&parsed.module, &parsed.interner);
+        let funcs = detect_native_stubs(&parsed.module, &parsed.interner, &sema);
+        let (cls_methods, cls_aliases) =
+            detect_native_class_methods(&parsed.module, &parsed.interner, &sema);
         Ok(Some((
             dm.module_name.clone(),
-            detect_native_stubs(&parsed.module, &parsed.interner, &sema),
+            funcs,
+            cls_methods,
+            cls_aliases,
         )))
     })?;
     let mut stub_table = NativeStubTable::default();
-    for entry in stub_entries.into_iter().flatten() {
-        stub_table.insert_module(&entry.0, entry.1);
+    for (mod_name, funcs, cls_methods, cls_aliases) in stub_entries.into_iter().flatten() {
+        stub_table.insert_module(&mod_name, funcs);
+        stub_table.insert_class_methods(&mod_name, cls_methods);
+        stub_table.insert_class_aliases(&mod_name, cls_aliases);
     }
 
     let eff_opt_level = options
@@ -738,14 +747,21 @@ pub fn build_project_executable(
             return Ok(None);
         }
         let sema = analyze(&parsed.module, &parsed.interner);
+        let funcs = detect_native_stubs(&parsed.module, &parsed.interner, &sema);
+        let (cls_methods, cls_aliases) =
+            detect_native_class_methods(&parsed.module, &parsed.interner, &sema);
         Ok(Some((
             dm.module_name.clone(),
-            detect_native_stubs(&parsed.module, &parsed.interner, &sema),
+            funcs,
+            cls_methods,
+            cls_aliases,
         )))
     })?;
     let mut stub_table = NativeStubTable::default();
-    for entry in stub_entries.into_iter().flatten() {
-        stub_table.insert_module(&entry.0, entry.1);
+    for (mod_name, funcs, cls_methods, cls_aliases) in stub_entries.into_iter().flatten() {
+        stub_table.insert_module(&mod_name, funcs);
+        stub_table.insert_class_methods(&mod_name, cls_methods);
+        stub_table.insert_class_aliases(&mod_name, cls_aliases);
     }
     let stub_fingerprint = stub_table.fingerprint();
     let eff_opt_level = options

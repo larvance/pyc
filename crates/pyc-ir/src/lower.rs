@@ -180,6 +180,10 @@ struct ModuleLowerer<'a> {
     stub_module_aliases: FxHashMap<SymbolId, String>,
     /// Module-level `from m import f [as g]` bindings: local name -> (module, function).
     stub_from_imports: FxHashMap<SymbolId, (String, String)>,
+    /// Module-level `from m import Cls [as C]` bindings: local name -> (module, class).
+    stub_from_classes: FxHashMap<SymbolId, (String, String)>,
+    /// Single-assigned module-level native class instances: global name -> (module, class).
+    stub_global_instances: FxHashMap<SymbolId, (String, String)>,
 }
 
 impl<'a> ModuleLowerer<'a> {
@@ -225,6 +229,8 @@ impl<'a> ModuleLowerer<'a> {
             stubs: Arc::new(NativeStubTable::default()),
             stub_module_aliases: FxHashMap::default(),
             stub_from_imports: FxHashMap::default(),
+            stub_from_classes: FxHashMap::default(),
+            stub_global_instances: FxHashMap::default(),
         }
     }
 
@@ -350,19 +356,83 @@ impl<'a> ModuleLowerer<'a> {
                         continue;
                     };
                     for al in &imp.names {
-                        let func = self.interner.resolve(al.name).to_owned();
-                        if func == "*" {
+                        let name = self.interner.resolve(al.name).to_owned();
+                        if name == "*" {
                             continue;
                         }
                         let binding = al.asname.unwrap_or(al.name);
-                        if bound_once(binding) && self.stubs.get(&module, &func).is_some() {
+                        if !bound_once(binding) {
+                            continue;
+                        }
+                        if self.stubs.get(&module, &name).is_some() {
                             self.stub_from_imports
-                                .insert(binding, (module.clone(), func));
+                                .insert(binding, (module.clone(), name.clone()));
+                        }
+                        if self.stubs.has_class(&module, &name) {
+                            self.stub_from_classes
+                                .insert(binding, (module.clone(), name));
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        // Second pass: detect single-assigned module-level native class instances (`b = g.Box(...)`).
+        for stmt in body {
+            let (target_sym, rhs) = match stmt {
+                Stmt::Assign(a) if a.targets.len() == 1 => {
+                    if let Expr::Name(n) = &a.targets[0] {
+                        (n.id, &*a.value)
+                    } else {
+                        continue;
+                    }
+                }
+                Stmt::AnnAssign(a) if a.simple => {
+                    if let (Expr::Name(n), Some(v)) = (&*a.target, a.value.as_deref()) {
+                        (n.id, v)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            if bound_once(target_sym)
+                && let Expr::Call(call) = rhs
+                && let Some(cls) = self.resolve_native_class_expr(&call.func)
+            {
+                self.stub_global_instances.insert(target_sym, cls);
+            }
+        }
+    }
+
+    /// Resolves a class expression (`g.Box`, `g.geom.Box`, or `from g import Box`) to `(module, class)`.
+    fn resolve_native_class_expr(&self, expr: &Expr) -> Option<(String, String)> {
+        match expr {
+            Expr::Name(n) => self.stub_from_classes.get(&n.id).cloned(),
+            Expr::Attribute(attr) => {
+                let attr_name = self.interner.resolve(attr.attr);
+                match &*attr.value {
+                    Expr::Name(m) => {
+                        let module = self.stub_module_aliases.get(&m.id)?;
+                        if self.stubs.has_class(module, attr_name) {
+                            Some((module.clone(), attr_name.to_owned()))
+                        } else {
+                            None
+                        }
+                    }
+                    Expr::Attribute(inner) => {
+                        let Expr::Name(m) = &*inner.value else {
+                            return None;
+                        };
+                        let module = self.stub_module_aliases.get(&m.id)?;
+                        let ns_name = self.interner.resolve(inner.attr);
+                        let target = self.stubs.resolve_ns_class(module, ns_name, attr_name)?;
+                        Some((module.clone(), target.to_owned()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -896,6 +966,187 @@ fn collect_target_names(expr: &Expr, counts: &mut FxHashMap<SymbolId, u32>) {
     }
 }
 
+/// Conservatively records any local symbol whose `._ptr` might change (via `.close()`,
+/// `._ptr = ...`, `del x`, or escaping as a call/container argument).
+fn scan_stmt_ptr_mutations(stmt: &Stmt, interner: &Interner, out: &mut FxHashSet<SymbolId>) {
+    match stmt {
+        Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::TypeAlias(_) => {}
+        Stmt::Delete(d) => {
+            for t in &d.targets {
+                if let Expr::Name(n) = t {
+                    out.insert(n.id);
+                } else if let Expr::Attribute(a) = t
+                    && let Expr::Name(n) = &*a.value
+                {
+                    out.insert(n.id);
+                }
+            }
+        }
+        Stmt::Assign(a) => {
+            for t in &a.targets {
+                if let Expr::Attribute(at) = t
+                    && let Expr::Name(n) = &*at.value
+                    && interner.resolve(at.attr) == "_ptr"
+                {
+                    out.insert(n.id);
+                }
+            }
+            scan_expr_ptr_mutations(&a.value, interner, out);
+        }
+        Stmt::AnnAssign(a) => {
+            if let Expr::Attribute(at) = &*a.target
+                && let Expr::Name(n) = &*at.value
+                && interner.resolve(at.attr) == "_ptr"
+            {
+                out.insert(n.id);
+            }
+            if let Some(v) = &a.value {
+                scan_expr_ptr_mutations(v, interner, out);
+            }
+        }
+        Stmt::AugAssign(a) => scan_expr_ptr_mutations(&a.value, interner, out),
+        Stmt::Return(r) => {
+            if let Some(v) = &r.value {
+                scan_expr_ptr_mutations(v, interner, out);
+            }
+        }
+        Stmt::Expr(e) => scan_expr_ptr_mutations(&e.value, interner, out),
+        Stmt::If(i) => {
+            scan_expr_ptr_mutations(&i.test, interner, out);
+            for s in &i.body {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+            for s in &i.orelse {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+        }
+        Stmt::While(w) => {
+            scan_expr_ptr_mutations(&w.test, interner, out);
+            for s in &w.body {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+            for s in &w.orelse {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+        }
+        Stmt::For(f) => {
+            scan_expr_ptr_mutations(&f.iter, interner, out);
+            for s in &f.body {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+            for s in &f.orelse {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+        }
+        Stmt::With(w) => {
+            for it in &w.items {
+                if let Expr::Name(n) = &it.context_expr {
+                    out.insert(n.id);
+                }
+                scan_expr_ptr_mutations(&it.context_expr, interner, out);
+            }
+            for s in &w.body {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+        }
+        Stmt::Try(t) => {
+            for s in &t.body {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+            for h in &t.handlers {
+                for s in &h.body {
+                    scan_stmt_ptr_mutations(s, interner, out);
+                }
+            }
+            for s in &t.orelse {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+            for s in &t.finalbody {
+                scan_stmt_ptr_mutations(s, interner, out);
+            }
+        }
+        Stmt::Match(m) => {
+            scan_expr_ptr_mutations(&m.subject, interner, out);
+            for c in &m.cases {
+                for s in &c.body {
+                    scan_stmt_ptr_mutations(s, interner, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_expr_ptr_mutations(expr: &Expr, interner: &Interner, out: &mut FxHashSet<SymbolId>) {
+    match expr {
+        Expr::Call(c) => {
+            if let Expr::Attribute(at) = &*c.func
+                && let Expr::Name(n) = &*at.value
+                && matches!(interner.resolve(at.attr), "close" | "__exit__" | "__del__")
+            {
+                out.insert(n.id);
+            }
+            scan_expr_ptr_mutations(&c.func, interner, out);
+            for a in &c.args {
+                if let Expr::Name(n) = a {
+                    out.insert(n.id);
+                }
+                scan_expr_ptr_mutations(a, interner, out);
+            }
+            for k in &c.keywords {
+                if let Expr::Name(n) = &k.value {
+                    out.insert(n.id);
+                }
+                scan_expr_ptr_mutations(&k.value, interner, out);
+            }
+        }
+        Expr::BinOp(b) => {
+            scan_expr_ptr_mutations(&b.left, interner, out);
+            scan_expr_ptr_mutations(&b.right, interner, out);
+        }
+        Expr::UnaryOp(u) => scan_expr_ptr_mutations(&u.operand, interner, out),
+        Expr::BoolOp(b) => {
+            for v in &b.values {
+                scan_expr_ptr_mutations(v, interner, out);
+            }
+        }
+        Expr::Compare(c) => {
+            scan_expr_ptr_mutations(&c.left, interner, out);
+            for v in &c.comparators {
+                scan_expr_ptr_mutations(v, interner, out);
+            }
+        }
+        Expr::IfExp(i) => {
+            scan_expr_ptr_mutations(&i.test, interner, out);
+            scan_expr_ptr_mutations(&i.body, interner, out);
+            scan_expr_ptr_mutations(&i.orelse, interner, out);
+        }
+        Expr::Attribute(a) => scan_expr_ptr_mutations(&a.value, interner, out),
+        Expr::Subscript(s) => {
+            scan_expr_ptr_mutations(&s.value, interner, out);
+            scan_expr_ptr_mutations(&s.slice, interner, out);
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                scan_expr_ptr_mutations(e, interner, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                scan_expr_ptr_mutations(e, interner, out);
+            }
+        }
+        Expr::JoinedStr(j) => {
+            for e in &j.values {
+                scan_expr_ptr_mutations(e, interner, out);
+            }
+        }
+        Expr::FormattedValue(f) => scan_expr_ptr_mutations(&f.value, interner, out),
+        Expr::NamedExpr(n) => scan_expr_ptr_mutations(&n.value, interner, out),
+        _ => {}
+    }
+}
+
 fn stmt_slice_contains_yield(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_contains_yield)
 }
@@ -1026,6 +1277,14 @@ struct FnBuilder<'m, 'a> {
     temp_counter: u32,
     last_line: u32,
     inline_loop_vars: FxHashMap<SymbolId, LocalId>,
+    /// Local symbols assigned at most once in this function body (eligible for native class tracking).
+    single_assign_locals: FxHashSet<SymbolId>,
+    /// Local symbols whose `._ptr` may be mutated (via `.close()`, `._ptr = ...`, `del`, or escaping call arg).
+    ptr_mutated_locals: FxHashSet<SymbolId>,
+    /// Known native C++ class instances held in single-assigned locals (`sym -> (module, class)`).
+    stub_local_instances: FxHashMap<SymbolId, (String, String)>,
+    /// Unboxed `i64` `_ptr` register caches for non-mutated local native instances.
+    stub_local_ptr_cache: FxHashMap<SymbolId, LocalId>,
 }
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
@@ -1083,6 +1342,109 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             temp_counter: 0,
             last_line: 0,
             inline_loop_vars: FxHashMap::default(),
+            single_assign_locals: FxHashSet::default(),
+            ptr_mutated_locals: FxHashSet::default(),
+            stub_local_instances: FxHashMap::default(),
+            stub_local_ptr_cache: FxHashMap::default(),
+        }
+    }
+
+    /// Prescans a function's parameters and body to identify single-assigned native C++ class
+    /// locals and conservatively determine which locals never mutate `._ptr` or escape.
+    fn prescan_native_locals(&mut self, args: Option<&'a pyc_ast::Arguments>, body: &'a [Stmt]) {
+        if self.mod_lowerer.stubs.is_empty() {
+            return;
+        }
+        let mut counts: FxHashMap<SymbolId, u32> = FxHashMap::default();
+        if let Some(a) = args {
+            for p in a
+                .posonlyargs
+                .iter()
+                .chain(a.args.iter())
+                .chain(a.kwonlyargs.iter())
+            {
+                *counts.entry(p.arg).or_insert(0) += 1;
+            }
+        }
+        for stmt in body {
+            collect_stmt_top_assigns(stmt, &mut counts);
+        }
+        for (sym, cnt) in counts {
+            if cnt == 1 {
+                self.single_assign_locals.insert(sym);
+            }
+        }
+        // Conservatively mark any local that has `.close()`, `._ptr = ...`, `del x`, or is
+        // passed as an argument (potential alias/escape) as `ptr_mutated_locals`.
+        let mut mutated = FxHashSet::default();
+        for stmt in body {
+            scan_stmt_ptr_mutations(stmt, self.mod_lowerer.interner, &mut mutated);
+        }
+        self.ptr_mutated_locals = mutated;
+
+        // Also seed annotated parameters (`def run(b: g.Box)`).
+        if let Some(a) = args {
+            for p in a
+                .posonlyargs
+                .iter()
+                .chain(a.args.iter())
+                .chain(a.kwonlyargs.iter())
+            {
+                if self.single_assign_locals.contains(&p.arg)
+                    && let Some(ann) = p.annotation.as_deref()
+                    && let Some(cls) = self.mod_lowerer.resolve_native_class_expr(ann)
+                {
+                    self.stub_local_instances.insert(p.arg, cls);
+                    if !self.ptr_mutated_locals.contains(&p.arg)
+                        && let Some(&(loc, false)) = self.sym_locals.get(&p.arg)
+                    {
+                        let obj_v = self.emit(IrType::Dyn, IrOp::LoadLocal(loc));
+                        self.cache_native_local_ptr(p.arg, obj_v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cache_native_local_ptr(&mut self, sym: SymbolId, obj_val: ValueId) {
+        let ptr_box = self.emit(IrType::Dyn, IrOp::GetAttr(obj_val, "_ptr".to_owned()));
+        self.check_exc();
+        let ptr_i64 = self.emit(IrType::Int64, IrOp::UnboxInt(ptr_box));
+        self.check_exc();
+        let idx = self.temp_counter;
+        self.temp_counter += 1;
+        let ptr_loc =
+            self.func
+                .new_local(format!("__nptr_{idx}"), IrType::Int64, None, false, false);
+        self.emit(IrType::Dyn, IrOp::StoreLocal(ptr_loc, ptr_i64));
+        self.stub_local_ptr_cache.insert(sym, ptr_loc);
+    }
+
+    fn record_native_local_ctor(&mut self, target: &Expr, rhs: &Expr, val: ValueId) {
+        if self.mod_lowerer.stubs.is_empty() {
+            return;
+        }
+        let Expr::Name(n) = target else {
+            return;
+        };
+        if !self.single_assign_locals.contains(&n.id) {
+            return;
+        }
+        if !matches!(
+            self.mod_lowerer.sema.classify(self.scope_id, n.id),
+            VarClassification::Local
+        ) {
+            return;
+        }
+        let Expr::Call(call) = rhs else {
+            return;
+        };
+        let Some(cls) = self.mod_lowerer.resolve_native_class_expr(&call.func) else {
+            return;
+        };
+        self.stub_local_instances.insert(n.id, cls);
+        if !self.ptr_mutated_locals.contains(&n.id) {
+            self.cache_native_local_ptr(n.id, val);
         }
     }
 
@@ -1513,6 +1875,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     for target in &a.targets {
                         self.lower_assign_target(target, val);
                     }
+                    if a.targets.len() == 1 {
+                        self.record_native_local_ctor(&a.targets[0], &a.value, val);
+                    }
                 }
             }
             Stmt::AnnAssign(a) => {
@@ -1528,6 +1893,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 if let Some(val_expr) = &a.value {
                     let val = self.lower_expr(val_expr);
                     self.lower_assign_target(&a.target, val);
+                    if a.simple {
+                        self.record_native_local_ctor(&a.target, val_expr, val);
+                    }
                 }
                 if a.simple
                     && let Some(dict_loc) = self.class_dict
@@ -1938,6 +2306,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     sub.func.global_name = Some(fn_name.clone());
                 }
                 sub.init_scope_locals(Some(&f.args));
+                sub.prescan_native_locals(Some(&f.args), &f.body);
                 sub.lower_stmts(&f.body);
                 sub.finish()
             };
@@ -4044,9 +4413,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
-    /// Lowers a call to an imported native stub (`mathlib.add_mul(x, y)` or a `from`-imported
-    /// `add_mul(x, y)`) directly to an unboxed native call when the project stub table proves the
-    /// callee is a pure forwarding wrapper.
+    /// Lowers a call to an imported native stub (`mathlib.add_mul(x, y)`, a `from`-imported
+    /// `add_mul(x, y)`, or a `pyc-bindgen --c++` native class method `obj.eval_kernel(x)`)
+    /// directly to an unboxed native call when the project stub table proves the callee is a pure
+    /// forwarding wrapper.
     fn try_lower_native_stub_call(&mut self, call: &'a pyc_ast::ExprCall) -> Option<ValueId> {
         if self.mod_lowerer.stubs.is_empty()
             || !call.keywords.is_empty()
@@ -4060,6 +4430,65 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 VarClassification::GlobalImplicit | VarClassification::GlobalExplicit
             )
         };
+        let is_local = |this: &Self, id: SymbolId| {
+            matches!(
+                this.mod_lowerer.sema.classify(this.scope_id, id),
+                VarClassification::Local
+            )
+        };
+
+        // 1. Native C++ class method stub (`obj.method(a, b)` -> `__pyc_native__(..., obj._ptr, a, b)`).
+        if let Expr::Attribute(attr) = &*call.func
+            && let Expr::Name(obj) = &*attr.value
+        {
+            let mname = self.mod_lowerer.interner.resolve(attr.attr);
+            let cls_and_cache = if is_local(self, obj.id) {
+                self.stub_local_instances
+                    .get(&obj.id)
+                    .cloned()
+                    .map(|cls| (cls, self.stub_local_ptr_cache.get(&obj.id).copied()))
+            } else if is_global(self, obj.id) {
+                self.mod_lowerer
+                    .stub_global_instances
+                    .get(&obj.id)
+                    .cloned()
+                    .map(|cls| (cls, None))
+            } else {
+                None
+            };
+            if let Some(((module, cls), cached_ptr_loc)) = cls_and_cache
+                && let Some(stub) = self
+                    .mod_lowerer
+                    .stubs
+                    .get_method(&module, &cls, mname)
+                    .cloned()
+                && stub.params.len() == call.args.len() + 1
+                && stub.params.first() == Some(&NativeTy::Ptr)
+            {
+                let self_ptr = if let Some(ptr_loc) = cached_ptr_loc {
+                    self.emit(IrType::Int64, IrOp::LoadLocal(ptr_loc))
+                } else {
+                    let obj_val = self.lower_expr(&attr.value);
+                    let ptr_box = self.emit(IrType::Dyn, IrOp::GetAttr(obj_val, "_ptr".to_owned()));
+                    self.check_exc();
+                    ptr_box
+                };
+                let mut arg_vals = Vec::with_capacity(call.args.len() + 1);
+                arg_vals.push(self_ptr);
+                for a in &call.args {
+                    arg_vals.push(self.lower_expr(a));
+                }
+                return Some(self.emit_native_call(
+                    stub.lib,
+                    stub.sym,
+                    stub.params,
+                    stub.ret,
+                    arg_vals,
+                ));
+            }
+        }
+
+        // 2. Top-level module function stub (`mathlib.add_mul(x, y)` or `from mathlib import add_mul`).
         let stub = match &*call.func {
             Expr::Attribute(attr) => {
                 let Expr::Name(m) = &*attr.value else {

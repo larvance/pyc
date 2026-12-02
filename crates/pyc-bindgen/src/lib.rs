@@ -13,9 +13,17 @@
 //! `void bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 ptr cstr buf_u8 buf_i32 buf_i64 buf_f32
 //! buf_f64`.
 
+#![deny(unsafe_code)]
+
 mod clang;
+pub mod cpp_emit;
+pub mod stub_ingest;
 
 pub use clang::{AstFile, AstNode, RawTypeInfo, parse_function_definitions};
+pub use cpp_emit::{GeneratedCppBindings, compile_cpp_shim, generate_cpp_bindings};
+pub use stub_ingest::{
+    StubFuncMeta, StubMetadata, StubParamMeta, ingest_stub_file, parse_clinic_str, parse_pyi_str,
+};
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -144,7 +152,7 @@ impl NativeToken {
         }
     }
 
-    fn annotation(self, is_return: bool) -> &'static str {
+    pub(crate) fn annotation(self, is_return: bool) -> &'static str {
         match self {
             NativeToken::Void => "None",
             NativeToken::Bool => "bool",
@@ -176,6 +184,8 @@ pub struct BoundParam {
     pub name: String,
     /// Native ABI token.
     pub token: NativeToken,
+    /// Optional default expression from `.pyi`/Clinic metadata.
+    pub default_expr: Option<String>,
 }
 
 /// A C function that was successfully mapped to a native ABI signature.
@@ -191,6 +201,10 @@ pub struct BoundFunction {
     pub ret: NativeToken,
     /// Original C declaration text (for comments).
     pub c_decl: String,
+    /// Optional docstring enriched from `.pyi`/Clinic metadata.
+    pub doc: Option<String>,
+    /// Optional `(buf_param, len_param)` correlation pairs.
+    pub buffer_len_pairs: Vec<(String, String)>,
 }
 
 impl BoundFunction {
@@ -223,14 +237,22 @@ pub struct BindgenOptions {
     pub library: String,
     /// Generated module name.
     pub module_name: String,
-    /// Parse headers as C++ (`-x c++`); only `extern "C"` functions are bound.
+    /// Parse headers as C++ (`-x c++`).
     pub cplusplus: bool,
     /// Also bind declarations from headers included by the given headers (umbrella headers).
     pub follow_includes: bool,
-    /// When non-empty, only these exact function names are bound.
+    /// When non-empty, only these exact function/class names are bound.
     pub only: Vec<String>,
     /// When set, only functions whose name starts with this prefix are bound.
     pub prefix: Option<String>,
+    /// Phase 37: C++ standard flag (e.g. `"c++17"`, `"c++20"`).
+    pub cpp_std: Option<String>,
+    /// Phase 37: Explicit C++ template instantiations (e.g. `"geom::RingBuf<double>"`).
+    pub instantiations: Vec<String>,
+    /// Phase 37: Optional `.pyi` or CPython Argument Clinic metadata files.
+    pub stub_files: Vec<PathBuf>,
+    /// Phase 37: Output directory for generated & compiled C++ shim `.cpp` / `.so`.
+    pub shim_out_dir: Option<PathBuf>,
 }
 
 /// The generated binding artifacts.
@@ -294,7 +316,7 @@ fn int_token(kind: i32, size: i64) -> Option<NativeToken> {
     })
 }
 
-fn pointer_token(pointee: &RawType, is_return: bool) -> NativeToken {
+pub(crate) fn pointer_token(pointee: &RawType, is_return: bool) -> NativeToken {
     let size = pointee.size;
     match pointee.kind {
         k if k == KIND_CHAR_S || k == KIND_CHAR_U || k == KIND_SCHAR => {
@@ -387,7 +409,7 @@ const PY_KEYWORDS: &[&str] = &[
     "__pyc_native__",
 ];
 
-fn sanitize_ident(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_ident(raw: &str, fallback: &str) -> String {
     let mut out: String = raw
         .chars()
         .map(|c| {
@@ -430,7 +452,7 @@ fn c_decl_text(f: &RawFunction) -> String {
     format!("{} {}({list})", f.ret.spelling, f.name)
 }
 
-fn bind_function(f: &RawFunction) -> Result<BoundFunction, String> {
+fn bind_function(f: &RawFunction, stubs: &StubMetadata) -> Result<BoundFunction, String> {
     if f.variadic {
         return Err("variadic functions cannot be called through a fixed ABI signature".into());
     }
@@ -438,25 +460,40 @@ fn bind_function(f: &RawFunction) -> Result<BoundFunction, String> {
         return Err("C++ mangled symbol (declare it extern \"C\")".into());
     }
     let ret = map_type(&f.ret, true).map_err(|e| format!("return type: {e}"))?;
+    let stub = stubs.lookup(&f.name);
     let mut params: Vec<BoundParam> = Vec::new();
     for (i, (pname, pty)) in f.params.iter().enumerate() {
         let token = map_type(pty, false).map_err(|e| format!("parameter {i}: {e}"))?;
-        let mut name = sanitize_ident(pname, &format!("arg{i}"));
+        let sp = stub.and_then(|s| s.params.get(i));
+        let raw_name = sp
+            .map(|p| p.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(pname.as_str());
+        let mut name = sanitize_ident(raw_name, &format!("arg{i}"));
         while params.iter().any(|p| p.name == name) {
             name.push('_');
         }
-        params.push(BoundParam { name, token });
+        let default_expr = sp.and_then(|p| p.default_expr.clone());
+        params.push(BoundParam {
+            name,
+            token,
+            default_expr,
+        });
     }
+    let doc = stub.and_then(|s| s.doc.clone());
+    let buffer_len_pairs = stub.map_or_else(Vec::new, |s| s.buffer_len_pairs.clone());
     Ok(BoundFunction {
         symbol: f.name.clone(),
         py_name: sanitize_ident(&f.name, "fn_"),
         params,
         ret,
         c_decl: c_decl_text(f),
+        doc,
+        buffer_len_pairs,
     })
 }
 
-fn py_str_literal(s: &str) -> String {
+pub(crate) fn py_str_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -469,6 +506,23 @@ fn py_str_literal(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn format_c_param_list(f: &BoundFunction) -> String {
+    f.params
+        .iter()
+        .map(|p| {
+            let is_len_corr = f.buffer_len_pairs.iter().any(|(_, lp)| lp == &p.name);
+            if let Some(def) = &p.default_expr {
+                format!("{}={def}", p.name)
+            } else if is_len_corr {
+                format!("{}=None", p.name)
+            } else {
+                p.name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn emit_pyc_module(module: &str, lib: &str, funcs: &[BoundFunction]) -> String {
@@ -485,7 +539,20 @@ fn emit_pyc_module(module: &str, lib: &str, funcs: &[BoundFunction]) -> String {
     for f in funcs {
         let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let _ = writeln!(out, "# C: {}", f.c_decl);
-        let _ = writeln!(out, "def {}({}):", f.py_name, names.join(", "));
+        let _ = writeln!(out, "def {}({}):", f.py_name, format_c_param_list(f));
+        if let Some(doc) = &f.doc
+            && !doc.trim().is_empty()
+        {
+            let esc = doc
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', " ");
+            let _ = writeln!(out, "    \"{esc}\"");
+        }
+        for (bp, lp) in &f.buffer_len_pairs {
+            let _ = writeln!(out, "    if {lp} is None:");
+            let _ = writeln!(out, "        {lp} = len({bp})");
+        }
         let mut call = format!(
             "__pyc_native__({}, {}, {}",
             py_str_literal(lib),
@@ -536,9 +603,12 @@ fn emit_ctypes_module(module: &str, lib: &str, funcs: &[BoundFunction]) -> Strin
         let _ = writeln!(out, "{raw}.argtypes = [{}]", argtypes.join(", "));
         let _ = writeln!(out, "{raw}.restype = {}", f.ret.token_ctypes_ret());
         let _ = writeln!(out);
-        let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let _ = writeln!(out, "# C: {}", f.c_decl);
-        let _ = writeln!(out, "def {}({}):", f.py_name, names.join(", "));
+        let _ = writeln!(out, "def {}({}):", f.py_name, format_c_param_list(f));
+        for (bp, lp) in &f.buffer_len_pairs {
+            let _ = writeln!(out, "    if {lp} is None:");
+            let _ = writeln!(out, "        {lp} = len({bp})");
+        }
         let args: Vec<String> = f
             .params
             .iter()
@@ -591,7 +661,14 @@ fn emit_pyi(module: &str, funcs: &[BoundFunction]) -> String {
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, p.token.annotation(false)))
+            .map(|p| {
+                let ann = p.token.annotation(false);
+                if let Some(def) = &p.default_expr {
+                    format!("{}: {ann} = {def}", p.name)
+                } else {
+                    format!("{}: {ann}", p.name)
+                }
+            })
             .collect();
         let _ = writeln!(
             out,
@@ -614,6 +691,11 @@ pub fn generate_bindings(opts: &BindgenOptions) -> Result<GeneratedBindings, Str
     }
     let module = sanitize_ident(&opts.module_name, "bindings");
     let lib = resolve_library(&opts.library);
+
+    let mut stubs = StubMetadata::default();
+    for sf in &opts.stub_files {
+        stubs.merge(ingest_stub_file(sf)?);
+    }
 
     let mut args: Vec<String> = Vec::new();
     if opts.cplusplus {
@@ -651,7 +733,7 @@ pub fn generate_bindings(opts: &BindgenOptions) -> Result<GeneratedBindings, Str
             if functions.iter().any(|f| f.symbol == raw.name) {
                 continue;
             }
-            match bind_function(raw) {
+            match bind_function(raw, &stubs) {
                 Ok(f) => functions.push(f),
                 Err(reason) => skipped.push(SkippedFunction {
                     name: raw.name.clone(),

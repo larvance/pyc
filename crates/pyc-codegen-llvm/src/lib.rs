@@ -3703,29 +3703,31 @@ impl ModuleEmitter {
                     let pty = params.get(i).copied().unwrap_or(NativeTy::I64);
                     let aty = val_tys.get(&a).copied().unwrap_or(IrType::Dyn);
                     let raw = get(a, aty);
-                    // Boxed (`Dyn`) form of the argument for the checked conversion helpers.
-                    let boxed = match aty {
-                        IrType::Dyn => raw.clone(),
-                        IrType::Int64 => {
-                            let _ = writeln!(
-                                self.body,
-                                "  %nb_{id}_{i} = call i64 @pyc_rt_box_int(i64 {raw})"
-                            );
-                            format!("%nb_{id}_{i}")
-                        }
-                        IrType::Float64 => {
-                            let _ = writeln!(
-                                self.body,
-                                "  %nb_{id}_{i} = call i64 @pyc_rt_box_float(double {raw})"
-                            );
-                            format!("%nb_{id}_{i}")
-                        }
-                        _ => {
-                            let _ = writeln!(
-                                self.body,
-                                "  %nb_{id}_{i} = call i64 @pyc_rt_box_bool(i8 {raw})"
-                            );
-                            format!("%nb_{id}_{i}")
+                    // Emit boxed (`Dyn`) form lazily ONLY when a checked conversion helper needs it.
+                    let emit_boxed = |body: &mut String| -> String {
+                        match aty {
+                            IrType::Dyn => raw.clone(),
+                            IrType::Int64 => {
+                                let _ = writeln!(
+                                    body,
+                                    "  %nb_{id}_{i} = call i64 @pyc_rt_box_int(i64 {raw})"
+                                );
+                                format!("%nb_{id}_{i}")
+                            }
+                            IrType::Float64 => {
+                                let _ = writeln!(
+                                    body,
+                                    "  %nb_{id}_{i} = call i64 @pyc_rt_box_float(double {raw})"
+                                );
+                                format!("%nb_{id}_{i}")
+                            }
+                            _ => {
+                                let _ = writeln!(
+                                    body,
+                                    "  %nb_{id}_{i} = call i64 @pyc_rt_box_bool(i8 {raw})"
+                                );
+                                format!("%nb_{id}_{i}")
+                            }
                         }
                     };
                     if pty.is_int_class() {
@@ -3738,6 +3740,7 @@ impl ModuleEmitter {
                             }
                             _ => {
                                 need_exc_check = true;
+                                let boxed = emit_boxed(&mut self.body);
                                 let _ = writeln!(
                                     self.body,
                                     "  %nw_{id}_{i} = call i64 @pyc_rt_native_arg_i64(i64 {boxed})"
@@ -3792,6 +3795,7 @@ impl ModuleEmitter {
                             }
                             _ => {
                                 need_exc_check = true;
+                                let boxed = emit_boxed(&mut self.body);
                                 let _ = writeln!(
                                     self.body,
                                     "  %nw_{id}_{i} = call double @pyc_rt_native_arg_f64(i64 {boxed})"
@@ -3810,6 +3814,7 @@ impl ModuleEmitter {
                         }
                     } else {
                         need_exc_check = true;
+                        let boxed = emit_boxed(&mut self.body);
                         let _ = writeln!(
                             self.body,
                             "  %na_{id}_{i} = call i64 @pyc_rt_native_arg_ptr(i64 {boxed}, i32 {})",

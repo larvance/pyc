@@ -18,7 +18,9 @@ pub use lower::{
     lower_module, lower_module_with_options, lower_module_with_source, lower_module_with_stubs,
     lower_module_with_trace,
 };
-pub use native_stub::{NativeStub, NativeStubTable, detect_native_stubs};
+pub use native_stub::{
+    NativeStub, NativeStubTable, detect_native_class_methods, detect_native_stubs,
+};
 pub use verify::{
     compute_backedge_loop_may_alloc, compute_dyn_liveness, compute_nonzero_floats, verify_module,
 };
