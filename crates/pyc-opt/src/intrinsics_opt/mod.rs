@@ -1,5 +1,6 @@
 //! Phase 29: Epoch-guarded builtin/math intrinsic lowering, `CallMethod` fusion, and 4-way PIC devirtualization.
 
+mod fast_builtins;
 mod guarded;
 mod methods;
 mod pic;
@@ -24,13 +25,33 @@ pub(super) struct CleanGlobals {
     pub(super) math_imports: FxHashMap<String, String>,
     /// Unshadowed builtins never stored or deleted anywhere in the module.
     pub(super) clean_builtins: FxHashSet<String>,
+    /// Enables Tier 2+ fast built-in intrinsics (`FastPrint`, N-arg `min`/`max`, const coercions).
+    pub(super) fast_builtins: bool,
+    /// True when `GLOBAL_FN_EPOCH` is proven `0`, allowing zero-fallback direct intrinsic emission.
+    pub(super) epoch_provably_zero: bool,
 }
 
-/// Runs Phase 29 method-call fusion, guarded math/builtin intrinsic lowering, and 4-way
+/// Runs Tier 1 method-call fusion, guarded math/builtin intrinsic lowering, and 4-way
 /// compiled PIC polymorphic method devirtualization/inlining across `module`.
 pub fn lower_intrinsics_module(module: &mut IrModule) -> bool {
-    let clean = scan_clean_globals(module);
+    lower_intrinsics_module_with_config(module, false, false)
+}
+
+/// Runs Phase 29 + optional Tier 2+ fast built-in intrinsic lowering across `module`.
+pub fn lower_intrinsics_module_with_config(
+    module: &mut IrModule,
+    fast_builtins: bool,
+    epoch_provably_zero: bool,
+) -> bool {
+    let clean = scan_clean_globals(module, fast_builtins, epoch_provably_zero);
     let mut changed = false;
+
+    if fast_builtins
+        && epoch_provably_zero
+        && fast_builtins::fold_const_builtin_coercions(module, &clean)
+    {
+        changed = true;
+    }
 
     for func in &mut module.functions {
         if !is_eligible_func(func) {
@@ -48,6 +69,22 @@ pub fn lower_intrinsics_module(module: &mut IrModule) -> bool {
         changed = true;
     }
 
+    changed
+}
+
+/// Post-constant-folding pass: lowers only direct zero-fallback `FastPrint` and constant scalar
+/// coercions (`int`/`float`/`str`/`bool`), never re-lowering existing intrinsic fallback blocks.
+pub fn lower_post_const_fast_builtins(module: &mut IrModule, epoch_provably_zero: bool) -> bool {
+    if !epoch_provably_zero {
+        return false;
+    }
+    let clean = scan_clean_globals(module, true, true);
+    let mut changed = fast_builtins::fold_const_builtin_coercions(module, &clean);
+    for func in &mut module.functions {
+        if is_eligible_func(func) && guarded::lower_direct_fast_prints(func, &clean) {
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -69,7 +106,11 @@ pub(super) fn is_eligible_func(f: &IrFunction) -> bool {
     true
 }
 
-fn scan_clean_globals(module: &IrModule) -> CleanGlobals {
+fn scan_clean_globals(
+    module: &IrModule,
+    fast_builtins: bool,
+    epoch_provably_zero: bool,
+) -> CleanGlobals {
     let entry = &module.functions[module.entry.index()];
     let mut imported_math_vals: FxHashSet<ValueId> = FxHashSet::default();
     let mut math_from_vals: FxHashMap<ValueId, String> = FxHashMap::default();
@@ -161,9 +202,13 @@ fn scan_clean_globals(module: &IrModule) -> CleanGlobals {
         "dict",
         "tuple",
         "bytes",
+        "print",
     ];
     let mut clean_builtins = FxHashSet::default();
     for &b in &builtin_names {
+        if b == "print" && !fast_builtins {
+            continue;
+        }
         if !global_writes.contains_key(b) && !global_dels.contains(b) {
             clean_builtins.insert(b.to_owned());
         }
@@ -173,6 +218,8 @@ fn scan_clean_globals(module: &IrModule) -> CleanGlobals {
         has_clean_math: !math_dirty && math_clean_stores == 1,
         math_imports,
         clean_builtins,
+        fast_builtins,
+        epoch_provably_zero,
     }
 }
 

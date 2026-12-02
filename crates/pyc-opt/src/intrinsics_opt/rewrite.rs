@@ -59,6 +59,7 @@ pub(super) fn rewrite_single_intrinsic(
     site: &IntrinsicSite,
     load_ep: Option<LocalId>,
     store_ep: Option<LocalId>,
+    epoch_provably_zero: bool,
 ) {
     let call_bb = BlockId(site.bb_idx as u32);
     let orig_res = func.blocks[site.bb_idx].insts[site.inst_idx].result;
@@ -66,10 +67,24 @@ pub(super) fn rewrite_single_intrinsic(
     // Truncate `call_bb` right before the `CallDyn` instruction (removing `CallDyn` + `CheckExc`).
     func.blocks[site.bb_idx].insts.truncate(site.inst_idx);
 
-    // Since every guarded intrinsic's fast path is non-raising and `fallback_bb` re-emits
-    // `SetLine(ln)`, sink a redundant trailing `SetLine(ln)` off the hot path when no raising
-    // op remains after it in `call_bb`.
-    if let Some(ln) = site.line {
+    // Direct zero-overhead lowering for `print(...)` when `epoch_provably_zero` is proven!
+    if matches!(site.kind, IntrinsicKind::Print) && epoch_provably_zero {
+        func.blocks[site.bb_idx].insts.push(IrInst {
+            result: orig_res,
+            ty: IrType::Dyn,
+            op: IrOp::FastPrint(site.args.clone()),
+        });
+        let exc = func.emit(call_bb, IrType::Bool, IrOp::CheckExc);
+        func.terminate(call_bb, Terminator::branch(exc, site.exc_bb, site.cont_bb));
+        return;
+    }
+
+    // Since every non-Print guarded intrinsic's fast path is non-raising and `fallback_bb`
+    // re-emits `SetLine(ln)`, sink a redundant trailing `SetLine(ln)` off the hot path when no
+    // raising op remains after it in `call_bb`.
+    if !matches!(site.kind, IntrinsicKind::Print)
+        && let Some(ln) = site.line
+    {
         let insts = &mut func.blocks[site.bb_idx].insts;
         let mut sink_pos: Option<usize> = None;
         for i in (0..insts.len()).rev() {
@@ -111,20 +126,24 @@ pub(super) fn rewrite_single_intrinsic(
     let fallback_bb = func.new_block();
     let join_bb = func.new_block();
 
-    // Entry guard: reuse coalesced `epoch_loc` when straight-line dominated, else `CheckGlobalEpoch`.
-    let ep_ok = if let Some(eloc) = load_ep {
-        func.emit(call_bb, IrType::Bool, IrOp::LoadLocal(eloc))
+    // Entry guard: skip `CheckGlobalEpoch` completely when `epoch_provably_zero` is true.
+    if epoch_provably_zero {
+        func.terminate(call_bb, Terminator::jump(fast_entry_bb));
     } else {
-        let ep = func.emit(call_bb, IrType::Bool, IrOp::CheckGlobalEpoch);
-        if let Some(eloc) = store_ep {
-            func.emit(call_bb, IrType::Dyn, IrOp::StoreLocal(eloc, ep));
-        }
-        ep
-    };
-    func.terminate(
-        call_bb,
-        Terminator::branch(ep_ok, fast_entry_bb, fallback_bb),
-    );
+        let ep_ok = if let Some(eloc) = load_ep {
+            func.emit(call_bb, IrType::Bool, IrOp::LoadLocal(eloc))
+        } else {
+            let ep = func.emit(call_bb, IrType::Bool, IrOp::CheckGlobalEpoch);
+            if let Some(eloc) = store_ep {
+                func.emit(call_bb, IrType::Dyn, IrOp::StoreLocal(eloc, ep));
+            }
+            ep
+        };
+        func.terminate(
+            call_bb,
+            Terminator::branch(ep_ok, fast_entry_bb, fallback_bb),
+        );
+    }
 
     // Populate `join_bb` with the original `ValueId` result, then jump to `site.cont_bb`.
     func.blocks[join_bb.index()].insts.push(IrInst {
@@ -308,44 +327,120 @@ pub(super) fn rewrite_single_intrinsic(
         }
         IntrinsicKind::Min | IntrinsicKind::Max => {
             let is_min = matches!(site.kind, IntrinsicKind::Min);
-            let (a, b) = (site.args[0], site.args[1]);
             let cmp = if is_min { CmpKind::Lt } else { CmpKind::Gt };
+            if site.args.len() == 2 {
+                let (a, b) = (site.args[0], site.args[1]);
+                let ia = func.emit(fast_entry_bb, IrType::Bool, IrOp::IsInt(a));
+                let chk_ib = func.new_block();
+                let int_bb = func.new_block();
+                let chk_fa = func.new_block();
+                let chk_fb = func.new_block();
+                let flt_bb = func.new_block();
+                let pick_a = func.new_block();
+                let pick_b = func.new_block();
 
-            let ia = func.emit(fast_entry_bb, IrType::Bool, IrOp::IsInt(a));
-            let chk_ib = func.new_block();
-            let int_bb = func.new_block();
-            let chk_fa = func.new_block();
-            let chk_fb = func.new_block();
-            let flt_bb = func.new_block();
-            let pick_a = func.new_block();
-            let pick_b = func.new_block();
+                func.terminate(fast_entry_bb, Terminator::branch(ia, chk_ib, chk_fa));
+                let ib = func.emit(chk_ib, IrType::Bool, IrOp::IsInt(b));
+                func.terminate(chk_ib, Terminator::branch(ib, int_bb, fallback_bb));
 
-            func.terminate(fast_entry_bb, Terminator::branch(ia, chk_ib, chk_fa));
-            let ib = func.emit(chk_ib, IrType::Bool, IrOp::IsInt(b));
-            func.terminate(chk_ib, Terminator::branch(ib, int_bb, fallback_bb));
+                let ua = func.emit(int_bb, IrType::Int64, IrOp::UnboxInt(a));
+                let ub = func.emit(int_bb, IrType::Int64, IrOp::UnboxInt(b));
+                let take_b_i = func.emit(int_bb, IrType::Bool, IrOp::IntCmp(cmp, ub, ua));
+                func.terminate(int_bb, Terminator::branch(take_b_i, pick_b, pick_a));
 
-            let ua = func.emit(int_bb, IrType::Int64, IrOp::UnboxInt(a));
-            let ub = func.emit(int_bb, IrType::Int64, IrOp::UnboxInt(b));
-            // `b < a` (min) / `b > a` (max): returns `a` on ties (CPython exact!).
-            let take_b_i = func.emit(int_bb, IrType::Bool, IrOp::IntCmp(cmp, ub, ua));
-            func.terminate(int_bb, Terminator::branch(take_b_i, pick_b, pick_a));
+                let fa = func.emit(chk_fa, IrType::Bool, IrOp::IsFloat(a));
+                func.terminate(chk_fa, Terminator::branch(fa, chk_fb, fallback_bb));
+                let fb = func.emit(chk_fb, IrType::Bool, IrOp::IsFloat(b));
+                func.terminate(chk_fb, Terminator::branch(fb, flt_bb, fallback_bb));
 
-            let fa = func.emit(chk_fa, IrType::Bool, IrOp::IsFloat(a));
-            func.terminate(chk_fa, Terminator::branch(fa, chk_fb, fallback_bb));
-            let fb = func.emit(chk_fb, IrType::Bool, IrOp::IsFloat(b));
-            func.terminate(chk_fb, Terminator::branch(fb, flt_bb, fallback_bb));
+                let ufa = func.emit(flt_bb, IrType::Float64, IrOp::UnboxFloat(a));
+                let ufb = func.emit(flt_bb, IrType::Float64, IrOp::UnboxFloat(b));
+                let take_b_f = func.emit(flt_bb, IrType::Bool, IrOp::FloatCmp(cmp, ufb, ufa));
+                func.terminate(flt_bb, Terminator::branch(take_b_f, pick_b, pick_a));
 
-            let ufa = func.emit(flt_bb, IrType::Float64, IrOp::UnboxFloat(a));
-            let ufb = func.emit(flt_bb, IrType::Float64, IrOp::UnboxFloat(b));
-            // `fb < fa` / `fb > fa`: false on NaN or ties -> returns `a` (CPython exact!).
-            let take_b_f = func.emit(flt_bb, IrType::Bool, IrOp::FloatCmp(cmp, ufb, ufa));
-            func.terminate(flt_bb, Terminator::branch(take_b_f, pick_b, pick_a));
+                func.emit(pick_a, IrType::Dyn, IrOp::StoreLocal(res_loc, a));
+                func.terminate(pick_a, Terminator::jump(join_bb));
 
-            func.emit(pick_a, IrType::Dyn, IrOp::StoreLocal(res_loc, a));
-            func.terminate(pick_a, Terminator::jump(join_bb));
+                func.emit(pick_b, IrType::Dyn, IrOp::StoreLocal(res_loc, b));
+                func.terminate(pick_b, Terminator::jump(join_bb));
+            } else {
+                // N-arg (3..=8) all-int or all-float fast path with exact CPython tie/NaN order.
+                let chk_flt_entry = func.new_block();
+                let mut cur_i_chk = fast_entry_bb;
+                let ia0 = func.emit(cur_i_chk, IrType::Bool, IrOp::IsInt(site.args[0]));
+                let next_i_chk = func.new_block();
+                func.terminate(
+                    cur_i_chk,
+                    Terminator::branch(ia0, next_i_chk, chk_flt_entry),
+                );
+                cur_i_chk = next_i_chk;
+                for &arg in &site.args[1..] {
+                    let ok = func.emit(cur_i_chk, IrType::Bool, IrOp::IsInt(arg));
+                    let nxt = func.new_block();
+                    func.terminate(cur_i_chk, Terminator::branch(ok, nxt, fallback_bb));
+                    cur_i_chk = nxt;
+                }
+                let best_i_loc = func.new_local(
+                    format!("__intr_best_i_{}", func.locals.len()),
+                    IrType::Int64,
+                    None,
+                    false,
+                    false,
+                );
+                let init_i = func.emit(cur_i_chk, IrType::Int64, IrOp::UnboxInt(site.args[0]));
+                func.emit(cur_i_chk, IrType::Dyn, IrOp::StoreLocal(best_i_loc, init_i));
+                let mut cur_i = cur_i_chk;
+                for &arg in &site.args[1..] {
+                    let cand = func.emit(cur_i, IrType::Int64, IrOp::UnboxInt(arg));
+                    let cur_best = func.emit(cur_i, IrType::Int64, IrOp::LoadLocal(best_i_loc));
+                    let better = func.emit(cur_i, IrType::Bool, IrOp::IntCmp(cmp, cand, cur_best));
+                    let upd_bb = func.new_block();
+                    let next_bb = func.new_block();
+                    func.terminate(cur_i, Terminator::branch(better, upd_bb, next_bb));
+                    func.emit(upd_bb, IrType::Dyn, IrOp::StoreLocal(best_i_loc, cand));
+                    func.terminate(upd_bb, Terminator::jump(next_bb));
+                    cur_i = next_bb;
+                }
+                let final_i = func.emit(cur_i, IrType::Int64, IrOp::LoadLocal(best_i_loc));
+                let boxed_i = func.emit(cur_i, IrType::Dyn, IrOp::BoxInt(final_i));
+                func.emit(cur_i, IrType::Dyn, IrOp::StoreLocal(res_loc, boxed_i));
+                func.terminate(cur_i, Terminator::jump(join_bb));
 
-            func.emit(pick_b, IrType::Dyn, IrOp::StoreLocal(res_loc, b));
-            func.terminate(pick_b, Terminator::jump(join_bb));
+                // All-float chain.
+                let mut cur_f_chk = chk_flt_entry;
+                for &arg in &site.args {
+                    let ok = func.emit(cur_f_chk, IrType::Bool, IrOp::IsFloat(arg));
+                    let nxt = func.new_block();
+                    func.terminate(cur_f_chk, Terminator::branch(ok, nxt, fallback_bb));
+                    cur_f_chk = nxt;
+                }
+                let best_f_loc = func.new_local(
+                    format!("__intr_best_f_{}", func.locals.len()),
+                    IrType::Float64,
+                    None,
+                    false,
+                    false,
+                );
+                let init_f = func.emit(cur_f_chk, IrType::Float64, IrOp::UnboxFloat(site.args[0]));
+                func.emit(cur_f_chk, IrType::Dyn, IrOp::StoreLocal(best_f_loc, init_f));
+                let mut cur_f = cur_f_chk;
+                for &arg in &site.args[1..] {
+                    let cand = func.emit(cur_f, IrType::Float64, IrOp::UnboxFloat(arg));
+                    let cur_best = func.emit(cur_f, IrType::Float64, IrOp::LoadLocal(best_f_loc));
+                    let better =
+                        func.emit(cur_f, IrType::Bool, IrOp::FloatCmp(cmp, cand, cur_best));
+                    let upd_bb = func.new_block();
+                    let next_bb = func.new_block();
+                    func.terminate(cur_f, Terminator::branch(better, upd_bb, next_bb));
+                    func.emit(upd_bb, IrType::Dyn, IrOp::StoreLocal(best_f_loc, cand));
+                    func.terminate(upd_bb, Terminator::jump(next_bb));
+                    cur_f = next_bb;
+                }
+                let final_f = func.emit(cur_f, IrType::Float64, IrOp::LoadLocal(best_f_loc));
+                let boxed_f = func.emit(cur_f, IrType::Dyn, IrOp::BoxFloat(final_f));
+                func.emit(cur_f, IrType::Dyn, IrOp::StoreLocal(res_loc, boxed_f));
+                func.terminate(cur_f, Terminator::jump(join_bb));
+            }
         }
         IntrinsicKind::Len => {
             let n = func.emit(fast_entry_bb, IrType::Int64, IrOp::FastLen(site.args[0]));
@@ -387,6 +482,18 @@ pub(super) fn rewrite_single_intrinsic(
             func.terminate(run_bb, Terminator::branch(bad, fallback_bb, store_bb));
             func.emit(store_bb, IrType::Dyn, IrOp::StoreLocal(res_loc, s));
             func.terminate(store_bb, Terminator::jump(join_bb));
+        }
+        IntrinsicKind::Print => {
+            let v = func.emit(
+                fast_entry_bb,
+                IrType::Dyn,
+                IrOp::FastPrint(site.args.clone()),
+            );
+            let exc = func.emit(fast_entry_bb, IrType::Bool, IrOp::CheckExc);
+            let ok_bb = func.new_block();
+            func.terminate(fast_entry_bb, Terminator::branch(exc, site.exc_bb, ok_bb));
+            func.emit(ok_bb, IrType::Dyn, IrOp::StoreLocal(res_loc, v));
+            func.terminate(ok_bb, Terminator::jump(join_bb));
         }
         IntrinsicKind::IsInstance { tag, .. } => {
             let x = site.args[0];

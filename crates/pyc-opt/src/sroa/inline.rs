@@ -14,6 +14,7 @@ pub(super) fn try_sroa_function(
     func: &mut IrFunction,
     classes: &FxHashMap<String, ValueClass>,
     all_fns: &[IrFunction],
+    in_place_entry: bool,
 ) {
     // Quick pre-check: does `func` construct any discovered `ValueClass`?
     let has_ctor_call = func.blocks.iter().any(|bb| {
@@ -23,6 +24,41 @@ pub(super) fn try_sroa_function(
     });
     if !has_ctor_call {
         return;
+    }
+
+    // For `<module>` in-place SROA, verify every `LoadGlobal(cls)` for a discovered ValueClass
+    // is dominated by its defining `StoreGlobal(cls, _)` so we never skip a NameError.
+    if in_place_entry {
+        let dom = crate::mem2reg::DomTree::build(func);
+        let mut cls_store_pos: FxHashMap<&str, (BlockId, usize)> = FxHashMap::default();
+        for bb in &func.blocks {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrOp::StoreGlobal(ref g, _) = inst.op
+                    && classes.contains_key(g)
+                {
+                    cls_store_pos.insert(g.as_str(), (bb.id, ii));
+                }
+            }
+        }
+        for bb in &func.blocks {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrOp::LoadGlobal(ref g) = inst.op
+                    && classes.contains_key(g)
+                {
+                    let Some(&(sbb, sii)) = cls_store_pos.get(g.as_str()) else {
+                        return;
+                    };
+                    let dom_ok = if sbb == bb.id {
+                        sii < ii
+                    } else {
+                        dom.dominates(sbb, bb.id)
+                    };
+                    if !dom_ok {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     // Work on a speculative clone of `func`. Only commit guarded fast/slow split if SROA actually
@@ -48,6 +84,11 @@ pub(super) fn try_sroa_function(
     }
 
     if !did_transform {
+        return;
+    }
+
+    if in_place_entry {
+        *func = fast;
         return;
     }
 

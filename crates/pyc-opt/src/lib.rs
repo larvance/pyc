@@ -86,11 +86,23 @@ pub fn optimize_module_with_config(
             Vec::new()
         };
     }
-    let mut env = if config.global_opt || config.const_eval {
+    let mut env = if config.global_opt
+        || config.const_eval
+        || config.container_sroa
+        || config.fast_builtins
+    {
         Some(global_privatize::analyze_module_env(module))
     } else {
         None
     };
+
+    // Run `<module>` value-class SROA BEFORE global forwarding deletes `LoadGlobal(ClassName)`.
+    let entry_sroa_ok =
+        config.container_sroa && env.as_ref().is_some_and(|e| e.type_epoch_provably_zero);
+    if entry_sroa_ok {
+        sroa::sroa_module_with_entry(module, true);
+        passes::optimize_all_functions(module);
+    }
 
     if config.global_opt
         && let Some(ref e) = env
@@ -115,10 +127,22 @@ pub fn optimize_module_with_config(
         }
     }
 
-    inline::inline_module(module);
+    if config.aggressive_inline {
+        inline::inline_module_with_budget(module, 160, 4);
+    } else {
+        inline::inline_module(module);
+    }
     sroa::sroa_module(module);
     if instrument_path.is_none() && escape_opt::optimize_escapes_module(module) {
         passes::optimize_all_functions(module);
+    }
+    if config.container_sroa {
+        let is_closed = env.as_ref().is_some_and(|e| e.is_closed_main);
+        if escape_opt::sroa_containers_and_cells(module, is_closed) {
+            passes::optimize_all_functions(module);
+            unbox::eliminate_redundant_check_exc(module);
+            passes::optimize_all_functions(module);
+        }
     }
     if instrument_path.is_none() {
         static_guard::apply_static_param_guards(module);
@@ -129,9 +153,14 @@ pub fn optimize_module_with_config(
     {
         pgo_opt::apply_pgo_param_guards(module, prof);
     }
+    let epoch_zero = env.as_ref().is_some_and(|e| e.epoch_provably_zero);
     if instrument_path.is_none() {
         math_opt::lower_math_intrinsics(module);
-        intrinsics_opt::lower_intrinsics_module(module);
+        intrinsics_opt::lower_intrinsics_module_with_config(
+            module,
+            config.fast_builtins,
+            epoch_zero,
+        );
         global_privatize::privatize_module_globals(module);
     }
     if config.global_opt
@@ -186,11 +215,30 @@ pub fn optimize_module_with_config(
         }
     }
 
+    if config.container_sroa {
+        let is_closed = env.as_ref().is_some_and(|e| e.is_closed_main);
+        if escape_opt::sroa_containers_and_cells(module, is_closed) {
+            passes::optimize_all_functions(module);
+            unbox::eliminate_redundant_check_exc(module);
+            passes::optimize_all_functions(module);
+        }
+    }
+
     if config.const_eval {
         for _ in 0..3 {
             if !const_eval::eval_module_constants(module, env.as_ref()) {
                 break;
             }
+            passes::optimize_all_functions(module);
+            unbox::eliminate_redundant_check_exc(module);
+            passes::optimize_all_functions(module);
+        }
+    }
+
+    if config.fast_builtins && instrument_path.is_none() {
+        // Second pass lowers only newly exposed direct `FastPrint` / const coercions without
+        // re-lowering cold fallback blocks of earlier intrinsics.
+        if intrinsics_opt::lower_post_const_fast_builtins(module, epoch_zero) {
             passes::optimize_all_functions(module);
             unbox::eliminate_redundant_check_exc(module);
             passes::optimize_all_functions(module);
@@ -209,6 +257,15 @@ pub fn optimize_module_with_config(
         if config.const_eval && const_eval::eval_module_constants(module, Some(e)) {
             passes::optimize_all_functions(module);
             unbox::eliminate_redundant_check_exc(module);
+            passes::optimize_all_functions(module);
+        }
+    }
+
+    if config.container_sroa || config.clean_codegen {
+        for _ in 0..2 {
+            if !escape_opt::collapse_identical_return_branches(module) {
+                break;
+            }
             passes::optimize_all_functions(module);
         }
     }

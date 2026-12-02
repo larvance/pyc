@@ -18,6 +18,7 @@ pub(super) enum IntrinsicKind {
     Len,
     Ord,
     Chr,
+    Print,
     IsInstance { type_name: String, tag: u8 },
 }
 
@@ -176,9 +177,14 @@ fn find_intrinsic_sites(func: &IrFunction, clean: &CleanGlobals) -> Vec<Intrinsi
                 ("abs", 1) => Some((IntrinsicKind::Abs, None)),
                 ("min", 2) => Some((IntrinsicKind::Min, None)),
                 ("max", 2) => Some((IntrinsicKind::Max, None)),
+                ("min", 3..=8) if clean.fast_builtins => Some((IntrinsicKind::Min, None)),
+                ("max", 3..=8) if clean.fast_builtins => Some((IntrinsicKind::Max, None)),
                 ("len", 1) => Some((IntrinsicKind::Len, None)),
                 ("ord", 1) => Some((IntrinsicKind::Ord, None)),
                 ("chr", 1) => Some((IntrinsicKind::Chr, None)),
+                ("print", _) if clean.fast_builtins && clean.epoch_provably_zero => {
+                    Some((IntrinsicKind::Print, None))
+                }
                 ("isinstance", 2) => {
                     if let Some(IrOp::LoadGlobal(tname)) = defs.get(&args[1]).copied()
                         && clean.clean_builtins.contains(tname)
@@ -218,12 +224,30 @@ fn find_intrinsic_sites(func: &IrFunction, clean: &CleanGlobals) -> Vec<Intrinsi
     sites
 }
 
+pub(super) fn lower_direct_fast_prints(func: &mut IrFunction, clean: &CleanGlobals) -> bool {
+    let sites: Vec<IntrinsicSite> = find_intrinsic_sites(func, clean)
+        .into_iter()
+        .filter(|s| matches!(s.kind, IntrinsicKind::Print))
+        .collect();
+    if sites.is_empty() {
+        return false;
+    }
+    apply_intrinsic_sites(func, sites, clean)
+}
+
 pub(super) fn lower_guarded_intrinsics(func: &mut IrFunction, clean: &CleanGlobals) -> bool {
     let sites = find_intrinsic_sites(func, clean);
     if sites.is_empty() {
         return false;
     }
+    apply_intrinsic_sites(func, sites, clean)
+}
 
+fn apply_intrinsic_sites(
+    func: &mut IrFunction,
+    sites: Vec<IntrinsicSite>,
+    clean: &CleanGlobals,
+) -> bool {
     // Count uses of every value to know which `LoadGlobal` / `GetAttr` ops become dead once rewritten.
     let mut use_counts: FxHashMap<ValueId, u32> = FxHashMap::default();
     for bb in &func.blocks {
@@ -296,16 +320,20 @@ pub(super) fn lower_guarded_intrinsics(func: &mut IrFunction, clean: &CleanGloba
         });
     }
     let mut reuse_flags = vec![false; sites.len()];
-    for si in 1..sites.len() {
-        let target_bb = BlockId(sites[si].bb_idx as u32);
-        if is_straight_line_epoch_safe(
-            func,
-            &pred_cnt,
-            sites[si - 1].cont_bb,
-            target_bb,
-            sites[si].inst_idx,
-        ) {
-            reuse_flags[si] = true;
+    if !clean.epoch_provably_zero {
+        for si in 1..sites.len() {
+            let target_bb = BlockId(sites[si].bb_idx as u32);
+            if !matches!(sites[si - 1].kind, IntrinsicKind::Print)
+                && is_straight_line_epoch_safe(
+                    func,
+                    &pred_cnt,
+                    sites[si - 1].cont_bb,
+                    target_bb,
+                    sites[si].inst_idx,
+                )
+            {
+                reuse_flags[si] = true;
+            }
         }
     }
     let any_reuse = reuse_flags.iter().any(|&b| b);
@@ -326,7 +354,7 @@ pub(super) fn lower_guarded_intrinsics(func: &mut IrFunction, clean: &CleanGloba
     for (si, site) in sites.iter().enumerate() {
         let store_ep = epoch_loc.filter(|_| reuse_flags.get(si + 1).copied().unwrap_or(false));
         let load_ep = if reuse_flags[si] { epoch_loc } else { None };
-        rewrite_single_intrinsic(func, site, load_ep, store_ep);
+        rewrite_single_intrinsic(func, site, load_ep, store_ep, clean.epoch_provably_zero);
     }
 
     // Eliminate `SetLine(ln)` on intrinsic-only fast paths when `ln` has ZERO remaining raising

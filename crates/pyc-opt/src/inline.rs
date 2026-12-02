@@ -13,15 +13,20 @@ use pyc_ir::{
 
 use crate::passes::visit_op_uses_mut_pub;
 
-/// Maximum IR instruction count for a callee to be eligible for inlining.
+/// Default maximum IR instruction count for a callee to be eligible for inlining (Tier 1/2).
 const MAX_INLINE_INSTS: usize = 64;
 /// Maximum basic block count for a callee to be eligible for inlining.
 const MAX_INLINE_BLOCKS: usize = 32;
 
-/// Runs bounded small-function inlining across `module` (up to 2 rounds).
+/// Runs bounded small-function inlining across `module` with default Tier 1/2 budget (64 insts, 2 rounds).
 pub fn inline_module(module: &mut IrModule) {
+    inline_module_with_budget(module, MAX_INLINE_INSTS, 2);
+}
+
+/// Runs bounded small-function inlining across `module` with caller-configured instruction and round budgets.
+pub fn inline_module_with_budget(module: &mut IrModule, max_insts: usize, max_rounds: usize) {
     crate::specialize::mark_pure_functions(module);
-    for _round in 0..2 {
+    for _round in 0..max_rounds {
         let mut any_inlined = false;
         let fn_count = module.functions.len();
         for caller_idx in 0..fn_count {
@@ -29,7 +34,8 @@ pub fn inline_module(module: &mut IrModule) {
             // Find the first eligible `CallDirect` site in this caller (up to 6 sites per round).
             let mut sites_done = 0usize;
             while sites_done < 6 {
-                let candidate = find_inline_site(&module.functions[caller_idx], caller_id, module);
+                let candidate =
+                    find_inline_site(&module.functions[caller_idx], caller_id, module, max_insts);
                 let Some((bb_idx, inst_idx, target_id)) = candidate else {
                     break;
                 };
@@ -45,7 +51,12 @@ pub fn inline_module(module: &mut IrModule) {
     }
 }
 
-fn is_inline_eligible(caller_id: FuncId, callee: &IrFunction, module: &IrModule) -> bool {
+fn is_inline_eligible(
+    caller_id: FuncId,
+    callee: &IrFunction,
+    module: &IrModule,
+    max_insts: usize,
+) -> bool {
     if callee.id == caller_id
         || callee.id == module.entry
         || callee.is_specialized
@@ -74,18 +85,19 @@ fn is_inline_eligible(caller_id: FuncId, callee: &IrFunction, module: &IrModule)
     for bb in &callee.blocks {
         for inst in &bb.insts {
             inst_count += 1;
-            if inst_count > MAX_INLINE_INSTS {
+            if inst_count > max_insts {
                 return false;
             }
             match &inst.op {
                 // Do not inline recursive calls, generators, explicit raise/assert sites, or
                 // functions containing calls (preserving exact Python traceback frames!).
-                // Pure leaf helpers still inline bottom-up across the 2 rounds.
+                // Pure leaf helpers still inline bottom-up across rounds.
                 IrOp::MakeGenerator { .. }
                 | IrOp::GenSuspend { .. }
                 | IrOp::GenGetState(_)
                 | IrOp::Raise(_)
                 | IrOp::RaiseFrom(_, _)
+                | IrOp::RaiseStatic { .. }
                 | IrOp::PushHandledExc(_)
                 | IrOp::PopHandledExc
                 | IrOp::FrameSetLocal(_, _)
@@ -104,6 +116,7 @@ fn find_inline_site(
     caller: &IrFunction,
     caller_id: FuncId,
     module: &IrModule,
+    max_insts: usize,
 ) -> Option<(usize, usize, FuncId)> {
     // Avoid bloating already-huge callers.
     let caller_insts: usize = caller.blocks.iter().map(|b| b.insts.len()).sum();
@@ -140,7 +153,7 @@ fn find_inline_site(
                 && let Some(callee) = module.functions.get(target_id.index())
                 && args.len() == callee.param_types.len()
                 && inst.ty == callee.return_type
-                && is_inline_eligible(caller_id, callee, module)
+                && is_inline_eligible(caller_id, callee, module, max_insts)
                 && !(caller_id == module.entry && has_loop(callee))
                 && !(defer_pure_into_impure_loop && callee.is_pure)
             {

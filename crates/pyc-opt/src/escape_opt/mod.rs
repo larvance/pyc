@@ -2,6 +2,7 @@
 //! generator fusion, and fast list-iterator loop specialization.
 
 mod closure_inline;
+mod container_sroa;
 mod gen_fuse;
 mod gen_parse;
 mod gen_sum;
@@ -11,6 +12,7 @@ mod list_sroa;
 use pyc_ir::{IrFunction, IrModule, IrOp};
 
 use self::closure_inline::inline_closures_module;
+pub use self::container_sroa::{collapse_identical_return_branches, sroa_containers_and_cells};
 use self::gen_sum::fuse_generators_module;
 use self::list_iter::optimize_list_iter_loops;
 use self::list_sroa::eliminate_tuples_and_lists;

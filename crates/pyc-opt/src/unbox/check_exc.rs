@@ -65,25 +65,36 @@ pub fn eliminate_redundant_check_exc(module: &mut IrModule) {
         let const_floats = collect_const_floats(func);
         for bb in &mut func.blocks {
             let mut may_have_raised = is_coro_resume;
+            let mut definitely_raised = false;
             for inst in &mut bb.insts {
                 match &inst.op {
                     IrOp::CheckExc => {
-                        if !may_have_raised {
+                        if definitely_raised {
+                            inst.op = IrOp::ConstBool(true);
+                        } else if !may_have_raised {
                             inst.op = IrOp::ConstBool(false);
                         }
                         may_have_raised = false;
+                        definitely_raised = false;
                     }
                     IrOp::ClearExc => {
                         may_have_raised = false;
+                        definitely_raised = false;
+                    }
+                    IrOp::RaiseStatic { .. } => {
+                        may_have_raised = true;
+                        definitely_raised = true;
                     }
                     IrOp::CallDirect { func: target, .. } => {
                         if target.index() >= n || can_raise[target.index()] {
                             may_have_raised = true;
                         }
+                        definitely_raised = false;
                     }
                     other => {
                         if op_may_raise(other, &const_ints, &const_floats) {
                             may_have_raised = true;
+                            definitely_raised = false;
                         }
                     }
                 }

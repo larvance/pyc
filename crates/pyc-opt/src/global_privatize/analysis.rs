@@ -197,6 +197,14 @@ pub fn analyze_module_env(module: &IrModule) -> ModuleEnvAnalysis {
         })
         .unwrap_or_default();
 
+    let has_any_class = module.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i.op, IrOp::MakeClass { .. }))
+        })
+    });
+
     for (fi, func) in module.functions.iter().enumerate() {
         let is_entry = fi == entry_idx;
         if func.frame_layout.is_some() {
@@ -254,7 +262,7 @@ pub fn analyze_module_env(module: &IrModule) -> ModuleEnvAnalysis {
                         if is_python_builtin_name(name) {
                             has_shadowed_builtin = true;
                         }
-                        if !is_non_callable_val(*val, &def_op) {
+                        if !is_non_callable_val(*val, &def_op, !has_any_class, 0) {
                             non_primitive_store.insert(name.clone());
                         }
                     }
@@ -338,38 +346,72 @@ fn is_load_of_local(mut v: ValueId, target_loc: u32, def_op: &FxHashMap<ValueId,
 
 /// Returns `true` if `v` is provably a non-callable Python object (so overwriting a global
 /// holding `v` can never trip `is_callable_obj(rt, prev)` in `store_global_name`).
-fn is_non_callable_val(mut v: ValueId, def_op: &FxHashMap<ValueId, &IrOp>) -> bool {
-    for _ in 0..4 {
-        match def_op.get(&v).copied() {
-            Some(IrOp::Copy(s)) => v = *s,
-            Some(
-                IrOp::ConstInt(_)
-                | IrOp::ConstFloat(_)
-                | IrOp::ConstBool(_)
-                | IrOp::ConstNone
-                | IrOp::ConstBigInt(_)
-                | IrOp::ConstStr(_)
-                | IrOp::ConstBytes(_)
-                | IrOp::ConstComplex(_)
-                | IrOp::BoxInt(_)
-                | IrOp::BoxFloat(_)
-                | IrOp::BoxBool(_)
-                | IrOp::MakeList(_)
-                | IrOp::MakeTuple(_)
-                | IrOp::MakeSet(_)
-                | IrOp::MakeDict(_)
-                | IrOp::MakeSlice(_, _, _)
-                | IrOp::StrConcat(_)
-                | IrOp::FormatValue { .. }
-                | IrOp::FastLen(_)
-                | IrOp::FastOrd(_)
-                | IrOp::FastChr(_)
-                | IrOp::IsInstanceBuiltin(_, _),
-            ) => return true,
-            _ => return false,
-        }
+fn is_non_callable_val(
+    v: ValueId,
+    def_op: &FxHashMap<ValueId, &IrOp>,
+    no_user_classes: bool,
+    depth: u8,
+) -> bool {
+    if depth > 4 {
+        return false;
     }
-    false
+    match def_op.get(&v).copied() {
+        Some(IrOp::Copy(s)) => is_non_callable_val(*s, def_op, no_user_classes, depth + 1),
+        Some(IrOp::UnpackGet(seq, _)) => match def_op.get(seq).copied() {
+            Some(IrOp::MakeTuple(elems) | IrOp::MakeList(elems)) => elems
+                .iter()
+                .all(|e| is_non_callable_val(*e, def_op, no_user_classes, depth + 1)),
+            _ => false,
+        },
+        Some(
+            IrOp::ConstInt(_)
+            | IrOp::ConstFloat(_)
+            | IrOp::ConstBool(_)
+            | IrOp::ConstNone
+            | IrOp::ConstBigInt(_)
+            | IrOp::ConstStr(_)
+            | IrOp::ConstBytes(_)
+            | IrOp::ConstComplex(_)
+            | IrOp::BoxInt(_)
+            | IrOp::BoxFloat(_)
+            | IrOp::BoxBool(_)
+            | IrOp::IntAdd(_, _)
+            | IrOp::IntSub(_, _)
+            | IrOp::IntMul(_, _)
+            | IrOp::IntFloorDiv(_, _)
+            | IrOp::IntMod(_, _)
+            | IrOp::CheckedIntAdd(_, _)
+            | IrOp::CheckedIntSub(_, _)
+            | IrOp::CheckedIntMul(_, _)
+            | IrOp::FloatAdd(_, _)
+            | IrOp::FloatSub(_, _)
+            | IrOp::FloatMul(_, _)
+            | IrOp::FloatDiv(_, _)
+            | IrOp::MakeList(_)
+            | IrOp::MakeTuple(_)
+            | IrOp::MakeSet(_)
+            | IrOp::MakeDict(_)
+            | IrOp::MakeSlice(_, _, _)
+            | IrOp::UnpackSlice(_, _, _)
+            | IrOp::StrConcat(_)
+            | IrOp::FormatValue { .. }
+            | IrOp::FastLen(_)
+            | IrOp::FastOrd(_)
+            | IrOp::FastChr(_)
+            | IrOp::SeqLen(_)
+            | IrOp::IsSequence(_)
+            | IrOp::IsMapping(_)
+            | IrOp::IsInstanceBuiltin(_, _),
+        ) => true,
+        Some(
+            IrOp::DynBinOp(_, _, _)
+            | IrOp::DynInplaceBinOp(_, _, _)
+            | IrOp::DynUnaryOp(_, _)
+            | IrOp::DynCmp(_, _, _)
+            | IrOp::DynTruthy(_),
+        ) if no_user_classes => true,
+        _ => false,
+    }
 }
 
 fn compute_fn_global_mutation(module: &IrModule, env: &mut ModuleEnvAnalysis) {
