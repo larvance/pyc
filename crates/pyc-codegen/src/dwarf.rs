@@ -225,23 +225,39 @@ pub fn emit_dwarf_sections(
         .write(&mut sections)
         .map_err(|e| format!("DWARF write error: {e}"))?;
 
-    // First pass: register all non-empty DWARF sections and record their ELF section IDs.
+    let format = product.object.format();
+    if format == object::BinaryFormat::Coff {
+        // Windows COFF uses CodeView (`.debug$S`/`.debug$T`), emitted by the LLVM backend when `-g` is set.
+        return Ok(());
+    }
+    let is_macho = format == object::BinaryFormat::MachO;
+
+    // First pass: register all non-empty DWARF sections and record their object section IDs.
     let mut sec_map: FxHashMap<SectionId, ObjSectionId> = FxHashMap::default();
     let _: Result<(), String> = sections.for_each_mut(|id, data| {
         let slice = data.writer.slice();
         if slice.is_empty() {
             return Ok(());
         }
-        let sec_name = id.name().as_bytes().to_vec();
+        let (segment, sec_name) = if is_macho {
+            let macho_name = id
+                .name()
+                .strip_prefix('.')
+                .map(|rest| format!("__{rest}"))
+                .unwrap_or_else(|| id.name().to_owned());
+            (b"__DWARF".to_vec(), macho_name.into_bytes())
+        } else {
+            (Vec::new(), id.name().as_bytes().to_vec())
+        };
         let obj_sec = product
             .object
-            .add_section(Vec::new(), sec_name, SectionKind::Debug);
+            .add_section(segment, sec_name, SectionKind::Debug);
         product.object.append_section_data(obj_sec, slice, 1);
         sec_map.insert(id, obj_sec);
         Ok(())
     });
 
-    // Second pass: apply all ELF relocations between DWARF sections and code symbols.
+    // Second pass: apply relocations between DWARF sections and code symbols.
     sections.for_each_mut(|id, data| -> Result<(), String> {
         let Some(&obj_sec) = sec_map.get(&id) else {
             return Ok(());
@@ -255,6 +271,12 @@ pub fn emit_dwarf_sections(
                     sym
                 }
                 RelocationTarget::Section(target_sec_id) => {
+                    if is_macho {
+                        // In Mach-O relocatable objects, DWARF intra-section offsets (`.debug_abbrev`,
+                        // `.debug_str`, `.debug_line`) are encoded directly as section-relative values
+                        // without ELF-style section-symbol relocations.
+                        continue;
+                    }
                     let Some(&target_obj_sec) = sec_map.get(&target_sec_id) else {
                         continue;
                     };

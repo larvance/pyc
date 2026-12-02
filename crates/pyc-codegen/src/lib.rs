@@ -3,6 +3,9 @@
 
 pub mod dwarf;
 pub mod lower_clif;
+pub mod macos;
+
+pub use macos::{MACHO_FAT_MAGIC, MacOsLinkPlan, build_macos_link_plan, write_macho_universal_fat};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

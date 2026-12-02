@@ -181,15 +181,104 @@ mod sys_poll {
         }
         Ok(out)
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn kqueue_create() -> io::Result<i32> {
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
+        }
+        Ok(fd)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn kqueue_ctl_raw(kqfd: i32, fd: i32, filter: i16, flags: u16) -> io::Result<()> {
+        let change = libc::kevent {
+            ident: fd as libc::uintptr_t,
+            filter,
+            flags,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc =
+            unsafe { libc::kevent(kqfd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn kqueue_wait_raw(
+        kqfd: i32,
+        max_events: usize,
+        timeout_ms: i32,
+    ) -> io::Result<Vec<(i32, i16)>> {
+        let cap = max_events.clamp(1, 1024);
+        let mut evs = vec![
+            libc::kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            cap
+        ];
+        let ts = if timeout_ms >= 0 {
+            Some(libc::timespec {
+                tv_sec: (timeout_ms / 1000) as libc::time_t,
+                tv_nsec: ((timeout_ms % 1000) as libc::c_long) * 1_000_000,
+            })
+        } else {
+            None
+        };
+        let ts_ptr = ts
+            .as_ref()
+            .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+        let n = loop {
+            let rc = unsafe {
+                libc::kevent(
+                    kqfd,
+                    std::ptr::null(),
+                    0,
+                    evs.as_mut_ptr(),
+                    cap as libc::c_int,
+                    ts_ptr,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break rc as usize;
+        };
+        let mut out = Vec::with_capacity(n);
+        for ev in evs.into_iter().take(n) {
+            out.push((ev.ident as i32, ev.filter));
+        }
+        Ok(out)
+    }
 }
 
 // =========================================================================
-// Shared Event-Driven OS Reactor (`OsReactor`) for `asyncio_mod` & `EpollSelector`
+// Shared Event-Driven OS Reactor (`OsReactor`) for `asyncio_mod` & Selectors
 // =========================================================================
 
 pub(crate) struct OsReactor {
     #[cfg(target_os = "linux")]
     epfd: i32,
+    #[cfg(target_os = "macos")]
+    kqfd: i32,
     wake_r: i32,
     wake_w: i32,
     registered: Mutex<BTreeMap<i32, u32>>,
@@ -228,7 +317,36 @@ impl OsReactor {
             })
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let kqfd = match sys_poll::kqueue_create() {
+                Ok(fd) => fd,
+                Err(e) => {
+                    sys_poll::close_fd(wake_r);
+                    sys_poll::close_fd(wake_w);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = sys_poll::kqueue_ctl_raw(
+                kqfd,
+                wake_r,
+                libc::EVFILT_READ,
+                libc::EV_ADD | libc::EV_ENABLE,
+            ) {
+                sys_poll::close_fd(kqfd);
+                sys_poll::close_fd(wake_r);
+                sys_poll::close_fd(wake_w);
+                return Err(e);
+            }
+            Ok(Self {
+                kqfd,
+                wake_r,
+                wake_w,
+                registered: Mutex::new(BTreeMap::new()),
+            })
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Ok(Self {
                 wake_r,
@@ -248,6 +366,17 @@ impl OsReactor {
                 #[cfg(target_os = "linux")]
                 {
                     let _ = sys_poll::epoll_ctl_raw(self.epfd, libc::EPOLL_CTL_DEL, fd, 0);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ =
+                        sys_poll::kqueue_ctl_raw(self.kqfd, fd, libc::EVFILT_READ, libc::EV_DELETE);
+                    let _ = sys_poll::kqueue_ctl_raw(
+                        self.kqfd,
+                        fd,
+                        libc::EVFILT_WRITE,
+                        libc::EV_DELETE,
+                    );
                 }
             }
             return Ok(());
@@ -278,7 +407,32 @@ impl OsReactor {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = existed;
+            if (mask & EVENT_READ) != 0 {
+                sys_poll::kqueue_ctl_raw(
+                    self.kqfd,
+                    fd,
+                    libc::EVFILT_READ,
+                    libc::EV_ADD | libc::EV_ENABLE,
+                )?;
+            } else {
+                let _ = sys_poll::kqueue_ctl_raw(self.kqfd, fd, libc::EVFILT_READ, libc::EV_DELETE);
+            }
+            if (mask & EVENT_WRITE) != 0 {
+                sys_poll::kqueue_ctl_raw(
+                    self.kqfd,
+                    fd,
+                    libc::EVFILT_WRITE,
+                    libc::EV_ADD | libc::EV_ENABLE,
+                )?;
+            } else {
+                let _ =
+                    sys_poll::kqueue_ctl_raw(self.kqfd, fd, libc::EVFILT_WRITE, libc::EV_DELETE);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = existed;
         }
@@ -323,7 +477,26 @@ impl OsReactor {
             Ok(out)
         }
 
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            let raw = sys_poll::kqueue_wait_raw(self.kqfd, 256, timeout_ms)?;
+            let mut merged: BTreeMap<i32, u32> = BTreeMap::new();
+            for (fd, filter) in raw {
+                if fd == self.wake_r {
+                    sys_poll::drain_wakeup_pipe(self.wake_r);
+                    continue;
+                }
+                let entry = merged.entry(fd).or_insert(0);
+                if filter == libc::EVFILT_READ {
+                    *entry |= EVENT_READ;
+                } else if filter == libc::EVFILT_WRITE {
+                    *entry |= EVENT_WRITE;
+                }
+            }
+            Ok(merged.into_iter().filter(|&(_, m)| m != 0).collect())
+        }
+
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
         {
             let mut pfds = Vec::new();
             if self.wake_r >= 0 {
@@ -378,6 +551,8 @@ impl Drop for OsReactor {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         sys_poll::close_fd(self.epfd);
+        #[cfg(target_os = "macos")]
+        sys_poll::close_fd(self.kqfd);
         #[cfg(unix)]
         {
             sys_poll::close_fd(self.wake_r);
@@ -1339,8 +1514,22 @@ pub(crate) fn build_selectors_module() -> PyVal {
     let epoll_sel = make_fn("EpollSelector", |_, _| {
         make_selector_instance("EpollSelector", cfg!(target_os = "linux"))
     });
+    let kqueue_sel = make_fn("KqueueSelector", |_, _| {
+        make_selector_instance("KqueueSelector", cfg!(target_os = "macos"))
+    });
     let default_sel = make_fn("DefaultSelector", |_, _| {
-        make_selector_instance("EpollSelector", cfg!(target_os = "linux"))
+        #[cfg(target_os = "linux")]
+        {
+            make_selector_instance("EpollSelector", true)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            make_selector_instance("KqueueSelector", true)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            make_selector_instance("SelectSelector", false)
+        }
     });
 
     let mut attrs = vec![
@@ -1355,6 +1544,10 @@ pub(crate) fn build_selectors_module() -> PyVal {
     attrs.push(("EpollSelector".to_owned(), epoll_sel));
     #[cfg(not(target_os = "linux"))]
     let _ = epoll_sel;
+    #[cfg(target_os = "macos")]
+    attrs.push(("KqueueSelector".to_owned(), kqueue_sel));
+    #[cfg(not(target_os = "macos"))]
+    let _ = kqueue_sel;
 
     make_module("selectors", attrs)
 }

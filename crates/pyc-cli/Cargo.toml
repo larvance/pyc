@@ -18,6 +18,7 @@ pyc-lexer.workspace = true
 pyc-linker.workspace = true
 pyc-parser.workspace = true
 pyc-source.workspace = true
+pyc-sys.workspace = true
 
 [dev-dependencies]
 pyc-bench = { path = "../pyc-bench" }

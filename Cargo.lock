@@ -993,6 +993,7 @@ dependencies = [
  "pyc-linker",
  "pyc-parser",
  "pyc-source",
+ "pyc-sys",
 ]
 
 [[package]]
