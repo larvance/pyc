@@ -8,6 +8,7 @@ mod collections_mod;
 mod ctypes_ffi;
 mod data_mod;
 mod datetime_mod;
+mod importlib_mod;
 mod introspect_mod;
 mod io_mod;
 mod iter_func_mod;
@@ -21,18 +22,23 @@ mod ssl_mod;
 mod sys_net_mod;
 mod typing_inspect_mod;
 mod unittest_mod;
+mod web_data_mod;
+mod web_http_mod;
 mod zlib_ffi;
 
 use std::sync::Arc;
 
 use pyc_rt::heap::{NativeFnWrapper, NativePayload, PyObject, with_rt, with_rt_mut};
-use pyc_rt::hooks::{register_open_hook, register_stdlib_import_hook};
+use pyc_rt::hooks::{
+    register_importlib_path_hook, register_open_hook, register_stdlib_import_hook,
+};
 use pyc_rt::ops;
 use pyc_rt::val::PyVal;
 
-/// Registers all `pyc-stdlib` hooks (`import` loader + builtin `open()`) into `pyc-rt`.
+/// Registers all `pyc-stdlib` hooks (`import` loader + PEP 451/420 path hook + builtin `open()`) into `pyc-rt`.
 pub fn init_stdlib() {
     register_stdlib_import_hook(stdlib_import_hook);
+    register_importlib_path_hook(importlib_mod::importlib_path_hook);
     register_open_hook(io_mod::builtin_open);
 }
 
@@ -98,6 +104,35 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "argparse" => Some(sys_net_mod::build_argparse_module()),
         "unittest" => Some(unittest_mod::build_unittest_module()),
         "unittest.mock" => Some(unittest_mod::build_unittest_mock_module()),
+        "http" => Some(web_http_mod::build_http_module()),
+        "http.client" => Some(web_http_mod::build_http_client_module()),
+        "http.server" => Some(web_http_mod::build_http_server_module()),
+        "urllib" => Some(web_http_mod::build_urllib_pkg_module()),
+        "urllib.parse" => Some(web_http_mod::build_urllib_parse_module()),
+        "urllib.error" => Some(web_http_mod::build_urllib_error_module()),
+        "urllib.request" => Some(web_http_mod::build_urllib_request_module()),
+        "email" => Some(web_data_mod::build_email_module()),
+        "email.message" => Some(web_data_mod::build_email_message_module()),
+        "email.parser" => Some(web_data_mod::build_email_parser_module()),
+        "email.policy" => Some(web_data_mod::build_email_policy_module()),
+        "email.utils" => Some(web_data_mod::build_email_utils_module()),
+        "xml" | "xml.etree" => Some(web_data_mod::build_xml_pkg_module(name)),
+        "xml.etree.ElementTree" => Some(web_data_mod::build_xml_etree_module()),
+        "html" => Some(web_data_mod::build_html_module()),
+        "html.parser" => Some(web_data_mod::build_html_parser_module()),
+        "html.entities" => Some(web_data_mod::build_html_entities_module()),
+        "ipaddress" => Some(web_data_mod::build_ipaddress_module()),
+        "uuid" => Some(web_data_mod::build_uuid_module()),
+        "secrets" => Some(web_data_mod::build_secrets_module()),
+        "hmac" => Some(web_data_mod::build_hmac_module()),
+        "types" => Some(importlib_mod::build_types_module()),
+        "zipimport" => Some(importlib_mod::build_zipimport_module()),
+        "importlib" => Some(importlib_mod::build_importlib_module()),
+        "importlib.machinery" => Some(importlib_mod::build_importlib_machinery_module()),
+        "importlib.util" => Some(importlib_mod::build_importlib_util_module()),
+        "importlib.abc" => Some(importlib_mod::build_importlib_abc_module()),
+        "importlib.resources" => Some(importlib_mod::build_importlib_resources_module()),
+        "importlib.metadata" => Some(importlib_mod::build_importlib_metadata_module()),
         "zlib" => Some(zlib_ffi::build_zlib_module()),
         "ctypes" | "_ctypes" => Some(ctypes_ffi::build_ctypes_module(name)),
         _ => None,

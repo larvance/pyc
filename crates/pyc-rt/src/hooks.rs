@@ -64,7 +64,11 @@ pub type BufferAcquireHook = fn(obj: PyVal) -> Option<PyBufferView>;
 /// Hook constructing a Python `memoryview(obj)`.
 pub type MemoryViewHook = fn(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal;
 
+/// Hook for PEP 451/420 `sys.path_hooks`, `zipimport`, and namespace package resolution.
+pub type ImportlibPathHook = fn(fullname: &str, parent_path: Option<PyVal>) -> Option<PyVal>;
+
 static STDLIB_IMPORT_HOOK: OnceLock<ModuleLoaderHook> = OnceLock::new();
+static IMPORTLIB_PATH_HOOK: OnceLock<ImportlibPathHook> = OnceLock::new();
 static JIT_EVAL_HOOK: OnceLock<EvalHook> = OnceLock::new();
 static JIT_IMPORT_HOOK: OnceLock<ModuleLoaderHook> = OnceLock::new();
 static NATIVE_CAPI_IMPORT_HOOK: OnceLock<ModuleLoaderHook> = OnceLock::new();
@@ -85,6 +89,11 @@ pub fn alloc_jit_func_id_block(count: u32) -> u32 {
 /// Registers the `pyc-stdlib` module loader hook (idempotent).
 pub fn register_stdlib_import_hook(hook: ModuleLoaderHook) {
     let _ = STDLIB_IMPORT_HOOK.set(hook);
+}
+
+/// Registers the `pyc-stdlib` PEP 451/420 path-hooks / `zipimport` / namespace importer (idempotent).
+pub fn register_importlib_path_hook(hook: ImportlibPathHook) {
+    let _ = IMPORTLIB_PATH_HOOK.set(hook);
 }
 
 /// Registers the `pyc-stdlib` `open()` implementation (idempotent).
@@ -246,17 +255,19 @@ pub fn current_globals_frame() -> Option<PyVal> {
 /// Pushes a module or dict onto the active thread's globals stack.
 #[inline]
 pub fn push_globals_frame(g: PyVal) {
-    inc_ref(g);
-    with_thread_mut(|ts| ts.globals_stack.push(Some(g)));
+    let target = unwrap_module_dict(g).unwrap_or(g);
+    inc_ref(target);
+    with_thread_mut(|ts| ts.globals_stack.push(Some(target)));
 }
 
 /// Pushes an optional globals namespace (`None` = `__main__`, `Some(ns)` = module/dict).
 #[inline]
 pub fn push_globals_frame_opt(g: Option<PyVal>) {
-    if let Some(v) = g {
+    let target = g.map(|v| unwrap_module_dict(v).unwrap_or(v));
+    if let Some(v) = target {
         inc_ref(v);
     }
-    with_thread_mut(|ts| ts.globals_stack.push(g));
+    with_thread_mut(|ts| ts.globals_stack.push(target));
 }
 
 /// Pops the top globals container from the active thread's globals stack.
@@ -533,7 +544,251 @@ pub fn sync_dict_into_main_globals(src_dict: PyVal) {
     }
 }
 
+struct LiveModuleRef(PyVal);
+
+impl Drop for LiveModuleRef {
+    fn drop(&mut self) {
+        dec_ref(self.0);
+    }
+}
+
+/// Unwraps a live `ModuleDict` proxy back to its backing `PyObject::Module`.
+pub fn unwrap_module_dict(v: PyVal) -> Option<PyVal> {
+    let id = v.as_obj()?;
+    crate::arena::with_obj(id, |o| match o {
+        PyObject::NativeObj {
+            type_name, payload, ..
+        } if type_name == "ModuleDict" => payload.0.downcast_ref::<LiveModuleRef>().map(|r| r.0),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// Returns a live mutable dict-like view over a `PyObject::Module`'s attribute table so
+/// `exec(src, mod.__dict__)` and `mod.__dict__['k'] = v` directly mutate the module.
+pub fn live_module_dict_view(mod_val: PyVal) -> PyVal {
+    inc_ref(mod_val);
+    let mod_ref = Arc::new(LiveModuleRef(mod_val));
+    let mk = |name: &str, f: NativeCallback| {
+        let v = crate::heap::alloc(PyObject::NativeFn {
+            name: name.to_owned(),
+            func: crate::heap::NativeFnWrapper(f),
+        });
+        inc_ref(v);
+        v
+    };
+    let snap = |m: PyVal| -> Vec<(String, PyVal)> {
+        m.as_obj()
+            .and_then(|id| {
+                crate::arena::with_obj(id, |o| match o {
+                    PyObject::Module { attrs, .. } => Some(attrs.to_vec()),
+                    _ => None,
+                })
+                .flatten()
+            })
+            .unwrap_or_default()
+    };
+
+    let r1 = Arc::clone(&mod_ref);
+    let getitem = mk(
+        "__getitem__",
+        Arc::new(move |args, _| {
+            let key = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            lookup_in_namespace(r1.0, &key)
+                .unwrap_or_else(|| crate::heap::raise_msg("KeyError", format!("'{key}'")))
+        }),
+    );
+    let r2 = Arc::clone(&mod_ref);
+    let setitem = mk(
+        "__setitem__",
+        Arc::new(move |args, _| {
+            if args.len() >= 2 {
+                let key = fmt::py_str(args[0]);
+                store_in_namespace(r2.0, &key, args[1]);
+            }
+            PyVal::NONE
+        }),
+    );
+    let r3 = Arc::clone(&mod_ref);
+    let delitem = mk(
+        "__delitem__",
+        Arc::new(move |args, _| {
+            if let Some(&k) = args.first() {
+                let key = fmt::py_str(k);
+                if !del_in_namespace(r3.0, &key) {
+                    return crate::heap::raise_msg("KeyError", format!("'{key}'"));
+                }
+            }
+            PyVal::NONE
+        }),
+    );
+    let r4 = Arc::clone(&mod_ref);
+    let contains = mk(
+        "__contains__",
+        Arc::new(move |args, _| {
+            let key = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            PyVal::from_bool(lookup_in_namespace(r4.0, &key).is_some())
+        }),
+    );
+    let r5 = Arc::clone(&mod_ref);
+    let len_fn = mk(
+        "__len__",
+        Arc::new(move |_, _| crate::heap::make_int(snap(r5.0).len() as i64)),
+    );
+    let r6 = Arc::clone(&mod_ref);
+    let iter_fn = mk(
+        "__iter__",
+        Arc::new(move |_, _| {
+            let ks: Vec<PyVal> = snap(r6.0)
+                .into_iter()
+                .map(|(k, _)| crate::heap::make_str(k))
+                .collect();
+            ops::py_get_iter(crate::heap::make_list(ks))
+        }),
+    );
+    let r7 = Arc::clone(&mod_ref);
+    let get_fn = mk(
+        "get",
+        Arc::new(move |args, _| {
+            let key = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            let default = args.get(1).copied().unwrap_or(PyVal::NONE);
+            lookup_in_namespace(r7.0, &key).unwrap_or(default)
+        }),
+    );
+    let r8 = Arc::clone(&mod_ref);
+    let keys_fn = mk(
+        "keys",
+        Arc::new(move |_, _| {
+            let ks: Vec<PyVal> = snap(r8.0)
+                .into_iter()
+                .map(|(k, _)| crate::heap::make_str(k))
+                .collect();
+            crate::heap::make_list(ks)
+        }),
+    );
+    let r9 = Arc::clone(&mod_ref);
+    let values_fn = mk(
+        "values",
+        Arc::new(move |_, _| {
+            let vs: Vec<PyVal> = snap(r9.0).into_iter().map(|(_, v)| v).collect();
+            crate::heap::make_list(vs)
+        }),
+    );
+    let r10 = Arc::clone(&mod_ref);
+    let items_fn = mk(
+        "items",
+        Arc::new(move |_, _| {
+            let ps: Vec<PyVal> = snap(r10.0)
+                .into_iter()
+                .map(|(k, v)| {
+                    crate::heap::alloc(PyObject::Tuple(vec![crate::heap::make_str(k), v]))
+                })
+                .collect();
+            crate::heap::make_list(ps)
+        }),
+    );
+    let r11 = Arc::clone(&mod_ref);
+    let update_fn = mk(
+        "update",
+        Arc::new(move |args, kw| {
+            if let Some(&src) = args.first() {
+                if let Some(m2) = unwrap_module_dict(src) {
+                    for (k, v) in snap(m2) {
+                        store_in_namespace(r11.0, &k, v);
+                    }
+                } else if let Some(pairs) = src.as_obj().and_then(|id| {
+                    crate::arena::with_obj(id, |o| match o {
+                        PyObject::Dict(d) => Some(d.pairs_vec()),
+                        _ => None,
+                    })
+                    .flatten()
+                }) {
+                    for (k, v) in pairs {
+                        store_in_namespace(r11.0, &fmt::py_str(k), v);
+                    }
+                } else {
+                    for item in ops::collect_iterable(src) {
+                        let kv = ops::collect_iterable(item);
+                        if kv.len() == 2 {
+                            store_in_namespace(r11.0, &fmt::py_str(kv[0]), kv[1]);
+                        }
+                    }
+                }
+            }
+            for (k, v) in kw {
+                store_in_namespace(r11.0, k, *v);
+            }
+            PyVal::NONE
+        }),
+    );
+    let r12 = Arc::clone(&mod_ref);
+    let pop_fn = mk(
+        "pop",
+        Arc::new(move |args, _| {
+            let key = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            if let Some(val) = lookup_in_namespace(r12.0, &key) {
+                inc_ref(val);
+                let _ = del_in_namespace(r12.0, &key);
+                return val;
+            }
+            if let Some(&default) = args.get(1) {
+                return default;
+            }
+            crate::heap::raise_msg("KeyError", format!("'{key}'"))
+        }),
+    );
+    let r13 = Arc::clone(&mod_ref);
+    let setdefault_fn = mk(
+        "setdefault",
+        Arc::new(move |args, _| {
+            let key = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+            let default = args.get(1).copied().unwrap_or(PyVal::NONE);
+            if let Some(v) = lookup_in_namespace(r13.0, &key) {
+                return v;
+            }
+            store_in_namespace(r13.0, &key, default);
+            default
+        }),
+    );
+    let r14 = Arc::clone(&mod_ref);
+    let copy_fn = mk(
+        "copy",
+        Arc::new(move |_, _| crate::heap::make_str_dict(&snap(r14.0))),
+    );
+    let r15 = Arc::clone(&mod_ref);
+    let repr_fn = mk(
+        "__repr__",
+        Arc::new(move |_, _| {
+            let d = crate::heap::make_str_dict(&snap(r15.0));
+            crate::heap::make_str(fmt::py_repr(d))
+        }),
+    );
+
+    crate::heap::alloc(PyObject::NativeObj {
+        type_name: "ModuleDict".to_owned(),
+        attrs: vec![
+            ("__getitem__".to_owned(), getitem),
+            ("__setitem__".to_owned(), setitem),
+            ("__delitem__".to_owned(), delitem),
+            ("__contains__".to_owned(), contains),
+            ("__len__".to_owned(), len_fn),
+            ("__iter__".to_owned(), iter_fn),
+            ("get".to_owned(), get_fn),
+            ("keys".to_owned(), keys_fn),
+            ("values".to_owned(), values_fn),
+            ("items".to_owned(), items_fn),
+            ("update".to_owned(), update_fn),
+            ("pop".to_owned(), pop_fn),
+            ("setdefault".to_owned(), setdefault_fn),
+            ("copy".to_owned(), copy_fn),
+            ("__repr__".to_owned(), repr_fn),
+        ],
+        payload: crate::heap::NativePayload(mod_ref),
+    })
+}
+
 fn lookup_in_namespace(ns: PyVal, name: &str) -> Option<PyVal> {
+    let ns = unwrap_module_dict(ns).unwrap_or(ns);
     let is_gview = ns.as_obj().is_some_and(|id| {
         crate::arena::with_obj(
             id,
@@ -554,6 +809,7 @@ fn lookup_in_namespace(ns: PyVal, name: &str) -> Option<PyVal> {
 }
 
 fn store_in_namespace(ns: PyVal, name: &str, val: PyVal) {
+    let ns = unwrap_module_dict(ns).unwrap_or(ns);
     let (is_dict, is_gview) = ns.as_obj().map_or((false, false), |id| {
         crate::arena::with_obj(id, |o| match o {
             PyObject::Dict(_) => (true, false),
@@ -591,6 +847,7 @@ fn store_in_namespace(ns: PyVal, name: &str, val: PyVal) {
 }
 
 fn del_in_namespace(ns: PyVal, name: &str) -> bool {
+    let ns = unwrap_module_dict(ns).unwrap_or(ns);
     let is_dict = ns.as_obj().is_some_and(|id| {
         crate::arena::with_obj(id, |o| matches!(o, PyObject::Dict(_))).unwrap_or(false)
     });
@@ -627,11 +884,257 @@ fn del_in_namespace(ns: PyVal, name: &str) -> bool {
 }
 
 // =========================================================================
-// Full `importlib`-Faithful Import Resolver
+// Full PEP 451/420 `importlib`-Faithful Import Resolver
 // =========================================================================
 
+/// Synchronizes a module entry into both `rt.modules` and live `sys.modules` (if `sys` is loaded).
+pub fn sync_sys_module_set(name: &str, mod_val: PyVal) {
+    let (old_prev, sys_mods) = with_rt_mut(|rt| {
+        let old = match rt.modules.insert(name.to_owned(), mod_val) {
+            Some(prev) if prev != mod_val => {
+                rt.inc_ref_val(mod_val);
+                Some(prev)
+            }
+            Some(_) => None,
+            None => {
+                rt.inc_ref_val(mod_val);
+                None
+            }
+        };
+        (old, rt.modules.get("sys").copied())
+    });
+    if let Some(prev) = old_prev {
+        dec_ref(prev);
+    }
+    if let Some(sys_m) = sys_mods
+        && let Some(mods_dict) = lookup_in_namespace(sys_m, "modules")
+    {
+        let k = crate::heap::make_str(name);
+        ops::py_dict_set(mods_dict, k, mod_val);
+        if ops::has_exc() {
+            ops::clear_exc();
+        }
+    }
+}
+
+/// Removes a module entry from both `rt.modules` and live `sys.modules` (if `sys` is loaded).
+pub fn sync_sys_module_remove(name: &str) {
+    let (removed, sys_mods) = with_rt_mut(|rt| {
+        let rem = rt.modules.remove(name);
+        let sm = rt.modules.get("sys").copied();
+        (rem, sm)
+    });
+    if let Some(r) = removed {
+        dec_ref(r);
+    }
+    if let Some(sys_m) = sys_mods
+        && let Some(mods_dict) = lookup_in_namespace(sys_m, "modules")
+        && let Some(did) = mods_dict.as_obj()
+    {
+        let k = crate::heap::make_str(name);
+        let _ = crate::dict_storage::dict_remove(did, k);
+    }
+}
+
+/// Returns an attribute from `sys` if the `sys` module is already initialized.
+pub fn get_sys_attr_if_loaded(attr: &str) -> Option<PyVal> {
+    let sys_m = with_rt(|rt| rt.modules.get("sys").copied())?;
+    lookup_in_namespace(sys_m, attr)
+}
+
+/// Checks live `sys.modules` first (respecting user overrides and deletions), falling back to `rt.modules`.
+fn lookup_cached_module(name: &str) -> Option<Option<PyVal>> {
+    if let Some(mods_dict) = get_sys_attr_if_loaded("modules")
+        && let Some(did) = mods_dict.as_obj()
+    {
+        let found = crate::arena::with_obj(did, |o| match o {
+            PyObject::Dict(d) => d.get_str(name),
+            _ => None,
+        })
+        .flatten();
+        if let Some(v) = found {
+            if v.is_none() {
+                // PEP 451: `sys.modules[name] = None` explicitly blocks import!
+                return Some(None);
+            }
+            return Some(Some(v));
+        }
+        // Only fall back to `rt.modules` for `sys` itself so `sys` stays pinned while respecting
+        // explicit `del sys.modules[name]` for other modules.
+        if name == "sys" {
+            return with_rt(|rt| rt.modules.get(name).copied()).map(Some);
+        }
+        return None;
+    }
+    with_rt(|rt| rt.modules.get(name).copied()).map(Some)
+}
+
+/// Creates a module object from a PEP 451 `ModuleSpec` without executing it (`importlib.util.module_from_spec`).
+pub fn module_from_spec_rt(spec: PyVal) -> PyVal {
+    let name_v = ops::py_getattr(spec, "name");
+    let mod_name = if ops::has_exc() {
+        ops::clear_exc();
+        String::new()
+    } else {
+        fmt::py_str(name_v)
+    };
+    let loader = ops::py_getattr(spec, "loader");
+    let loader = if ops::has_exc() {
+        ops::clear_exc();
+        PyVal::NONE
+    } else {
+        loader
+    };
+    let origin = ops::py_getattr(spec, "origin");
+    let origin = if ops::has_exc() {
+        ops::clear_exc();
+        PyVal::NONE
+    } else {
+        origin
+    };
+    let sub_locs = ops::py_getattr(spec, "submodule_search_locations");
+    let sub_locs = if ops::has_exc() {
+        ops::clear_exc();
+        PyVal::NONE
+    } else {
+        sub_locs
+    };
+    let parent_v = ops::py_getattr(spec, "parent");
+    let pkg_name = if ops::has_exc() {
+        ops::clear_exc();
+        if !sub_locs.is_none() {
+            mod_name.clone()
+        } else {
+            mod_name
+                .rsplit_once('.')
+                .map_or_else(String::new, |(p, _)| p.to_owned())
+        }
+    } else if parent_v.is_none() {
+        String::new()
+    } else {
+        fmt::py_str(parent_v)
+    };
+
+    // Call `loader.create_module(spec)` if loader defines it.
+    let mut module_val = PyVal::NONE;
+    if !loader.is_none() {
+        let cm = ops::py_getattr(loader, "create_module");
+        if !ops::has_exc() {
+            let res = ops::call_value(cm, &[spec], &[]);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            module_val = res;
+        } else {
+            ops::clear_exc();
+        }
+    }
+
+    if module_val.is_none() {
+        let mod_name_clone = mod_name.clone();
+        module_val = with_rt_mut(|rt| {
+            let n_str = rt.make_str(mod_name_clone.clone());
+            let p_str = rt.make_str(pkg_name.clone());
+            let mut attrs = vec![
+                ("__name__".to_owned(), n_str),
+                ("__loader__".to_owned(), loader),
+                ("__package__".to_owned(), p_str),
+                ("__spec__".to_owned(), spec),
+                ("__doc__".to_owned(), PyVal::NONE),
+            ];
+            if !origin.is_none() {
+                attrs.push(("__file__".to_owned(), origin));
+            }
+            if !sub_locs.is_none() {
+                attrs.push(("__path__".to_owned(), sub_locs));
+            }
+            rt.alloc(PyObject::Module {
+                name: mod_name_clone,
+                attrs: crate::dict_storage::OrderedAttrMap::from_vec(attrs),
+            })
+        });
+    } else {
+        // Initialize standard PEP 451 module attributes on custom module objects if absent.
+        let ensure_attr = |k: &str, v: PyVal| {
+            let existing = ops::py_getattr(module_val, k);
+            if ops::has_exc() || existing.is_none() {
+                if ops::has_exc() {
+                    ops::clear_exc();
+                }
+                ops::py_setattr(module_val, k, v);
+                if ops::has_exc() {
+                    ops::clear_exc();
+                }
+            }
+        };
+        ensure_attr("__name__", crate::heap::make_str(&mod_name));
+        ensure_attr("__loader__", loader);
+        ensure_attr("__package__", crate::heap::make_str(&pkg_name));
+        ensure_attr("__spec__", spec);
+        if !origin.is_none() {
+            ensure_attr("__file__", origin);
+        }
+        if !sub_locs.is_none() {
+            ensure_attr("__path__", sub_locs);
+        }
+    }
+    module_val
+}
+
+/// Executes a PEP 451 `ModuleSpec` into a freshly created or existing module and caches it in `sys.modules`.
+pub fn load_module_from_spec(spec: PyVal) -> PyVal {
+    let name_v = ops::py_getattr(spec, "name");
+    let mod_name = if ops::has_exc() {
+        ops::clear_exc();
+        return crate::heap::raise_msg("ImportError", "ModuleSpec missing 'name'");
+    } else {
+        fmt::py_str(name_v)
+    };
+    let loader = ops::py_getattr(spec, "loader");
+    let loader = if ops::has_exc() {
+        ops::clear_exc();
+        PyVal::NONE
+    } else {
+        loader
+    };
+    let module_val = module_from_spec_rt(spec);
+    if ops::has_exc() {
+        return PyVal::NONE;
+    }
+    sync_sys_module_set(&mod_name, module_val);
+    if !loader.is_none() {
+        let em = ops::py_getattr(loader, "exec_module");
+        if !ops::has_exc() {
+            let _ = ops::call_value(em, &[module_val], &[]);
+            if ops::has_exc() {
+                sync_sys_module_remove(&mod_name);
+                return PyVal::NONE;
+            }
+        } else {
+            ops::clear_exc();
+            // Legacy PEP 302 fallback: `loader.load_module(name)`
+            let lm = ops::py_getattr(loader, "load_module");
+            if !ops::has_exc() {
+                let res = ops::call_value(lm, &[crate::heap::make_str(&mod_name)], &[]);
+                if ops::has_exc() {
+                    sync_sys_module_remove(&mod_name);
+                    return PyVal::NONE;
+                }
+                if !res.is_none() {
+                    sync_sys_module_set(&mod_name, res);
+                    return res;
+                }
+            } else {
+                ops::clear_exc();
+            }
+        }
+    }
+    module_val
+}
+
 /// Resolves relative imports (leading dots), dotted packages, circular `sys.modules` caching,
-/// AOT-linked modules, built-ins, `pyc-stdlib`, `pyc-jit` `.py` modules, and C extensions.
+/// PEP 451 `sys.meta_path` finders, AOT-linked modules, built-ins, `pyc-stdlib`,
+/// PEP 420 namespace packages, `zipimport`, `pyc-jit` `.py` modules, and C extensions.
 pub fn import_module_full(spec: &str) -> PyVal {
     let abs_name = match resolve_relative_name(spec) {
         Ok(n) => n,
@@ -644,7 +1147,8 @@ pub fn import_module_full(spec: &str) -> PyVal {
         if ops::has_exc() {
             return PyVal::NONE;
         }
-        let child_mod = import_single_absolute(&abs_name);
+        let parent_path = lookup_in_namespace(parent_mod, "__path__");
+        let child_mod = import_single_absolute_with_path(&abs_name, parent_path);
         if ops::has_exc() {
             return PyVal::NONE;
         }
@@ -655,7 +1159,7 @@ pub fn import_module_full(spec: &str) -> PyVal {
         return child_mod;
     }
 
-    import_single_absolute(&abs_name)
+    import_single_absolute_with_path(&abs_name, None)
 }
 
 fn resolve_relative_name(spec: &str) -> Result<String, String> {
@@ -713,13 +1217,54 @@ fn current_package_name() -> String {
     })
 }
 
-fn import_single_absolute(name: &str) -> PyVal {
-    // 1. `sys.modules` cache hit (also breaks circular imports cleanly!).
-    if let Some(cached) = with_rt(|rt| rt.modules.get(name).copied()) {
-        return cached;
+fn try_sys_meta_path(name: &str, parent_path: Option<PyVal>) -> Option<PyVal> {
+    let meta_path = get_sys_attr_if_loaded("meta_path")?;
+    let finders = meta_path
+        .as_obj()
+        .and_then(crate::heap::list_to_vals)
+        .unwrap_or_default();
+    if finders.is_empty() {
+        return None;
+    }
+    let name_v = crate::heap::make_str(name);
+    let path_v = parent_path.unwrap_or(PyVal::NONE);
+    for finder in finders {
+        let find_spec_m = ops::py_getattr(finder, "find_spec");
+        if ops::has_exc() {
+            ops::clear_exc();
+            continue;
+        }
+        let spec = ops::call_value(find_spec_m, &[name_v, path_v, PyVal::NONE], &[]);
+        if ops::has_exc() {
+            return Some(PyVal::NONE);
+        }
+        if !spec.is_none() {
+            return Some(load_module_from_spec(spec));
+        }
+    }
+    None
+}
+
+fn import_single_absolute_with_path(name: &str, parent_path: Option<PyVal>) -> PyVal {
+    // 1. Live `sys.modules` / `rt.modules` cache hit (also breaks circular imports cleanly!).
+    if let Some(cached_opt) = lookup_cached_module(name) {
+        return match cached_opt {
+            Some(cached) => cached,
+            None => crate::heap::raise_msg(
+                "ModuleNotFoundError",
+                format!("import of {name} halted; None in sys.modules"),
+            ),
+        };
     }
 
-    // 2. Registered AOT-compiled module linked into the binary.
+    // 2. PEP 451 `sys.meta_path` custom finders (`finder.find_spec(fullname, path, target)`).
+    if name != "sys"
+        && let Some(m) = try_sys_meta_path(name, parent_path)
+    {
+        return m;
+    }
+
+    // 3. Registered AOT-compiled module linked into the binary.
     if let Some(rec) = with_rt(|rt| rt.aot_modules.get(name).cloned()) {
         let mod_val = with_rt_mut(|rt| {
             let n_str = rt.make_str(rec.name.clone());
@@ -739,82 +1284,74 @@ fn import_single_absolute(name: &str) -> PyVal {
                 let path_list = rt.make_list(vec![dir_val]);
                 attrs.push(("__path__".to_owned(), path_list));
             }
-            let m = rt.alloc(PyObject::Module {
+            rt.alloc(PyObject::Module {
                 name: rec.name.clone(),
                 attrs: crate::dict_storage::OrderedAttrMap::from_vec(attrs),
-            });
-            rt.inc_ref_val(m);
-            rt.modules.insert(rec.name.clone(), m);
-            m
+            })
         });
+        sync_sys_module_set(&rec.name, mod_val);
 
         push_globals_frame(mod_val);
         let _ = (rec.entry)();
         pop_globals_frame();
 
         if ops::has_exc() {
-            let removed = with_rt_mut(|rt| rt.modules.remove(name));
-            if let Some(r) = removed {
-                dec_ref(r);
-            }
+            sync_sys_module_remove(name);
             return PyVal::NONE;
         }
         return mod_val;
     }
 
-    // 3. `pyc-stdlib` native Rust modules (allows overriding/extending built-ins like `sys`, `functools`, `time`!).
+    // 4. `pyc-stdlib` native Rust modules (allows overriding/extending built-ins like `sys`, `functools`, `time`!).
     if let Some(hook) = STDLIB_IMPORT_HOOK.get()
         && let Some(m) = hook(name)
     {
         if !ops::has_exc() {
-            with_rt_mut(|rt| {
-                if !rt.modules.contains_key(name) {
-                    rt.inc_ref_val(m);
-                    rt.modules.insert(name.to_owned(), m);
-                }
-            });
+            sync_sys_module_set(name, m);
         }
         return m;
     }
 
-    // 4. Built-in core modules inside `pyc-rt` (`math`, `sys`, `time`, `gc`, `weakref`, `threading`, `_thread`, `queue`, `asyncio`, `contextvars`).
+    // 5. Built-in core modules inside `pyc-rt` (`math`, `sys`, `time`, `gc`, `weakref`, `threading`, `_thread`, `queue`, `asyncio`, `contextvars`).
     if let Some(m) = builtins::try_import_core_module(name) {
+        sync_sys_module_set(name, m);
         return m;
     }
 
-    // 5. `pyc-jit` filesystem `.py` module loader (`sys.path`, `PYTHONPATH`, `/usr/lib/python3.14`).
-    if let Some(hook) = JIT_IMPORT_HOOK.get()
-        && let Some(m) = hook(name)
+    // 6. PEP 451/420 `sys.path_hooks`, `zipimport` (`.zip`/`.whl`), parent `__path__` search,
+    //    and implicit multi-directory PEP 420 namespace packages!
+    if let Some(hook) = IMPORTLIB_PATH_HOOK.get()
+        && let Some(m) = hook(name, parent_path)
     {
         return m;
     }
 
-    // 6. Phase 11 clean-room native C-API / HPy / `abi3` `.so` extension loader (zero libpython!).
+    // 7. `pyc-jit` filesystem `.py` module loader (`sys.path`, `PYTHONPATH`, `/usr/lib/python3.14`).
+    if let Some(hook) = JIT_IMPORT_HOOK.get()
+        && let Some(m) = hook(name)
+    {
+        if !ops::has_exc() {
+            sync_sys_module_set(name, m);
+        }
+        return m;
+    }
+
+    // 8. Phase 11 clean-room native C-API / HPy / `abi3` `.so` extension loader (zero libpython!).
     if let Some(hook) = NATIVE_CAPI_IMPORT_HOOK.get()
         && let Some(m) = hook(name)
     {
         if !ops::has_exc() {
-            with_rt_mut(|rt| {
-                if !rt.modules.contains_key(name) {
-                    rt.inc_ref_val(m);
-                    rt.modules.insert(name.to_owned(), m);
-                }
-            });
+            sync_sys_module_set(name, m);
         }
         return m;
     }
 
-    // 7. Phase 10 Tier-1 CPython 3.14 C-API `.so` bridge loader.
+    // 9. Phase 10 Tier-1 CPython 3.14 C-API `.so` bridge loader.
     if let Some(hook) = EXT_IMPORT_HOOK.get()
         && let Some(m) = hook(name)
     {
         if !ops::has_exc() {
-            with_rt_mut(|rt| {
-                if !rt.modules.contains_key(name) {
-                    rt.inc_ref_val(m);
-                    rt.modules.insert(name.to_owned(), m);
-                }
-            });
+            sync_sys_module_set(name, m);
         }
         return m;
     }

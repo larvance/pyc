@@ -1143,6 +1143,22 @@ fn decompress_zip_entry(ent: &ZipEntry) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+pub(crate) fn read_zip_file_map(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{e}"))?;
+    let entries = parse_zip_bytes(&data)?;
+    let mut map = std::collections::HashMap::with_capacity(entries.len());
+    for ent in &entries {
+        if ent.filename.ends_with('/') {
+            continue;
+        }
+        let raw = decompress_zip_entry(ent)?;
+        map.insert(ent.filename.clone(), raw);
+    }
+    Ok(map)
+}
+
 fn wrap_zip_info(ent: &ZipEntry) -> PyVal {
     make_native_obj(
         "ZipInfo",

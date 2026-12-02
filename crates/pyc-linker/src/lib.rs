@@ -418,6 +418,18 @@ fn is_native_runtime_module(name: &str) -> bool {
             | "multiprocessing"
             | "abc"
             | "typing"
+            | "http"
+            | "urllib"
+            | "email"
+            | "xml"
+            | "html"
+            | "ipaddress"
+            | "uuid"
+            | "secrets"
+            | "hmac"
+            | "types"
+            | "zipimport"
+            | "importlib"
     )
 }
 

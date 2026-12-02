@@ -814,11 +814,17 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                     .map(|(k, v)| (rt.make_str(k), v))
                     .collect();
                 let modules_dict = rt.make_dict_fast(mod_pairs);
+                let meta_path = rt.make_list(Vec::new());
+                let path_hooks = rt.make_list(Vec::new());
+                let path_importer_cache = rt.make_dict_fast(Vec::new());
                 let mut attrs = vec![
                     ("maxsize".to_owned(), maxsize),
                     ("platform".to_owned(), plat),
                     ("argv".to_owned(), argv),
                     ("path".to_owned(), path),
+                    ("meta_path".to_owned(), meta_path),
+                    ("path_hooks".to_owned(), path_hooks),
+                    ("path_importer_cache".to_owned(), path_importer_cache),
                     ("version".to_owned(), ver),
                     ("version_info".to_owned(), vinfo),
                     ("byteorder".to_owned(), byteorder),
@@ -1419,17 +1425,32 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 });
             if base.is_none() {
                 let dunder = with_rt(|rt| {
-                    if let Some(oid) = v.as_obj()
-                        && let Some(PyObject::Instance(inst)) = &crate::arena::snap(oid)
-                    {
-                        return rt
-                            .class_lookup(inst.class, "__int__")
-                            .or_else(|| rt.class_lookup(inst.class, "__index__"));
+                    if let Some(oid) = v.as_obj() {
+                        match &crate::arena::snap(oid) {
+                            Some(PyObject::Instance(inst)) => {
+                                return rt
+                                    .class_lookup(inst.class, "__int__")
+                                    .or_else(|| rt.class_lookup(inst.class, "__index__"))
+                                    .map(|m| (m, true));
+                            }
+                            Some(PyObject::NativeObj { attrs, .. }) => {
+                                return attrs
+                                    .iter()
+                                    .find(|(k, _)| k == "__int__")
+                                    .or_else(|| attrs.iter().find(|(k, _)| k == "__index__"))
+                                    .map(|(_, m)| (*m, false));
+                            }
+                            _ => {}
+                        }
                     }
                     None
                 });
-                if let Some(m) = dunder {
-                    return ops::call_value(m, &[v], &[]);
+                if let Some((m, pass_self)) = dunder {
+                    return if pass_self {
+                        ops::call_value(m, &[v], &[])
+                    } else {
+                        ops::call_value(m, &[], &[])
+                    };
                 }
             }
             (|| {

@@ -2363,6 +2363,25 @@ pub fn py_dict_set(dict: PyVal, key: PyVal, val: PyVal) {
 
 /// Updates `dict` with all key-value pairs from `other` (mapping or iterable of `(k, v)` pairs).
 pub fn py_dict_update(dict: PyVal, other: PyVal) {
+    if let Some(mod_val) = crate::hooks::unwrap_module_dict(other) {
+        let entries = mod_val
+            .as_obj()
+            .and_then(|id| {
+                crate::arena::with_obj(id, |o| match o {
+                    PyObject::Module { attrs, .. } => Some(attrs.to_vec()),
+                    _ => None,
+                })
+                .flatten()
+            })
+            .unwrap_or_default();
+        for (k, v) in entries {
+            py_dict_set(dict, crate::heap::make_str(k), v);
+            if has_exc() {
+                return;
+            }
+        }
+        return;
+    }
     let pairs: Option<Vec<(PyVal, PyVal)>> = other.as_obj().and_then(|oid| {
         (crate::arena::with_obj(oid, |__o| match __o {
             PyObject::Dict(d) => Some(d.pairs_vec()),
@@ -3035,11 +3054,6 @@ impl LockFreeRt {
     }
 
     #[inline]
-    fn make_str_dict(&self, entries: &[(String, PyVal)]) -> PyVal {
-        crate::heap::make_str_dict(entries)
-    }
-
-    #[inline]
     fn raise_msg(&self, name: &str, msg: impl Into<String>) -> PyVal {
         crate::heap::raise_msg(name, msg)
     }
@@ -3292,8 +3306,7 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             },
             Some(PyObject::Module { name: mname, attrs }) => {
                 if name == "__dict__" {
-                    let entries = attrs.to_vec();
-                    return rt.make_str_dict(&entries);
+                    return crate::hooks::live_module_dict_view(obj);
                 } else if let Some(v) = attrs.get(name) {
                     AttrRes::Val(v)
                 } else {

@@ -267,6 +267,12 @@ pub(crate) fn extract_ssl_context(v: PyVal) -> Option<Arc<Mutex<SslContextState>
     extract_payload::<SslContextHandle>(v).map(|h| Arc::clone(&h.0))
 }
 
+pub(crate) fn default_client_ssl_state() -> SslContextState {
+    let mut s = SslContextState::new(PROTOCOL_TLS_CLIENT);
+    s.load_default_roots();
+    s
+}
+
 pub(crate) fn build_client_tls_conn(
     ctx: &SslContextState,
     server_hostname: Option<&str>,
