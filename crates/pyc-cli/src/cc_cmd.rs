@@ -1,12 +1,11 @@
 //! `pyc cc`: Cython frontend, HPy/C-API recompilation and dual-entry kernel extraction.
 
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use pyc_cc::{CompileRequest, compile_extension, translate_pyx};
+use pyc_cc::{CompileRequest, PyxCompileRequest, compile_extension, compile_pyx};
 
-/// Runs `pyc cc <file.pyx|file.c> [-o outdir] [--module m] [-I dir] [-D X] [--no-extract]
+/// Runs `pyc cc <file.pyx|file.c> [-o outdir] [--module m] [-I dir] [-D X] [-l lib] [--no-extract]
 /// [--no-compile]`.
 pub(crate) fn cmd_cc(args: &[String]) -> ExitCode {
     let mut req = CompileRequest {
@@ -14,6 +13,7 @@ pub(crate) fn cmd_cc(args: &[String]) -> ExitCode {
         out_dir: PathBuf::from("."),
         ..CompileRequest::default()
     };
+    let mut libraries: Vec<String> = Vec::new();
     let mut file: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -51,6 +51,12 @@ pub(crate) fn cmd_cc(args: &[String]) -> ExitCode {
                 };
                 req.defines.push(v);
             }
+            "-l" | "--lib" => {
+                let Some(v) = value(&mut i) else {
+                    return ExitCode::from(2);
+                };
+                libraries.push(v);
+            }
             "--no-extract" => req.extract = false,
             "--no-compile" => req.no_compile = true,
             other if other.starts_with('-') => {
@@ -68,40 +74,34 @@ pub(crate) fn cmd_cc(args: &[String]) -> ExitCode {
     req.source = file.clone();
 
     if file.extension().is_some_and(|e| e == "pyx") {
-        let src = match fs::read_to_string(&file) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: cannot read {}: {e}", file.display());
-                return ExitCode::from(1);
-            }
+        let pyx_req = PyxCompileRequest {
+            source_path: Some(file.clone()),
+            source_text: None,
+            module_name: req.module.clone(),
+            out_dir: req.out_dir.clone(),
+            include_dirs: req.include_dirs.clone(),
+            defines: req.defines.clone(),
+            libraries,
+            compile_c_shim: !req.no_compile,
         };
-        let out = match translate_pyx(&src) {
+        let out = match compile_pyx(&pyx_req) {
             Ok(o) => o,
             Err(e) => {
                 eprintln!("error: {}: {e}", file.display());
                 return ExitCode::from(1);
             }
         };
-        if let Err(e) = fs::create_dir_all(&req.out_dir) {
-            eprintln!("error: cannot create {}: {e}", req.out_dir.display());
-            return ExitCode::from(1);
-        }
-        let stem = req
-            .module
-            .clone()
-            .or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "module".to_owned());
-        let target = req.out_dir.join(format!("{stem}.py"));
-        if let Err(e) = fs::write(&target, &out.python) {
-            eprintln!("error: cannot write {}: {e}", target.display());
-            return ExitCode::from(1);
-        }
         println!(
-            "wrote {} ({} typed function(s): {})",
-            target.display(),
-            out.typed_functions.len(),
-            out.typed_functions.join(", ")
+            "wrote {} (direct IR fns: {}, C99 shim fns: {}, cdef classes: {}, prange fns: {})",
+            out.python_path.display(),
+            out.direct_ir_functions.len(),
+            out.c_shim_functions.len(),
+            out.cdef_classes.len(),
+            out.prange_functions.len(),
         );
+        if let Some(so) = &out.c_shim_so {
+            println!("compiled C99 shim {}", so.display());
+        }
         return ExitCode::SUCCESS;
     }
 

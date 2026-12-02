@@ -1797,6 +1797,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                         Tuple(Vec<PyVal>),
                         NativeCheck(PyVal),
                         MetaCheck(PyVal),
+                        MemoryView,
                         Normal,
                     }
                     let kind = crate::arena::with_obj(tid, |o| match o {
@@ -1806,6 +1807,7 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                             .find(|(k, _)| k == "__instancecheck__")
                             .map_or(TargetKind::Normal, |(_, m)| TargetKind::NativeCheck(*m)),
                         PyObject::Class(c) => TargetKind::MetaCheck(c.metaclass),
+                        PyObject::BuiltinFn(BuiltinId::MemoryView) => TargetKind::MemoryView,
                         _ => TargetKind::Normal,
                     })
                     .unwrap_or(TargetKind::Normal);
@@ -1835,6 +1837,19 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                                 }
                                 return Ok(ops::py_truthy(r));
                             }
+                        }
+                        TargetKind::MemoryView => {
+                            let is_mv = inst.as_obj().is_some_and(|oid| {
+                                crate::arena::with_obj(oid, |o| {
+                                    matches!(
+                                        o,
+                                        PyObject::NativeObj { type_name, .. }
+                                            if type_name == "memoryview"
+                                    )
+                                })
+                                .unwrap_or(false)
+                            });
+                            return Ok(is_mv);
                         }
                         TargetKind::Normal => {}
                     }

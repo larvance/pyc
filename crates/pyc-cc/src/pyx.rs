@@ -521,3 +521,386 @@ fn emit_function(
     }
     Ok(())
 }
+
+// =========================================================================
+// Phase 38: Hybrid Complete Cython (`.pyx` / `.pxd`) Native Compiler
+// =========================================================================
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::pyx_ast::{FuncKind, PyxFuncDef, PyxItem, PyxStmt};
+use crate::pyx_c_shim::{build_c_shim, compile_c99_shim, func_requires_c_shim};
+use crate::pyx_lower::{DirectLowerCtx, lower_cdef_class, lower_cimport_py, lower_direct_func};
+use crate::pyx_parser::parse_pyx_source;
+
+/// Request for compiling a `.pyx` (plus optional `.pxd`) module via the Phase 38 hybrid backend.
+#[derive(Debug, Clone)]
+pub struct PyxCompileRequest {
+    /// Path to the `.pyx` file (used for sibling `.pxd` auto-discovery and default module name).
+    pub source_path: Option<PathBuf>,
+    /// Optional explicit source text override (reads `source_path` when `None`).
+    pub source_text: Option<String>,
+    /// Output Python module name (defaults to `source_path` stem or `"cython_mod"`).
+    pub module_name: Option<String>,
+    /// Output directory where `<module>.py` (and `lib<module>_pyx_shim.so` if needed) are written.
+    pub out_dir: PathBuf,
+    /// Additional `.pxd` / C header include directories.
+    pub include_dirs: Vec<PathBuf>,
+    /// Preprocessor `-D` definitions forwarded to the C99 shim compiler.
+    pub defines: Vec<String>,
+    /// Additional libraries (`-lfoo` or `/path/to/libfoo.so`) linked into the C99 shim.
+    pub libraries: Vec<String>,
+    /// When `false`, writes `<module>_pyx_shim.c` without invoking `cc`.
+    pub compile_c_shim: bool,
+}
+
+impl Default for PyxCompileRequest {
+    fn default() -> Self {
+        Self {
+            source_path: None,
+            source_text: None,
+            module_name: None,
+            out_dir: PathBuf::from("."),
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
+            libraries: Vec::new(),
+            compile_c_shim: true,
+        }
+    }
+}
+
+/// Complete artifacts produced by [`compile_pyx`].
+#[derive(Debug, Clone)]
+pub struct PyxCompileOutput {
+    /// Module name.
+    pub module_name: String,
+    /// Generated Python module source (`pyc`-native IR + `__pyc_native__` wrappers for C99 shims).
+    pub python_src: String,
+    /// Path to the written `<module>.py` file.
+    pub python_path: PathBuf,
+    /// Optional generated C99 shim source (only present when C-only constructs were used).
+    pub c_shim_src: Option<String>,
+    /// Path to the compiled `lib<module>_pyx_shim.so` (when C99 shim was generated and compiled).
+    pub c_shim_so: Option<PathBuf>,
+    /// Functions compiled directly through `pyc-ir`.
+    pub direct_ir_functions: Vec<String>,
+    /// Functions compiled through clean-room C99 + `__pyc_native__`.
+    pub c_shim_functions: Vec<String>,
+    /// `cdef class` extension types lowered directly to `__slots__` classes.
+    pub cdef_classes: Vec<String>,
+    /// `cdef struct` / `cdef union` names compiled in the C99 shim.
+    pub cdef_structs: Vec<String>,
+    /// `cdef enum` names compiled.
+    pub cdef_enums: Vec<String>,
+    /// Functions containing parallel `prange` loops.
+    pub prange_functions: Vec<String>,
+}
+
+fn stmt_calls_any(stmts: &[PyxStmt], targets: &BTreeSet<String>) -> bool {
+    let text_calls = |t: &str| {
+        targets.iter().any(|name| {
+            let pat = format!("{name}(");
+            let mut rest = t;
+            while let Some(pos) = rest.find(&pat) {
+                let prev_ident = pos > 0
+                    && rest
+                        .as_bytes()
+                        .get(pos - 1)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.');
+                if !prev_ident {
+                    return true;
+                }
+                rest = &rest[pos + pat.len()..];
+            }
+            false
+        })
+    };
+    for s in stmts {
+        match s {
+            PyxStmt::Simple { text, .. } => {
+                if text_calls(text) {
+                    return true;
+                }
+            }
+            PyxStmt::CdefVars(ds) => {
+                if ds.iter().any(|d| d.init.as_deref().is_some_and(text_calls)) {
+                    return true;
+                }
+            }
+            PyxStmt::Compound { header, body, .. } => {
+                if text_calls(header) || stmt_calls_any(body, targets) {
+                    return true;
+                }
+            }
+            PyxStmt::ForFrom {
+                lower,
+                upper,
+                step,
+                body,
+                ..
+            } => {
+                if text_calls(lower)
+                    || text_calls(upper)
+                    || step.as_deref().is_some_and(text_calls)
+                    || stmt_calls_any(body, targets)
+                {
+                    return true;
+                }
+            }
+            PyxStmt::ForPrange { body, .. } | PyxStmt::WithNogil { body, .. } => {
+                if stmt_calls_any(body, targets) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn py_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Compiles a `.pyx` (with automatic `.pxd` resolution) through the Phase 38 hybrid dual-path backend.
+pub fn compile_pyx(req: &PyxCompileRequest) -> Result<PyxCompileOutput, String> {
+    let src = match &req.source_text {
+        Some(s) => s.clone(),
+        None => {
+            let p = req
+                .source_path
+                .as_ref()
+                .ok_or_else(|| "compile_pyx requires source_path or source_text".to_owned())?;
+            fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?
+        }
+    };
+
+    let module_name = req
+        .module_name
+        .clone()
+        .or_else(|| {
+            req.source_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "cython_mod".to_owned());
+
+    let mut search_paths = req.include_dirs.clone();
+    if let Some(sp) = &req.source_path
+        && let Some(parent) = sp.parent()
+        && !search_paths.iter().any(|p| p == parent)
+    {
+        search_paths.push(parent.to_path_buf());
+    }
+
+    let parsed = parse_pyx_source(&src, req.source_path.as_deref(), &search_paths)?;
+
+    // 1. Classify top-level functions into Direct Native IR vs C99 Native Shim.
+    let all_funcs: Vec<&PyxFuncDef> = parsed
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            PyxItem::Func(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+
+    let mut c_fn_names: BTreeSet<String> = BTreeSet::new();
+    for f in &all_funcs {
+        if func_requires_c_shim(f, &parsed) {
+            c_fn_names.insert(f.name.clone());
+        }
+    }
+    // Fixed-point propagation: any caller of a `static` C99 `cdef` function also routes to C99.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let private_c_fns: BTreeSet<String> = all_funcs
+            .iter()
+            .filter(|f| f.kind == FuncKind::Cdef && c_fn_names.contains(&f.name))
+            .map(|f| f.name.clone())
+            .collect();
+        if private_c_fns.is_empty() {
+            break;
+        }
+        for f in &all_funcs {
+            if !c_fn_names.contains(&f.name) && stmt_calls_any(&f.body, &private_c_fns) {
+                c_fn_names.insert(f.name.clone());
+                changed = true;
+            }
+        }
+    }
+
+    let c_funcs: Vec<&PyxFuncDef> = all_funcs
+        .iter()
+        .copied()
+        .filter(|f| c_fn_names.contains(&f.name))
+        .collect();
+
+    fs::create_dir_all(&req.out_dir)
+        .map_err(|e| format!("failed to create output dir {}: {e}", req.out_dir.display()))?;
+
+    // 2. Build & compile C99 shim if any functions use C structs/pointers/arrays/externs.
+    let (c_shim_src, c_shim_so, c_wrappers, c_shim_functions) = if !c_funcs.is_empty() {
+        let artifacts = build_c_shim(&parsed, &c_funcs)?;
+        let c_path = req.out_dir.join(format!("{module_name}_pyx_shim.c"));
+        let so_path = req.out_dir.join(format!("lib{module_name}_pyx_shim.so"));
+        fs::write(&c_path, &artifacts.c_src)
+            .map_err(|e| format!("failed to write {}: {e}", c_path.display()))?;
+        let compiled_so = if req.compile_c_shim {
+            compile_c99_shim(
+                &c_path,
+                &so_path,
+                &search_paths,
+                &req.defines,
+                &req.libraries,
+            )?;
+            Some(fs::canonicalize(&so_path).unwrap_or(so_path))
+        } else {
+            None
+        };
+        (
+            Some(artifacts.c_src),
+            compiled_so,
+            artifacts.py_wrappers,
+            artifacts.shim_functions,
+        )
+    } else {
+        (None, None, Vec::new(), Vec::new())
+    };
+
+    // 3. Emit Python module combining direct-IR items, enum constants, and `__pyc_native__` wrappers.
+    let mut ctx = DirectLowerCtx::default();
+    let mut body_sections: Vec<String> = Vec::new();
+
+    for item in &parsed.items {
+        match item {
+            PyxItem::Cimport(ci) => {
+                if let Some(py_imp) = lower_cimport_py(ci) {
+                    body_sections.push(format!("{py_imp}\n"));
+                }
+            }
+            PyxItem::Enum(en) => {
+                let mut s = String::new();
+                let mut next_val = 0i64;
+                for (vname, explicit) in &en.variants {
+                    let v = explicit.unwrap_or(next_val);
+                    let _ = writeln!(s, "{vname} = {v}");
+                    next_val = v + 1;
+                }
+                if !s.is_empty() {
+                    body_sections.push(s);
+                }
+            }
+            PyxItem::Class(cls) => {
+                let cls_py = lower_cdef_class(cls, &parsed, &mut ctx)?;
+                body_sections.push(cls_py);
+            }
+            PyxItem::Func(f) => {
+                if c_fn_names.contains(&f.name) {
+                    if let Some(w) = c_wrappers.iter().find(|w| w.py_name == f.name) {
+                        let lib_str = c_shim_so
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| format!("lib{module_name}_pyx_shim.so"));
+                        let mut s = String::new();
+                        let _ = writeln!(s, "def {}({}):", w.py_name, w.param_names.join(", "));
+                        let mut call = format!(
+                            "__pyc_native__({}, {}, {}",
+                            py_lit(&lib_str),
+                            py_lit(&w.c_symbol),
+                            py_lit(&w.native_sig)
+                        );
+                        for pn in &w.param_names {
+                            call.push_str(", ");
+                            call.push_str(pn);
+                        }
+                        call.push(')');
+                        if w.is_void {
+                            let _ = writeln!(s, "    {call}");
+                        } else {
+                            let _ = writeln!(s, "    return {call}");
+                        }
+                        body_sections.push(s);
+                    }
+                } else {
+                    let fn_py = lower_direct_func(f, &parsed, &mut ctx)?;
+                    body_sections.push(fn_py);
+                }
+            }
+            PyxItem::PyStmt(st) => {
+                if let PyxStmt::Simple { text, .. } = st {
+                    body_sections.push(format!("{text}\n"));
+                } else if let PyxStmt::CdefVars(decls) = st {
+                    let mut s = String::new();
+                    for d in decls {
+                        let c = d.ty.py_coercion(&parsed.typedefs, &parsed.enums);
+                        let val = d
+                            .init
+                            .as_deref()
+                            .map(|rhs| c.wrap_expr(rhs))
+                            .unwrap_or_else(|| c.default_lit().to_owned());
+                        let _ = writeln!(s, "{} = {val}", d.name);
+                    }
+                    body_sections.push(s);
+                }
+            }
+            PyxItem::Typedef(_) | PyxItem::Struct(_) | PyxItem::Extern(_) => {}
+        }
+    }
+
+    let mut python_src = String::new();
+    let _ = writeln!(
+        python_src,
+        "# Generated by `pyc cc` 2.0 (Phase 38 hybrid Cython compiler) for `{module_name}`. Do not edit."
+    );
+    if ctx.need_os {
+        python_src.push_str("import os as _pyc_os\n");
+    }
+    if ctx.need_threading {
+        python_src.push_str("import threading as _pyc_threading\n");
+    }
+    python_src.push('\n');
+
+    // Emit hoisted workers (`_pyc_prange_worker_*`, `_pyc_mv2d_*`) before user functions.
+    for helper in &ctx.hoisted_helpers {
+        python_src.push_str(helper);
+        python_src.push('\n');
+    }
+    for sec in &body_sections {
+        python_src.push_str(sec);
+        python_src.push('\n');
+    }
+
+    let python_path = req.out_dir.join(format!("{module_name}.py"));
+    fs::write(&python_path, &python_src)
+        .map_err(|e| format!("failed to write {}: {e}", python_path.display()))?;
+
+    Ok(PyxCompileOutput {
+        module_name,
+        python_src,
+        python_path,
+        c_shim_src,
+        c_shim_so,
+        direct_ir_functions: ctx.direct_functions,
+        c_shim_functions,
+        cdef_classes: ctx.cdef_classes,
+        cdef_structs: parsed.structs.into_iter().collect(),
+        cdef_enums: parsed.enums.into_iter().collect(),
+        prange_functions: ctx.prange_functions,
+    })
+}

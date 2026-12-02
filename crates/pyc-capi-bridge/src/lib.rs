@@ -2690,7 +2690,11 @@ fn make_memoryview_from_view(view: PyBufferView, owner: Option<PyVal>) -> PyVal 
         for i in (0..new_shape.len().saturating_sub(1)).rev() {
             new_strides[i] = new_strides[i + 1] * new_shape[i + 1].max(1);
         }
-        let bytes_copy = read_view_bytes(&v_cast);
+        let bytes_copy = if v_cast.ptr != 0 {
+            Vec::new()
+        } else {
+            read_view_bytes(&v_cast)
+        };
         make_memoryview_from_view(
             PyBufferView {
                 ptr: v_cast.ptr,
