@@ -1488,7 +1488,7 @@ impl ModuleEmitter {
         } else {
             FxHashSet::default()
         };
-        let (live_in, _safe_drain_after) = if uses_dyn {
+        let (live_in, safe_drain_after) = if uses_dyn {
             pyc_ir::compute_dyn_liveness(ir_fn, &rpo, &val_tys)
         } else {
             (FxHashMap::default(), FxHashMap::default())
@@ -1620,6 +1620,7 @@ impl ModuleEmitter {
 
         for (rpo_idx, &bid) in rpo.iter().enumerate() {
             let bb = &ir_fn.blocks[bid.index()];
+            let drain_flags = safe_drain_after.get(&bid);
             self.body.clear();
             let mut block_line_synced = false;
 
@@ -1705,6 +1706,20 @@ impl ModuleEmitter {
                     &simd_hints,
                     &mut tmp_counter,
                 );
+                // Deterministic temporary cleanup at statement boundaries where zero Dyn SSA regs are live!
+                if uses_dyn
+                    && drain_flags
+                        .is_some_and(|flags| flags.get(inst_idx).copied().unwrap_or(false))
+                {
+                    let is_stmt_store = match &inst.op {
+                        IrOp::StoreLocal(loc, _) => ir_fn.locals[loc.index()].ty == IrType::Dyn,
+                        IrOp::StoreGlobal(_, _) | IrOp::DelGlobal(_) => true,
+                        _ => false,
+                    };
+                    if is_stmt_store {
+                        self.body.push_str("  call void @pyc_rt_drain_temps()\n");
+                    }
+                }
                 if let Some(sp) = sp_md {
                     let loc = self.dbg_loc_md(sp, cur_line);
                     self.tag_body_with_dbg(before, loc);

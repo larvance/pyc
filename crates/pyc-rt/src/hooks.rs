@@ -54,6 +54,7 @@ pub struct PyBufferView {
     pub format: String,
     pub shape: Vec<isize>,
     pub strides: Vec<isize>,
+    pub suboffsets: Vec<isize>,
     pub readonly: bool,
     pub bytes_copy: Vec<u8>,
 }
@@ -67,6 +68,13 @@ pub type MemoryViewHook = fn(args: &[PyVal], kw: &[(String, PyVal)]) -> PyVal;
 /// Hook for PEP 451/420 `sys.path_hooks`, `zipimport`, and namespace package resolution.
 pub type ImportlibPathHook = fn(fullname: &str, parent_path: Option<PyVal>) -> Option<PyVal>;
 
+/// Hook constructing a Python subclass of a bridged CPython C-extension type (`class Sub(ExtType):`).
+pub type ForeignSubclassHook =
+    fn(name: &str, bases: &[PyVal], namespace: PyVal, kw: &[(String, PyVal)]) -> Option<PyVal>;
+
+/// Hook constructing a `weakref.ref` for bridged CPython C-extension objects.
+pub type ForeignWeakrefHook = fn(target: PyVal, callback: Option<PyVal>) -> Option<PyVal>;
+
 static STDLIB_IMPORT_HOOK: OnceLock<ModuleLoaderHook> = OnceLock::new();
 static IMPORTLIB_PATH_HOOK: OnceLock<ImportlibPathHook> = OnceLock::new();
 static JIT_EVAL_HOOK: OnceLock<EvalHook> = OnceLock::new();
@@ -77,6 +85,8 @@ static OPEN_HOOK: OnceLock<OpenHook> = OnceLock::new();
 static NATIVE_BUFFER_HOOK: OnceLock<BufferAcquireHook> = OnceLock::new();
 static BUFFER_HOOK: OnceLock<BufferAcquireHook> = OnceLock::new();
 static MEMORYVIEW_HOOK: OnceLock<MemoryViewHook> = OnceLock::new();
+static FOREIGN_SUBCLASS_HOOK: OnceLock<ForeignSubclassHook> = OnceLock::new();
+static FOREIGN_WEAKREF_HOOK: OnceLock<ForeignWeakrefHook> = OnceLock::new();
 
 /// Allocates globally unique non-overlapping `FuncId` ranges for JIT-compiled modules (starting at 100,000).
 static NEXT_JIT_FUNC_ID: AtomicU32 = AtomicU32::new(100_000);
@@ -136,6 +146,33 @@ pub fn register_memoryview_hook(hook: MemoryViewHook) {
     let _ = MEMORYVIEW_HOOK.set(hook);
 }
 
+/// Registers the Phase 36 foreign C-extension subclassing hook (`class Sub(ExtType):`).
+pub fn register_foreign_subclass_hook(hook: ForeignSubclassHook) {
+    let _ = FOREIGN_SUBCLASS_HOOK.set(hook);
+}
+
+/// Registers the Phase 36 foreign C-extension `weakref.ref` hook.
+pub fn register_foreign_weakref_hook(hook: ForeignWeakrefHook) {
+    let _ = FOREIGN_WEAKREF_HOOK.set(hook);
+}
+
+/// Attempts to build a subclass of a bridged CPython C-extension type via `pyc-capi-bridge`.
+pub fn try_foreign_subclass(
+    name: &str,
+    bases: &[PyVal],
+    namespace: PyVal,
+    kw: &[(String, PyVal)],
+) -> Option<PyVal> {
+    FOREIGN_SUBCLASS_HOOK
+        .get()
+        .and_then(|h| h(name, bases, namespace, kw))
+}
+
+/// Attempts to create a `weakref.ref` targeting a bridged CPython C-extension object.
+pub fn try_foreign_weakref(target: PyVal, callback: Option<PyVal>) -> Option<PyVal> {
+    FOREIGN_WEAKREF_HOOK.get().and_then(|h| h(target, callback))
+}
+
 thread_local! {
     static SKIP_BYTES_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -187,6 +224,7 @@ pub fn acquire_buffer_view(obj: PyVal) -> Option<PyBufferView> {
                     format: "B".to_owned(),
                     shape: vec![len as isize],
                     strides: vec![1],
+                    suboffsets: Vec::new(),
                     readonly: true,
                     bytes_copy: bs,
                 }

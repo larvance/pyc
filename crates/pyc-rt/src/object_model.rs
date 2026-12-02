@@ -84,8 +84,23 @@ pub fn determine_metaclass(bases: &[PyVal], explicit_meta: Option<PyVal>) -> Res
     })
 }
 
+fn has_foreign_base(bases: &[PyVal]) -> bool {
+    bases.iter().any(|&b| {
+        b.as_obj().is_some_and(|id| {
+            crate::arena::with_obj(
+                id,
+                |o| matches!(o, PyObject::NativeObj { type_name, .. } if type_name == "ForeignPyObj"),
+            )
+            .unwrap_or(false)
+        })
+    })
+}
+
 /// Invokes `metaclass.__prepare__(name, bases, **extra_kw)` if defined, else returns `{}`.
 pub fn prepare_class(name: &str, bases: &[PyVal], keywords: &[(String, PyVal)]) -> PyVal {
+    if has_foreign_base(bases) {
+        return crate::heap::make_dict_empty();
+    }
     let mut explicit_meta = None;
     let mut extra_kw = Vec::new();
     for (k, v) in keywords {
@@ -136,6 +151,11 @@ pub fn build_class(
     namespace: PyVal,
     keywords: &[(String, PyVal)],
 ) -> PyVal {
+    if has_foreign_base(bases)
+        && let Some(sub) = crate::hooks::try_foreign_subclass(name, bases, namespace, keywords)
+    {
+        return sub;
+    }
     let mut explicit_meta = None;
     let mut extra_kw = Vec::new();
     for (k, v) in keywords {

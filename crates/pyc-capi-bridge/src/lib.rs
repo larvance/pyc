@@ -1,12 +1,18 @@
-//! Phase 10 Tier-1 Instant Full C-API Bridge (`pyc-capi-bridge` — "It Just Works" Milestone).
+//! Phase 10 + Phase 36 Tier-1 Exhaustive C-API Bridge (`pyc-capi-bridge`).
 //!
 //! Lazily loads `libpython3.14.so.1.0` via `dlopen(..., RTLD_LAZY | RTLD_GLOBAL)` ONLY when a
 //! CPython C-extension `.so` is imported, providing:
 //! - Identity-preserving `PyVal <-> PyObject*` foreign object proxies (`ForeignPyObj`),
-//! - Full dunder delegation (attributes, calls, arithmetic, comparisons, indexing, iteration, context managers),
+//! - PEP 590 `PyObject_Vectorcall` fast call marshaling,
+//! - Full dunder delegation (attributes, calls, arithmetic, comparisons, indexing, slicing,
+//!   iteration, hashing, `int()`/`float()`/`__index__`, `isinstance`/`issubclass`, context managers),
+//! - Subclassing CPython C-extension types from pure Python (`class Sub(ExtType):`),
+//! - `weakref.ref` support on bridged CPython objects (`PyWeakref_NewRef`),
+//! - `PyCapsule` & `PyDateTime_CAPI` capsule bridging,
 //! - Bidirectional callbacks (`pyc` functions callable from CPython C extensions via `PyCFunction`),
-//! - Full Buffer Protocol (`Py_buffer` / `memoryview`) with `shape`, `strides`, `format`, `tobytes()`, `tolist()`,
-//! - Bidirectional exception translation and thread-safe GIL marshaling.
+//! - Full multi-dimensional strided Buffer Protocol (`Py_buffer` / `memoryview`, `ndim >= 0`,
+//!   positive & negative strides, PIL `suboffsets`, `cast()`, `hex()`, `release()`, live export lock),
+//! - Bidirectional exception translation (including custom C-extension exception classes) and GIL guards.
 
 #![allow(unsafe_code)]
 
@@ -15,11 +21,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use pyc_rt::fmt;
 use pyc_rt::heap::{
-    NativeFnWrapper, NativePayload, PyObject as PycObj, inc_ref, with_rt, with_rt_mut,
+    NativeFnWrapper, NativePayload, PyObject as PycObj, dec_ref, inc_ref, with_rt, with_rt_mut,
 };
 use pyc_rt::hooks::{
     PyBufferView, acquire_buffer_view, register_buffer_hook, register_ext_import_hook,
-    register_memoryview_hook,
+    register_foreign_subclass_hook, register_foreign_weakref_hook, register_memoryview_hook,
 };
 use pyc_rt::ops;
 use pyc_rt::val::PyVal;
@@ -29,7 +35,10 @@ const RTLD_LAZY: c_int = 1;
 const RTLD_GLOBAL: c_int = 0x100;
 const METH_VARARGS: c_int = 0x0001;
 const METH_KEYWORDS: c_int = 0x0002;
+const PYBUF_SIMPLE: c_int = 0x0000;
 const PYBUF_FULL_RO: c_int = 0x001c;
+const PYBUF_INDIRECT: c_int = 0x0100 | 0x0010 | 0x0008;
+const PYBUF_RECORDS_RO: c_int = 0x0018 | 0x0004;
 
 const PY_LT: c_int = 0;
 const PY_LE: c_int = 1;
@@ -110,6 +119,12 @@ static PYC_CB_METHOD_DEF: CPyMethodDef = CPyMethodDef {
 type UnaryObjFn = unsafe extern "C" fn(*mut CPythonObject) -> *mut CPythonObject;
 type BinaryObjFn =
     unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> *mut CPythonObject;
+type VectorcallFn = unsafe extern "C" fn(
+    *mut CPythonObject,
+    *const *mut CPythonObject,
+    usize,
+    *mut CPythonObject,
+) -> *mut CPythonObject;
 
 struct CPyApi {
     py_initialize_ex: unsafe extern "C" fn(c_int),
@@ -121,6 +136,8 @@ struct CPyApi {
     py_none: *mut CPythonObject,
     py_true: *mut CPythonObject,
     py_false: *mut CPythonObject,
+    type_type: *mut CPythonObject,
+    type_base_object: *mut CPythonObject,
     type_long: *mut CPythonObject,
     type_bool: *mut CPythonObject,
     type_float: *mut CPythonObject,
@@ -129,9 +146,14 @@ struct CPyApi {
     type_list: *mut CPythonObject,
     type_tuple: *mut CPythonObject,
     type_dict: *mut CPythonObject,
+    exc_exception: *mut *mut CPythonObject,
     exc_runtime_error: *mut *mut CPythonObject,
     exc_value_error: *mut *mut CPythonObject,
     exc_type_error: *mut *mut CPythonObject,
+    exc_key_error: *mut *mut CPythonObject,
+    exc_index_error: *mut *mut CPythonObject,
+    exc_attr_error: *mut *mut CPythonObject,
+    exc_buffer_error: *mut *mut CPythonObject,
     obj_type: UnaryObjFn,
     long_from_ll: unsafe extern "C" fn(c_longlong) -> *mut CPythonObject,
     long_from_str:
@@ -161,6 +183,13 @@ struct CPyApi {
         *mut *mut CPythonObject,
         *mut *mut CPythonObject,
     ) -> c_int,
+    set_new: unsafe extern "C" fn(*mut CPythonObject) -> *mut CPythonObject,
+    set_add: unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> c_int,
+    slice_new: unsafe extern "C" fn(
+        *mut CPythonObject,
+        *mut CPythonObject,
+        *mut CPythonObject,
+    ) -> *mut CPythonObject,
     getattr_str: unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> *mut CPythonObject,
     setattr_str:
         unsafe extern "C" fn(*mut CPythonObject, *const c_char, *mut CPythonObject) -> c_int,
@@ -169,6 +198,10 @@ struct CPyApi {
         *mut CPythonObject,
         *mut CPythonObject,
     ) -> *mut CPythonObject,
+    vectorcall: Option<VectorcallFn>,
+    obj_isinstance: unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> c_int,
+    obj_issubclass: unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> c_int,
+    obj_hash: unsafe extern "C" fn(*mut CPythonObject) -> isize,
     obj_str: UnaryObjFn,
     obj_repr: UnaryObjFn,
     obj_len: unsafe extern "C" fn(*mut CPythonObject) -> isize,
@@ -201,6 +234,9 @@ struct CPyApi {
     num_neg: UnaryObjFn,
     num_pos: UnaryObjFn,
     num_inv: UnaryObjFn,
+    num_long: UnaryObjFn,
+    num_float: UnaryObjFn,
+    num_index: UnaryObjFn,
     import_module: unsafe extern "C" fn(*const c_char) -> *mut CPythonObject,
     sys_get_obj: unsafe extern "C" fn(*const c_char) -> *mut CPythonObject,
     err_occurred: unsafe extern "C" fn() -> *mut CPythonObject,
@@ -219,6 +255,7 @@ struct CPyApi {
     check_buffer: unsafe extern "C" fn(*mut CPythonObject) -> c_int,
     get_buffer: unsafe extern "C" fn(*mut CPythonObject, *mut CPyBuffer, c_int) -> c_int,
     release_buffer: unsafe extern "C" fn(*mut CPyBuffer),
+    memview_from_obj: UnaryObjFn,
     cfunc_new_ex: unsafe extern "C" fn(
         *const CPyMethodDef,
         *mut CPythonObject,
@@ -230,6 +267,11 @@ struct CPyApi {
         Option<unsafe extern "C" fn(*mut CPythonObject)>,
     ) -> *mut CPythonObject,
     capsule_get_ptr: unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> *mut c_void,
+    capsule_get_name: unsafe extern "C" fn(*mut CPythonObject) -> *const c_char,
+    #[allow(dead_code)]
+    capsule_is_valid: unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> c_int,
+    weakref_new: unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> *mut CPythonObject,
+    eval_builtins: *mut CPythonObject,
 }
 
 unsafe impl Send for CPyApi {}
@@ -237,6 +279,7 @@ unsafe impl Sync for CPyApi {}
 
 static CPY_API: OnceLock<Option<CPyApi>> = OnceLock::new();
 static FOREIGN_IDENTITY: OnceLock<Mutex<FxHashMap<usize, PyVal>>> = OnceLock::new();
+static METHOD_WRAPPER_FACTORY: OnceLock<usize> = OnceLock::new();
 
 fn identity_table() -> &'static Mutex<FxHashMap<usize, PyVal>> {
     FOREIGN_IDENTITY.get_or_init(|| Mutex::new(FxHashMap::default()))
@@ -273,7 +316,9 @@ fn load_cpy() -> Option<&'static CPyApi> {
                     .ok()?)?)
                 };
             }
-            let api = CPyApi {
+            let vectorcall = sym(c"PyObject_Vectorcall")
+                .map(|p| std::mem::transmute::<*mut c_void, VectorcallFn>(p));
+            let mut api = CPyApi {
                 py_initialize_ex: load_fn!("Py_InitializeEx", unsafe extern "C" fn(c_int)),
                 py_eval_save_thread: load_fn!(
                     "PyEval_SaveThread",
@@ -286,6 +331,8 @@ fn load_cpy() -> Option<&'static CPyApi> {
                 py_none: sym(c"_Py_NoneStruct")?.cast(),
                 py_true: sym(c"_Py_TrueStruct")?.cast(),
                 py_false: sym(c"_Py_FalseStruct")?.cast(),
+                type_type: sym(c"PyType_Type")?.cast(),
+                type_base_object: sym(c"PyBaseObject_Type")?.cast(),
                 type_long: sym(c"PyLong_Type")?.cast(),
                 type_bool: sym(c"PyBool_Type")?.cast(),
                 type_float: sym(c"PyFloat_Type")?.cast(),
@@ -294,9 +341,14 @@ fn load_cpy() -> Option<&'static CPyApi> {
                 type_list: sym(c"PyList_Type")?.cast(),
                 type_tuple: sym(c"PyTuple_Type")?.cast(),
                 type_dict: sym(c"PyDict_Type")?.cast(),
+                exc_exception: sym(c"PyExc_Exception")?.cast(),
                 exc_runtime_error: sym(c"PyExc_RuntimeError")?.cast(),
                 exc_value_error: sym(c"PyExc_ValueError")?.cast(),
                 exc_type_error: sym(c"PyExc_TypeError")?.cast(),
+                exc_key_error: sym(c"PyExc_KeyError")?.cast(),
+                exc_index_error: sym(c"PyExc_IndexError")?.cast(),
+                exc_attr_error: sym(c"PyExc_AttributeError")?.cast(),
+                exc_buffer_error: sym(c"PyExc_BufferError")?.cast(),
                 obj_type: load_fn!("PyObject_Type", UnaryObjFn),
                 long_from_ll: load_fn!(
                     "PyLong_FromLongLong",
@@ -392,6 +444,22 @@ fn load_cpy() -> Option<&'static CPyApi> {
                         *mut *mut CPythonObject,
                     ) -> c_int
                 ),
+                set_new: load_fn!(
+                    "PySet_New",
+                    unsafe extern "C" fn(*mut CPythonObject) -> *mut CPythonObject
+                ),
+                set_add: load_fn!(
+                    "PySet_Add",
+                    unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> c_int
+                ),
+                slice_new: load_fn!(
+                    "PySlice_New",
+                    unsafe extern "C" fn(
+                        *mut CPythonObject,
+                        *mut CPythonObject,
+                        *mut CPythonObject,
+                    ) -> *mut CPythonObject
+                ),
                 getattr_str: load_fn!(
                     "PyObject_GetAttrString",
                     unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> *mut CPythonObject
@@ -411,6 +479,19 @@ fn load_cpy() -> Option<&'static CPyApi> {
                         *mut CPythonObject,
                         *mut CPythonObject,
                     ) -> *mut CPythonObject
+                ),
+                vectorcall,
+                obj_isinstance: load_fn!(
+                    "PyObject_IsInstance",
+                    unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> c_int
+                ),
+                obj_issubclass: load_fn!(
+                    "PyObject_IsSubclass",
+                    unsafe extern "C" fn(*mut CPythonObject, *mut CPythonObject) -> c_int
+                ),
+                obj_hash: load_fn!(
+                    "PyObject_Hash",
+                    unsafe extern "C" fn(*mut CPythonObject) -> isize
                 ),
                 obj_str: load_fn!("PyObject_Str", UnaryObjFn),
                 obj_repr: load_fn!("PyObject_Repr", UnaryObjFn),
@@ -468,6 +549,9 @@ fn load_cpy() -> Option<&'static CPyApi> {
                 num_neg: load_fn!("PyNumber_Negative", UnaryObjFn),
                 num_pos: load_fn!("PyNumber_Positive", UnaryObjFn),
                 num_inv: load_fn!("PyNumber_Invert", UnaryObjFn),
+                num_long: load_fn!("PyNumber_Long", UnaryObjFn),
+                num_float: load_fn!("PyNumber_Float", UnaryObjFn),
+                num_index: load_fn!("PyNumber_Index", UnaryObjFn),
                 import_module: load_fn!(
                     "PyImport_ImportModule",
                     unsafe extern "C" fn(*const c_char) -> *mut CPythonObject
@@ -510,6 +594,7 @@ fn load_cpy() -> Option<&'static CPyApi> {
                     unsafe extern "C" fn(*mut CPythonObject, *mut CPyBuffer, c_int) -> c_int
                 ),
                 release_buffer: load_fn!("PyBuffer_Release", unsafe extern "C" fn(*mut CPyBuffer)),
+                memview_from_obj: load_fn!("PyMemoryView_FromObject", UnaryObjFn),
                 cfunc_new_ex: load_fn!(
                     "PyCFunction_NewEx",
                     unsafe extern "C" fn(
@@ -530,10 +615,31 @@ fn load_cpy() -> Option<&'static CPyApi> {
                     "PyCapsule_GetPointer",
                     unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> *mut c_void
                 ),
+                capsule_get_name: load_fn!(
+                    "PyCapsule_GetName",
+                    unsafe extern "C" fn(*mut CPythonObject) -> *const c_char
+                ),
+                capsule_is_valid: load_fn!(
+                    "PyCapsule_IsValid",
+                    unsafe extern "C" fn(*mut CPythonObject, *const c_char) -> c_int
+                ),
+                weakref_new: load_fn!(
+                    "PyWeakref_NewRef",
+                    unsafe extern "C" fn(
+                        *mut CPythonObject,
+                        *mut CPythonObject,
+                    ) -> *mut CPythonObject
+                ),
+                eval_builtins: std::ptr::null_mut(),
             };
             // Initialize embedded CPython interpreter without installing signal handlers,
-            // then release the main GIL so any `pyc` OS thread can use `PyGILState_Ensure` safely!
+            // grab `builtins.eval` for method descriptor wrapping, then release main GIL!
             (api.py_initialize_ex)(0);
+            let builtins_mod = (api.import_module)(c"builtins".as_ptr());
+            if !builtins_mod.is_null() {
+                api.eval_builtins = (api.getattr_str)(builtins_mod, c"eval".as_ptr());
+                (api.dec_ref)(builtins_mod);
+            }
             let _ = (api.py_eval_save_thread)();
             Some(api)
         })
@@ -613,8 +719,9 @@ unsafe fn read_py_unicode(api: &CPyApi, obj: *mut CPythonObject) -> Option<Strin
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-/// Translates any active CPython exception into the matching `pyc-rt` exception!
-unsafe fn translate_cpy_exception(api: &CPyApi) -> PyVal {
+/// Translates any active CPython exception into the matching `pyc-rt` exception (preserving
+/// custom C-extension exception types on `_foreign_exc_type` so `except ext.MyError:` works!).
+unsafe fn translate_cpy_exception(api: &'static CPyApi) -> PyVal {
     if unsafe { (api.err_occurred)() }.is_null() {
         return PyVal::NONE;
     }
@@ -646,10 +753,13 @@ unsafe fn translate_cpy_exception(api: &CPyApi) -> PyVal {
             unsafe { (api.dec_ref)(str_obj) };
         }
     }
+    let foreign_ptype = if !ptype.is_null() {
+        // Transfer ownership of `ptype` ref into `ForeignPyObj`.
+        Some(wrap_foreign_pyobj(api, ptype))
+    } else {
+        None
+    };
     unsafe {
-        if !ptype.is_null() {
-            (api.dec_ref)(ptype);
-        }
         if !pvalue.is_null() {
             (api.dec_ref)(pvalue);
         }
@@ -659,13 +769,21 @@ unsafe fn translate_cpy_exception(api: &CPyApi) -> PyVal {
         (api.err_clear)();
     }
 
-    with_rt_mut(|rt| {
-        if rt.exc_classes.contains_key(&exc_name) {
-            rt.raise_msg(&exc_name, msg)
-        } else {
-            rt.raise_msg("RuntimeError", format!("{exc_name}: {msg}"))
-        }
-    })
+    let exc_cls = with_rt(|rt| {
+        rt.exc_classes
+            .get(&exc_name)
+            .or_else(|| rt.exc_classes.get("Exception"))
+            .copied()
+            .unwrap_or(PyVal::NONE)
+    });
+    let mut exc =
+        pyc_rt::heap::PyException::new(exc_cls, exc_name, vec![pyc_rt::heap::make_str(msg)], None);
+    if let Some(fty) = foreign_ptype {
+        exc.extra_attrs.push(("_foreign_exc_type".to_owned(), fty));
+    }
+    let exc_val = pyc_rt::heap::alloc(PycObj::Exception(exc));
+    ops::raise_val(Some(exc_val));
+    PyVal::NONE
 }
 
 /// Trampoline allowing CPython C extensions to call directly back into `pyc` functions!
@@ -705,23 +823,27 @@ unsafe extern "C" fn pyc_callback_trampoline(
     let res = ops::call_value(callee, &pos, &kw);
     if ops::has_exc() {
         let exc = ops::get_exc();
-        let ename = with_rt(|_rt| {
-            exc.as_obj()
-                .and_then(|id| {
-                    (pyc_rt::arena::with_obj(id, |__o| match __o {
-                        PycObj::Exception(e) => Some(e.type_name.clone()),
-                        _ => None,
-                    }))
-                    .flatten()
+        let ename = exc
+            .as_obj()
+            .and_then(|id| {
+                pyc_rt::arena::with_obj(id, |o| match o {
+                    PycObj::Exception(e) => Some(e.type_name.clone()),
+                    _ => None,
                 })
-                .unwrap_or_else(|| "RuntimeError".to_owned())
-        });
+                .flatten()
+            })
+            .unwrap_or_else(|| "RuntimeError".to_owned());
         let emsg = fmt::py_str(exc);
         ops::clear_exc();
         let exc_cls = unsafe {
             match ename.as_str() {
                 "ValueError" => *api.exc_value_error,
                 "TypeError" => *api.exc_type_error,
+                "KeyError" => *api.exc_key_error,
+                "IndexError" => *api.exc_index_error,
+                "AttributeError" => *api.exc_attr_error,
+                "BufferError" => *api.exc_buffer_error,
+                "Exception" => *api.exc_exception,
                 _ => *api.exc_runtime_error,
             }
         };
@@ -732,8 +854,35 @@ unsafe extern "C" fn pyc_callback_trampoline(
     unsafe { pyval_to_cpy(api, res) }
 }
 
+/// Returns a CPython helper `lambda cb: (lambda *a, **kw: cb(*a, **kw))` so Python methods placed on
+/// a CPython subclass of a C-extension type are genuine CPython `FunctionType` descriptors!
+unsafe fn get_method_wrapper_factory(api: &'static CPyApi) -> *mut CPythonObject {
+    let addr = *METHOD_WRAPPER_FACTORY.get_or_init(|| {
+        if api.eval_builtins.is_null() {
+            return 0;
+        }
+        let expr = "lambda cb: (lambda *a, **kw: cb(*a, **kw))";
+        let s = unsafe { (api.unicode_from_str)(expr.as_ptr().cast(), expr.len() as isize) };
+        let g = unsafe { (api.dict_new)() };
+        let tup = unsafe { (api.tuple_new)(2) };
+        unsafe {
+            (api.tuple_set)(tup, 0, s);
+            (api.tuple_set)(tup, 1, g);
+        }
+        let factory = unsafe { (api.call_obj)(api.eval_builtins, tup, std::ptr::null_mut()) };
+        unsafe { (api.dec_ref)(tup) };
+        if factory.is_null() {
+            unsafe { (api.err_clear)() };
+            0
+        } else {
+            factory as usize
+        }
+    });
+    addr as *mut CPythonObject
+}
+
 /// Converts a `pyc` [`PyVal`] into a new owned CPython `*mut CPythonObject`.
-unsafe fn pyval_to_cpy(api: &CPyApi, v: PyVal) -> *mut CPythonObject {
+unsafe fn pyval_to_cpy(api: &'static CPyApi, v: PyVal) -> *mut CPythonObject {
     if v.is_none() {
         unsafe { (api.inc_ref)(api.py_none) };
         return api.py_none;
@@ -762,6 +911,10 @@ unsafe fn pyval_to_cpy(api: &CPyApi, v: PyVal) -> *mut CPythonObject {
         List(Vec<PyVal>),
         Tuple(Vec<PyVal>),
         Dict(Vec<(PyVal, PyVal)>),
+        Set(Vec<PyVal>),
+        Slice(Option<i64>, Option<i64>, Option<i64>),
+        BuiltinClass(String),
+        MemViewBytes(Vec<u8>),
         Callable(PyVal),
         Fallback,
     }
@@ -779,6 +932,18 @@ unsafe fn pyval_to_cpy(api: &CPyApi, v: PyVal) -> *mut CPythonObject {
             PycObj::Bytes(b) => Snap::Bytes(b.clone()),
             PycObj::Tuple(xs) => Snap::Tuple(xs.clone()),
             PycObj::Dict(d) => Snap::Dict(d.pairs_vec()),
+            PycObj::Set(s) => Snap::Set(s.items_vec()),
+            PycObj::Slice { start, stop, step } => Snap::Slice(*start, *stop, *step),
+            PycObj::Class(c) => Snap::BuiltinClass(c.name.clone()),
+            PycObj::NativeObj {
+                type_name, payload, ..
+            } if type_name == "memoryview" => {
+                if let Some(mv) = payload.0.downcast_ref::<PyBufferView>() {
+                    Snap::MemViewBytes(mv.bytes_copy.clone())
+                } else {
+                    Snap::Fallback
+                }
+            }
             PycObj::Func(_)
             | PycObj::NativeFn { .. }
             | PycObj::BuiltinFn(_)
@@ -823,6 +988,84 @@ unsafe fn pyval_to_cpy(api: &CPyApi, v: PyVal) -> *mut CPythonObject {
                 }
             }
             d
+        }
+        Snap::Set(xs) => {
+            let s = unsafe { (api.set_new)(std::ptr::null_mut()) };
+            for item in xs {
+                let ci = unsafe { pyval_to_cpy(api, item) };
+                unsafe {
+                    let _ = (api.set_add)(s, ci);
+                    (api.dec_ref)(ci);
+                }
+            }
+            s
+        }
+        Snap::Slice(start, stop, step) => {
+            let s0 = start.map_or_else(
+                || {
+                    unsafe { (api.inc_ref)(api.py_none) };
+                    api.py_none
+                },
+                |n| unsafe { (api.long_from_ll)(n) },
+            );
+            let s1 = stop.map_or_else(
+                || {
+                    unsafe { (api.inc_ref)(api.py_none) };
+                    api.py_none
+                },
+                |n| unsafe { (api.long_from_ll)(n) },
+            );
+            let s2 = step.map_or_else(
+                || {
+                    unsafe { (api.inc_ref)(api.py_none) };
+                    api.py_none
+                },
+                |n| unsafe { (api.long_from_ll)(n) },
+            );
+            let sl = unsafe { (api.slice_new)(s0, s1, s2) };
+            unsafe {
+                (api.dec_ref)(s0);
+                (api.dec_ref)(s1);
+                (api.dec_ref)(s2);
+            }
+            sl
+        }
+        Snap::BuiltinClass(name) => {
+            let ty_ptr = unsafe {
+                match name.as_str() {
+                    "object" => api.type_base_object,
+                    "type" => api.type_type,
+                    "int" => api.type_long,
+                    "bool" => api.type_bool,
+                    "float" => api.type_float,
+                    "str" => api.type_unicode,
+                    "bytes" => api.type_bytes,
+                    "list" => api.type_list,
+                    "tuple" => api.type_tuple,
+                    "dict" => api.type_dict,
+                    "Exception" => *api.exc_exception,
+                    "ValueError" => *api.exc_value_error,
+                    "TypeError" => *api.exc_type_error,
+                    "RuntimeError" => *api.exc_runtime_error,
+                    "KeyError" => *api.exc_key_error,
+                    "IndexError" => *api.exc_index_error,
+                    "AttributeError" => *api.exc_attr_error,
+                    "BufferError" => *api.exc_buffer_error,
+                    _ => std::ptr::null_mut(),
+                }
+            };
+            if !ty_ptr.is_null() {
+                unsafe { (api.inc_ref)(ty_ptr) };
+                return ty_ptr;
+            }
+            let s = fmt::py_str(v);
+            unsafe { (api.unicode_from_str)(s.as_ptr().cast(), s.len() as isize) }
+        }
+        Snap::MemViewBytes(bs) => {
+            let b_obj = unsafe { (api.bytes_from_str)(bs.as_ptr().cast(), bs.len() as isize) };
+            let mv = unsafe { (api.memview_from_obj)(b_obj) };
+            unsafe { (api.dec_ref)(b_obj) };
+            mv
         }
         Snap::Callable(cb) => {
             inc_ref(cb);
@@ -943,6 +1186,91 @@ unsafe fn cpy_to_pyval_owned(api: &'static CPyApi, ptr: *mut CPythonObject) -> P
     wrap_foreign_pyobj(api, ptr)
 }
 
+/// Calls a CPython callable using PEP 590 `PyObject_Vectorcall` fast path (avoiding heap tuple/dict
+/// allocations on hot calls!), falling back to `PyObject_Call` when unavailable.
+unsafe fn call_cpy_fast(
+    api: &'static CPyApi,
+    callee: *mut CPythonObject,
+    args: &[PyVal],
+    kw: &[(String, PyVal)],
+) -> *mut CPythonObject {
+    if let Some(vcall) = api.vectorcall {
+        let total = args.len() + kw.len();
+        let mut stack_buf: [*mut CPythonObject; 8] = [std::ptr::null_mut(); 8];
+        let mut heap_buf: Vec<*mut CPythonObject> = Vec::new();
+        let slice: &mut [*mut CPythonObject] = if total <= 8 {
+            &mut stack_buf[..total]
+        } else {
+            heap_buf.resize(total, std::ptr::null_mut());
+            &mut heap_buf[..total]
+        };
+        for (i, &a) in args.iter().enumerate() {
+            slice[i] = unsafe { pyval_to_cpy(api, a) };
+        }
+        let kwnames = if kw.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            let kt = unsafe { (api.tuple_new)(kw.len() as isize) };
+            for (j, (k, v)) in kw.iter().enumerate() {
+                let ck = unsafe { (api.unicode_from_str)(k.as_ptr().cast(), k.len() as isize) };
+                unsafe { (api.tuple_set)(kt, j as isize, ck) };
+                slice[args.len() + j] = unsafe { pyval_to_cpy(api, *v) };
+            }
+            kt
+        };
+        let res = unsafe {
+            vcall(
+                callee,
+                if total == 0 {
+                    std::ptr::null()
+                } else {
+                    slice.as_ptr()
+                },
+                args.len(),
+                kwnames,
+            )
+        };
+        for &p in slice.iter() {
+            if !p.is_null() {
+                unsafe { (api.dec_ref)(p) };
+            }
+        }
+        if !kwnames.is_null() {
+            unsafe { (api.dec_ref)(kwnames) };
+        }
+        return res;
+    }
+
+    let tup = unsafe { (api.tuple_new)(args.len() as isize) };
+    for (i, &a) in args.iter().enumerate() {
+        let ca = unsafe { pyval_to_cpy(api, a) };
+        unsafe { (api.tuple_set)(tup, i as isize, ca) };
+    }
+    let kw_ptr = if kw.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        let d = unsafe { (api.dict_new)() };
+        for (k, v) in kw {
+            let ck = unsafe { (api.unicode_from_str)(k.as_ptr().cast(), k.len() as isize) };
+            let cv = unsafe { pyval_to_cpy(api, *v) };
+            unsafe {
+                (api.dict_set)(d, ck, cv);
+                (api.dec_ref)(ck);
+                (api.dec_ref)(cv);
+            }
+        }
+        d
+    };
+    let res = unsafe { (api.call_obj)(callee, tup, kw_ptr) };
+    unsafe {
+        (api.dec_ref)(tup);
+        if !kw_ptr.is_null() {
+            (api.dec_ref)(kw_ptr);
+        }
+    }
+    res
+}
+
 fn wrap_foreign_pyobj(api: &'static CPyApi, ptr: *mut CPythonObject) -> PyVal {
     let addr = ptr as usize;
     let cached = identity_table()
@@ -1009,38 +1337,27 @@ fn wrap_foreign_pyobj(api: &'static CPyApi, ptr: *mut CPythonObject) -> PyVal {
 
     let call_fn = make_fn("__call__", move |args, kw| {
         let _gil = GilGuard::acquire(api);
-        let tup = unsafe { (api.tuple_new)(args.len() as isize) };
-        for (i, &a) in args.iter().enumerate() {
-            let ca = unsafe { pyval_to_cpy(api, a) };
-            unsafe { (api.tuple_set)(tup, i as isize, ca) };
-        }
-        let kw_ptr = if kw.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            let d = unsafe { (api.dict_new)() };
-            for (k, v) in kw {
-                let ck = unsafe { (api.unicode_from_str)(k.as_ptr().cast(), k.len() as isize) };
-                let cv = unsafe { pyval_to_cpy(api, *v) };
-                unsafe {
-                    (api.dict_set)(d, ck, cv);
-                    (api.dec_ref)(ck);
-                    (api.dec_ref)(cv);
-                }
-            }
-            d
-        };
-        let res = unsafe { (api.call_obj)(addr as *mut CPythonObject, tup, kw_ptr) };
-        unsafe {
-            (api.dec_ref)(tup);
-            if !kw_ptr.is_null() {
-                (api.dec_ref)(kw_ptr);
-            }
-        }
+        let res = unsafe { call_cpy_fast(api, addr as *mut CPythonObject, args, kw) };
         unsafe { cpy_to_pyval_owned(api, res) }
     });
 
     let getattr_fn = make_fn("__getattr__", move |args, _| {
         let attr = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+        if attr == "__pyc_capsule_name__" {
+            let _gil = GilGuard::acquire(api);
+            let cname = unsafe { (api.capsule_get_name)(addr as *mut CPythonObject) };
+            if !unsafe { (api.err_occurred)() }.is_null() {
+                unsafe { (api.err_clear)() };
+                return PyVal::NONE;
+            }
+            if cname.is_null() {
+                return PyVal::NONE;
+            }
+            let s = unsafe { CStr::from_ptr(cname) }
+                .to_string_lossy()
+                .into_owned();
+            return pyc_rt::heap::make_str(s);
+        }
         let Ok(cs) = CString::new(attr.as_str()) else {
             return pyc_rt::heap::raise_msg("AttributeError", attr);
         };
@@ -1065,6 +1382,67 @@ fn wrap_foreign_pyobj(api: &'static CPyApi, ptr: *mut CPythonObject) -> PyVal {
             return unsafe { translate_cpy_exception(api) };
         }
         PyVal::NONE
+    });
+
+    let delattr_fn = make_fn("__delattr__", move |args, _| {
+        let Some(&av) = args.first() else {
+            return PyVal::NONE;
+        };
+        let attr = fmt::py_str(av);
+        let Ok(cs) = CString::new(attr.as_str()) else {
+            return pyc_rt::heap::raise_msg("AttributeError", attr);
+        };
+        let _gil = GilGuard::acquire(api);
+        let rc = unsafe {
+            (api.setattr_str)(
+                addr as *mut CPythonObject,
+                cs.as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc < 0 {
+            return unsafe { translate_cpy_exception(api) };
+        }
+        PyVal::NONE
+    });
+
+    let inst_check = make_fn("__instancecheck__", move |args, _| {
+        let Some(&inst) = args.first() else {
+            return PyVal::FALSE;
+        };
+        let _gil = GilGuard::acquire(api);
+        let ci = unsafe { pyval_to_cpy(api, inst) };
+        let rc = unsafe { (api.obj_isinstance)(ci, addr as *mut CPythonObject) };
+        unsafe { (api.dec_ref)(ci) };
+        if rc < 0 {
+            unsafe { (api.err_clear)() };
+            return PyVal::FALSE;
+        }
+        PyVal::from_bool(rc != 0)
+    });
+
+    let sub_check = make_fn("__subclasscheck__", move |args, _| {
+        let Some(&sub) = args.first() else {
+            return PyVal::FALSE;
+        };
+        let _gil = GilGuard::acquire(api);
+        let cs = unsafe { pyval_to_cpy(api, sub) };
+        let rc = unsafe { (api.obj_issubclass)(cs, addr as *mut CPythonObject) };
+        unsafe { (api.dec_ref)(cs) };
+        if rc < 0 {
+            unsafe { (api.err_clear)() };
+            return PyVal::FALSE;
+        }
+        PyVal::from_bool(rc != 0)
+    });
+
+    let hash_fn = make_fn("__hash__", move |_, _| {
+        let _gil = GilGuard::acquire(api);
+        let h = unsafe { (api.obj_hash)(addr as *mut CPythonObject) };
+        if h == -1 && !unsafe { (api.err_occurred)() }.is_null() {
+            return unsafe { translate_cpy_exception(api) };
+        }
+        pyc_rt::heap::make_int(h as i64)
     });
 
     let str_fn = make_fn("__str__", move |_, _| {
@@ -1178,12 +1556,8 @@ fn wrap_foreign_pyobj(api: &'static CPyApi, ptr: *mut CPythonObject) -> PyVal {
         if m.is_null() {
             return unsafe { translate_cpy_exception(api) };
         }
-        let tup = unsafe { (api.tuple_new)(0) };
-        let res = unsafe { (api.call_obj)(m, tup, std::ptr::null_mut()) };
-        unsafe {
-            (api.dec_ref)(tup);
-            (api.dec_ref)(m);
-        }
+        let res = unsafe { call_cpy_fast(api, m, &[], &[]) };
+        unsafe { (api.dec_ref)(m) };
         unsafe { cpy_to_pyval_owned(api, res) }
     });
 
@@ -1193,29 +1567,115 @@ fn wrap_foreign_pyobj(api: &'static CPyApi, ptr: *mut CPythonObject) -> PyVal {
         if m.is_null() {
             return unsafe { translate_cpy_exception(api) };
         }
-        let tup = unsafe { (api.tuple_new)(3) };
-        for i in 0..3 {
-            let ca = args.get(i).map_or_else(
-                || {
-                    unsafe { (api.inc_ref)(api.py_none) };
-                    api.py_none
-                },
-                |&v| unsafe { pyval_to_cpy(api, v) },
-            );
-            unsafe { (api.tuple_set)(tup, i as isize, ca) };
-        }
-        let res = unsafe { (api.call_obj)(m, tup, std::ptr::null_mut()) };
-        unsafe {
-            (api.dec_ref)(tup);
-            (api.dec_ref)(m);
-        }
+        let a0 = args.first().copied().unwrap_or(PyVal::NONE);
+        let a1 = args.get(1).copied().unwrap_or(PyVal::NONE);
+        let a2 = args.get(2).copied().unwrap_or(PyVal::NONE);
+        let res = unsafe { call_cpy_fast(api, m, &[a0, a1, a2], &[]) };
+        unsafe { (api.dec_ref)(m) };
         unsafe { cpy_to_pyval_owned(api, res) }
+    });
+
+    let coerce_exc_fn = make_fn("__coerce_exception__", move |_, _| {
+        let _gil = GilGuard::acquire(api);
+        let obj = addr as *mut CPythonObject;
+        let builtins = unsafe { (api.import_module)(c"builtins".as_ptr()) };
+        if builtins.is_null() {
+            unsafe { (api.err_clear)() };
+            return PyVal::NONE;
+        }
+        let base_exc = unsafe { (api.getattr_str)(builtins, c"BaseException".as_ptr()) };
+        unsafe { (api.dec_ref)(builtins) };
+        if base_exc.is_null() {
+            unsafe { (api.err_clear)() };
+            return PyVal::NONE;
+        }
+        let is_inst = unsafe { (api.obj_isinstance)(obj, base_exc) };
+        if is_inst < 0 {
+            unsafe { (api.err_clear)() };
+        }
+        let is_sub = if is_inst <= 0 {
+            let r = unsafe { (api.obj_issubclass)(obj, base_exc) };
+            if r < 0 {
+                unsafe { (api.err_clear)() };
+            }
+            r
+        } else {
+            0
+        };
+        unsafe { (api.dec_ref)(base_exc) };
+        if is_inst <= 0 && is_sub <= 0 {
+            return PyVal::NONE;
+        }
+        let (exc_ty, msg) = if is_inst > 0 {
+            let ty = unsafe { (api.obj_type)(obj) };
+            let str_obj = unsafe { (api.obj_str)(obj) };
+            let m = if !str_obj.is_null() {
+                let s = unsafe { read_py_unicode(api, str_obj) }.unwrap_or_default();
+                unsafe { (api.dec_ref)(str_obj) };
+                s
+            } else {
+                unsafe { (api.err_clear)() };
+                String::new()
+            };
+            (ty, m)
+        } else {
+            unsafe { (api.inc_ref)(obj) };
+            (obj, String::new())
+        };
+        let mut exc_name = "Exception".to_owned();
+        if !exc_ty.is_null() {
+            let nm = unsafe { (api.getattr_str)(exc_ty, c"__name__".as_ptr()) };
+            if !nm.is_null() {
+                if let Some(s) = unsafe { read_py_unicode(api, nm) } {
+                    exc_name = s;
+                }
+                unsafe { (api.dec_ref)(nm) };
+            } else {
+                unsafe { (api.err_clear)() };
+            }
+        }
+        let fty = if !exc_ty.is_null() {
+            Some(wrap_foreign_pyobj(api, exc_ty))
+        } else {
+            None
+        };
+        let exc_cls = with_rt(|rt| {
+            rt.exc_classes
+                .get(&exc_name)
+                .or_else(|| rt.exc_classes.get("Exception"))
+                .copied()
+                .unwrap_or(PyVal::NONE)
+        });
+        let args = if msg.is_empty() && is_sub > 0 {
+            Vec::new()
+        } else {
+            vec![pyc_rt::heap::make_str(msg)]
+        };
+        let mut exc = pyc_rt::heap::PyException::new(exc_cls, exc_name, args, None);
+        if let Some(ft) = fty {
+            exc.extra_attrs.push(("_foreign_exc_type".to_owned(), ft));
+        }
+        pyc_rt::heap::alloc(PycObj::Exception(exc))
     });
 
     let attrs = vec![
         ("__call__".to_owned(), call_fn),
         ("__getattr__".to_owned(), getattr_fn),
         ("__setattr__".to_owned(), setattr_fn),
+        ("__delattr__".to_owned(), delattr_fn),
+        ("__instancecheck__".to_owned(), inst_check),
+        ("__subclasscheck__".to_owned(), sub_check),
+        ("__coerce_exception__".to_owned(), coerce_exc_fn),
+        ("__hash__".to_owned(), hash_fn),
+        ("__int__".to_owned(), make_unary("__int__", api.num_long)),
+        (
+            "__float__".to_owned(),
+            make_unary("__float__", api.num_float),
+        ),
+        (
+            "__index__".to_owned(),
+            make_unary("__index__", api.num_index),
+        ),
         ("__str__".to_owned(), str_fn),
         ("__repr__".to_owned(), repr_fn),
         ("__len__".to_owned(), len_fn),
@@ -1326,8 +1786,206 @@ fn wrap_foreign_pyobj(api: &'static CPyApi, ptr: *mut CPythonObject) -> PyVal {
 }
 
 // =========================================================================
-// Buffer Protocol (`Py_buffer` / `memoryview`)
+// Phase 36: Subclassing C Extension Types & Weakrefs on Foreign Objects
 // =========================================================================
+
+fn foreign_subclass_hook(
+    name: &str,
+    bases: &[PyVal],
+    namespace: PyVal,
+    _kw: &[(String, PyVal)],
+) -> Option<PyVal> {
+    let api = load_cpy()?;
+    let _gil = GilGuard::acquire(api);
+
+    let cname = unsafe { (api.unicode_from_str)(name.as_ptr().cast(), name.len() as isize) };
+    let cbases = unsafe { (api.tuple_new)(bases.len() as isize) };
+    for (i, &b) in bases.iter().enumerate() {
+        let cb = unsafe { pyval_to_cpy(api, b) };
+        unsafe { (api.tuple_set)(cbases, i as isize, cb) };
+    }
+    let cns = unsafe { (api.dict_new)() };
+    let factory = unsafe { get_method_wrapper_factory(api) };
+    let pairs = namespace
+        .as_obj()
+        .and_then(|id| {
+            pyc_rt::arena::with_obj(id, |o| match o {
+                PycObj::Dict(d) => Some(d.pairs_vec()),
+                _ => None,
+            })
+            .flatten()
+        })
+        .unwrap_or_default();
+
+    for (k, v) in pairs {
+        let ck = unsafe { pyval_to_cpy(api, k) };
+        let is_py_fn = v.as_obj().is_some_and(|id| {
+            pyc_rt::arena::with_obj(id, |o| matches!(o, PycObj::Func(_))).unwrap_or(false)
+        });
+        let cv = if is_py_fn && !factory.is_null() {
+            let raw_cb = unsafe { pyval_to_cpy(api, v) };
+            let wtup = unsafe { (api.tuple_new)(1) };
+            unsafe { (api.tuple_set)(wtup, 0, raw_cb) };
+            let wrapped = unsafe { (api.call_obj)(factory, wtup, std::ptr::null_mut()) };
+            unsafe { (api.dec_ref)(wtup) };
+            if wrapped.is_null() {
+                unsafe { (api.err_clear)() };
+                unsafe { pyval_to_cpy(api, v) }
+            } else {
+                wrapped
+            }
+        } else {
+            unsafe { pyval_to_cpy(api, v) }
+        };
+        unsafe {
+            (api.dict_set)(cns, ck, cv);
+            (api.dec_ref)(ck);
+            (api.dec_ref)(cv);
+        }
+    }
+
+    let args_tup = unsafe { (api.tuple_new)(3) };
+    unsafe {
+        (api.tuple_set)(args_tup, 0, cname);
+        (api.tuple_set)(args_tup, 1, cbases);
+        (api.tuple_set)(args_tup, 2, cns);
+    }
+    let sub_cls = unsafe { (api.call_obj)(api.type_type, args_tup, std::ptr::null_mut()) };
+    unsafe { (api.dec_ref)(args_tup) };
+    Some(unsafe { cpy_to_pyval_owned(api, sub_cls) })
+}
+
+fn foreign_weakref_hook(target: PyVal, callback: Option<PyVal>) -> Option<PyVal> {
+    let addr = extract_foreign_ptr(target)?;
+    let api = load_cpy()?;
+    let _gil = GilGuard::acquire(api);
+    let cb_ptr = match callback {
+        Some(c) if !c.is_none() => unsafe { pyval_to_cpy(api, c) },
+        _ => std::ptr::null_mut(),
+    };
+    let wr = unsafe { (api.weakref_new)(addr as *mut CPythonObject, cb_ptr) };
+    if !cb_ptr.is_null() {
+        unsafe { (api.dec_ref)(cb_ptr) };
+    }
+    Some(unsafe { cpy_to_pyval_owned(api, wr) })
+}
+
+// =========================================================================
+// Multi-Dimensional Strided Buffer Protocol (`Py_buffer` / `memoryview`)
+// =========================================================================
+
+unsafe fn nd_elem_ptr(
+    base: *const u8,
+    indices: &[isize],
+    strides: &[isize],
+    suboffsets: &[isize],
+) -> *const u8 {
+    let mut ptr = base;
+    for (dim, (&idx, &stride)) in indices.iter().zip(strides.iter()).enumerate() {
+        ptr = unsafe { ptr.offset(idx * stride) };
+        if let Some(&sub) = suboffsets.get(dim)
+            && sub >= 0
+        {
+            let indirect = unsafe { *(ptr as *const *const u8) };
+            ptr = unsafe { indirect.offset(sub) };
+        }
+    }
+    ptr
+}
+
+unsafe fn linearize_nd_bytes(
+    base: *const u8,
+    itemsize: usize,
+    shape: &[isize],
+    strides: &[isize],
+    suboffsets: &[isize],
+) -> Vec<u8> {
+    if base.is_null() {
+        return Vec::new();
+    }
+    if shape.is_empty() {
+        return unsafe { std::slice::from_raw_parts(base, itemsize) }.to_vec();
+    }
+    let mut total_elems: usize = 1;
+    for &dim in shape {
+        if dim <= 0 {
+            return Vec::new();
+        }
+        total_elems = total_elems.saturating_mul(dim as usize);
+    }
+    let mut out = Vec::with_capacity(total_elems.saturating_mul(itemsize));
+    let mut coords = vec![0isize; shape.len()];
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        dim: usize,
+        base: *const u8,
+        itemsize: usize,
+        shape: &[isize],
+        strides: &[isize],
+        suboffsets: &[isize],
+        coords: &mut [isize],
+        out: &mut Vec<u8>,
+    ) {
+        if dim == shape.len() {
+            let ptr = unsafe { nd_elem_ptr(base, coords, strides, suboffsets) };
+            let sl = unsafe { std::slice::from_raw_parts(ptr, itemsize) };
+            out.extend_from_slice(sl);
+            return;
+        }
+        for i in 0..shape[dim] {
+            coords[dim] = i;
+            walk(
+                dim + 1,
+                base,
+                itemsize,
+                shape,
+                strides,
+                suboffsets,
+                coords,
+                out,
+            );
+        }
+    }
+    walk(
+        0,
+        base,
+        itemsize,
+        shape,
+        strides,
+        suboffsets,
+        &mut coords,
+        &mut out,
+    );
+    out
+}
+
+fn is_c_contiguous(shape: &[isize], strides: &[isize], itemsize: usize) -> bool {
+    if shape.is_empty() {
+        return true;
+    }
+    let mut expected = itemsize as isize;
+    for (&dim, &st) in shape.iter().rev().zip(strides.iter().rev()) {
+        if dim > 1 && st != expected {
+            return false;
+        }
+        expected = expected.saturating_mul(dim.max(1));
+    }
+    true
+}
+
+fn is_f_contiguous(shape: &[isize], strides: &[isize], itemsize: usize) -> bool {
+    if shape.is_empty() {
+        return true;
+    }
+    let mut expected = itemsize as isize;
+    for (&dim, &st) in shape.iter().zip(strides.iter()) {
+        if dim > 1 && st != expected {
+            return false;
+        }
+        expected = expected.saturating_mul(dim.max(1));
+    }
+    true
+}
 
 fn acquire_foreign_buffer(obj: PyVal) -> Option<PyBufferView> {
     let addr = extract_foreign_ptr(obj)?;
@@ -1338,7 +1996,20 @@ fn acquire_foreign_buffer(obj: PyVal) -> Option<PyBufferView> {
         return None;
     }
     let mut buf = CPyBuffer::default();
-    if unsafe { (api.get_buffer)(ptr, &mut buf, PYBUF_FULL_RO) } != 0 {
+    let got = unsafe { (api.get_buffer)(ptr, &mut buf, PYBUF_INDIRECT | 0x0004) } == 0
+        || unsafe {
+            (api.err_clear)();
+            (api.get_buffer)(ptr, &mut buf, PYBUF_FULL_RO) == 0
+        }
+        || unsafe {
+            (api.err_clear)();
+            (api.get_buffer)(ptr, &mut buf, PYBUF_RECORDS_RO) == 0
+        }
+        || unsafe {
+            (api.err_clear)();
+            (api.get_buffer)(ptr, &mut buf, PYBUF_SIMPLE) == 0
+        };
+    if !got {
         unsafe { (api.err_clear)() };
         return None;
     }
@@ -1352,18 +2023,43 @@ fn acquire_foreign_buffer(obj: PyVal) -> Option<PyBufferView> {
             .to_string_lossy()
             .into_owned()
     };
-    let shape = if !buf.shape.is_null() && ndim > 0 {
+    let shape = if ndim == 0 {
+        Vec::new()
+    } else if !buf.shape.is_null() {
         unsafe { std::slice::from_raw_parts(buf.shape, ndim) }.to_vec()
     } else {
         vec![(len / itemsize) as isize]
     };
-    let strides = if !buf.strides.is_null() && ndim > 0 {
+    let strides = if ndim == 0 {
+        Vec::new()
+    } else if !buf.strides.is_null() {
         unsafe { std::slice::from_raw_parts(buf.strides, ndim) }.to_vec()
     } else {
-        vec![itemsize as isize]
+        let mut st = vec![itemsize as isize; ndim];
+        for i in (0..ndim.saturating_sub(1)).rev() {
+            st[i] = st[i + 1] * shape[i + 1].max(1);
+        }
+        st
+    };
+    let suboffsets = if !buf.suboffsets.is_null() && ndim > 0 {
+        unsafe { std::slice::from_raw_parts(buf.suboffsets, ndim) }.to_vec()
+    } else {
+        Vec::new()
     };
     let bytes_copy = if pyc_rt::hooks::buffer_copy_wanted() && !buf.buf.is_null() && len > 0 {
-        unsafe { std::slice::from_raw_parts(buf.buf.cast::<u8>(), len) }.to_vec()
+        if suboffsets.is_empty() && is_c_contiguous(&shape, &strides, itemsize) {
+            unsafe { std::slice::from_raw_parts(buf.buf.cast::<u8>(), len) }.to_vec()
+        } else {
+            unsafe {
+                linearize_nd_bytes(
+                    buf.buf.cast::<u8>(),
+                    itemsize,
+                    &shape,
+                    &strides,
+                    &suboffsets,
+                )
+            }
+        }
     } else {
         Vec::new()
     };
@@ -1375,20 +2071,34 @@ fn acquire_foreign_buffer(obj: PyVal) -> Option<PyBufferView> {
         ptr: raw_ptr,
         len,
         itemsize,
-        ndim: ndim.max(1),
+        ndim,
         format,
         shape,
         strides,
+        suboffsets,
         readonly,
         bytes_copy,
     })
 }
 
+fn format_itemsize(fmt_code: &str) -> Option<usize> {
+    let code = fmt_code.trim_start_matches(['@', '=', '<', '>', '!']);
+    match code {
+        "b" | "B" | "c" | "?" => Some(1),
+        "h" | "H" => Some(2),
+        "i" | "I" | "f" => Some(4),
+        "l" | "L" | "q" | "Q" | "d" | "n" | "N" => Some(8),
+        _ => None,
+    }
+}
+
 fn unpack_element(fmt_code: &str, slice: &[u8]) -> PyVal {
     let code = fmt_code.trim_start_matches(['@', '=', '<', '>', '!']);
     match code {
+        "?" => PyVal::from_bool(slice.first().copied().unwrap_or(0) != 0),
         "b" => pyc_rt::heap::make_int(i64::from(slice.first().copied().unwrap_or(0) as i8)),
         "B" => pyc_rt::heap::make_int(i64::from(slice.first().copied().unwrap_or(0))),
+        "c" => pyc_rt::heap::alloc(PycObj::Bytes(slice.get(..1).unwrap_or(&[]).to_vec())),
         "h" => {
             let a: [u8; 2] = slice
                 .get(..2)
@@ -1417,14 +2127,14 @@ fn unpack_element(fmt_code: &str, slice: &[u8]) -> PyVal {
                 .unwrap_or([0; 4]);
             pyc_rt::heap::make_int(i64::from(u32::from_ne_bytes(a)))
         }
-        "l" | "q" => {
+        "l" | "q" | "n" => {
             let a: [u8; 8] = slice
                 .get(..8)
                 .and_then(|s| s.try_into().ok())
                 .unwrap_or([0; 8]);
             pyc_rt::heap::make_int(i64::from_ne_bytes(a))
         }
-        "L" | "Q" => {
+        "L" | "Q" | "N" => {
             let a: [u8; 8] = slice
                 .get(..8)
                 .and_then(|s| s.try_into().ok())
@@ -1449,43 +2159,164 @@ fn unpack_element(fmt_code: &str, slice: &[u8]) -> PyVal {
     }
 }
 
-fn memoryview_ctor(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
-    let Some(&obj) = args.first() else {
-        return pyc_rt::heap::raise_msg("TypeError", "memoryview() missing argument 'obj'");
-    };
-    let Some(view) = acquire_buffer_view(obj) else {
-        return with_rt_mut(|rt| {
-            rt.raise_msg("TypeError", "memoryview: a bytes-like object is required")
-        });
-    };
-    let view_arc = Arc::new(view);
+fn pack_element(fmt_code: &str, val: PyVal, dst: &mut [u8]) -> Result<(), &'static str> {
+    let code = fmt_code.trim_start_matches(['@', '=', '<', '>', '!']);
+    match code {
+        "d" if dst.len() == 8 => {
+            let f = pyc_rt::heap::as_f64(val).ok_or("expected float")?;
+            dst.copy_from_slice(&f.to_ne_bytes());
+        }
+        "f" if dst.len() == 4 => {
+            let f = pyc_rt::heap::as_f64(val).ok_or("expected float")?;
+            dst.copy_from_slice(&(f as f32).to_ne_bytes());
+        }
+        "q" | "l" | "n" if dst.len() == 8 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst.copy_from_slice(&i.to_ne_bytes());
+        }
+        "Q" | "L" | "N" if dst.len() == 8 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst.copy_from_slice(&(i as u64).to_ne_bytes());
+        }
+        "i" if dst.len() == 4 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst.copy_from_slice(&(i as i32).to_ne_bytes());
+        }
+        "I" if dst.len() == 4 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst.copy_from_slice(&(i as u32).to_ne_bytes());
+        }
+        "h" if dst.len() == 2 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst.copy_from_slice(&(i as i16).to_ne_bytes());
+        }
+        "H" if dst.len() == 2 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst.copy_from_slice(&(i as u16).to_ne_bytes());
+        }
+        "b" if dst.len() == 1 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst[0] = (i as i8) as u8;
+        }
+        "B" if dst.len() == 1 => {
+            let i = pyc_rt::heap::as_i64(val).ok_or("expected int")?;
+            dst[0] = i as u8;
+        }
+        _ => return Err("unsupported memoryview format for assignment"),
+    }
+    Ok(())
+}
 
-    let v1 = Arc::clone(&view_arc);
-    let tobytes_fn = make_fn("tobytes", move |_, _| {
-        let bs = v1.bytes_copy.clone();
-        pyc_rt::heap::alloc(PycObj::Bytes(bs))
-    });
+fn read_view_bytes(v: &PyBufferView) -> Vec<u8> {
+    if v.ptr != 0 {
+        if v.suboffsets.is_empty() && is_c_contiguous(&v.shape, &v.strides, v.itemsize) {
+            unsafe { std::slice::from_raw_parts(v.ptr as *const u8, v.len) }.to_vec()
+        } else {
+            unsafe {
+                linearize_nd_bytes(
+                    v.ptr as *const u8,
+                    v.itemsize,
+                    &v.shape,
+                    &v.strides,
+                    &v.suboffsets,
+                )
+            }
+        }
+    } else {
+        v.bytes_copy.clone()
+    }
+}
 
-    let v2 = Arc::clone(&view_arc);
-    let tolist_fn = make_fn("tolist", move |_, _| {
-        let count = v2.len.checked_div(v2.itemsize).unwrap_or(0);
+fn build_nd_tolist(v: &PyBufferView) -> PyVal {
+    let linear = read_view_bytes(v);
+    if v.ndim == 0 || v.shape.is_empty() {
+        return unpack_element(&v.format, &linear[..v.itemsize.min(linear.len())]);
+    }
+    fn build_rec(
+        dim: usize,
+        shape: &[isize],
+        fmt: &str,
+        itemsize: usize,
+        linear: &[u8],
+        cursor: &mut usize,
+    ) -> PyVal {
+        let count = shape[dim].max(0) as usize;
         let mut out = Vec::with_capacity(count);
-        if v2.ptr != 0 {
-            let live = unsafe { std::slice::from_raw_parts(v2.ptr as *const u8, v2.len) };
-            for i in 0..count {
-                let off = i * v2.itemsize;
-                out.push(unpack_element(&v2.format, &live[off..off + v2.itemsize]));
+        if dim + 1 == shape.len() {
+            for _ in 0..count {
+                let off = *cursor;
+                *cursor += itemsize;
+                let sl = linear.get(off..off + itemsize).unwrap_or(&[]);
+                out.push(unpack_element(fmt, sl));
             }
         } else {
-            for i in 0..count {
-                let off = i * v2.itemsize;
-                out.push(unpack_element(
-                    &v2.format,
-                    &v2.bytes_copy[off..off + v2.itemsize],
-                ));
+            for _ in 0..count {
+                out.push(build_rec(dim + 1, shape, fmt, itemsize, linear, cursor));
             }
         }
         pyc_rt::heap::make_list(out)
+    }
+    let mut cursor = 0usize;
+    build_rec(0, &v.shape, &v.format, v.itemsize, &linear, &mut cursor)
+}
+
+fn make_memoryview_from_view(view: PyBufferView, owner: Option<PyVal>) -> PyVal {
+    if let Some(ow) = owner {
+        inc_ref(ow);
+    }
+    struct OwnerGuard(Option<PyVal>);
+    impl Drop for OwnerGuard {
+        fn drop(&mut self) {
+            if let Some(v) = self.0.take() {
+                dec_ref(v);
+            }
+        }
+    }
+    let owner_arc = Arc::new(OwnerGuard(owner));
+    let view_arc = Arc::new(view);
+    let released = Arc::new(Mutex::new(false));
+
+    let v1 = Arc::clone(&view_arc);
+    let r1 = Arc::clone(&released);
+    let tobytes_fn = make_fn("tobytes", move |_, _| {
+        if r1.lock().ok().is_some_and(|g| *g) {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            );
+        }
+        pyc_rt::heap::alloc(PycObj::Bytes(read_view_bytes(&v1)))
+    });
+
+    let v_hex = Arc::clone(&view_arc);
+    let r_hex = Arc::clone(&released);
+    let hex_fn = make_fn("hex", move |_, _| {
+        if r_hex.lock().ok().is_some_and(|g| *g) {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            );
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bs = read_view_bytes(&v_hex);
+        let mut s = String::with_capacity(bs.len() * 2);
+        for &b in &bs {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        pyc_rt::heap::make_str(s)
+    });
+
+    let v2 = Arc::clone(&view_arc);
+    let r2 = Arc::clone(&released);
+    let tolist_fn = make_fn("tolist", move |_, _| {
+        if r2.lock().ok().is_some_and(|g| *g) {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            );
+        }
+        build_nd_tolist(&v2)
     });
 
     let v3 = Arc::clone(&view_arc);
@@ -1495,28 +2326,259 @@ fn memoryview_ctor(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
     });
 
     let v4 = Arc::clone(&view_arc);
+    let r4 = Arc::clone(&released);
+    let ow4 = Arc::clone(&owner_arc);
     let getitem_fn = make_fn("__getitem__", move |ga, _| {
-        let Some(mut idx) = ga.first().and_then(|&x| pyc_rt::heap::as_i64(x)) else {
-            return pyc_rt::heap::raise_msg("TypeError", "memoryview indices must be integers");
-        };
-        let count = (v4.len / v4.itemsize.max(1)) as i64;
-        if idx < 0 {
-            idx += count;
+        if r4.lock().ok().is_some_and(|g| *g) {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            );
         }
-        if idx < 0 || idx >= count {
+        let Some(&key) = ga.first() else {
+            return pyc_rt::heap::raise_msg("TypeError", "missing index");
+        };
+        // 1. Tuple index for N-D memoryview: `mv[i, j]`
+        let tuple_coords: Option<Vec<i64>> = key.as_obj().and_then(|id| {
+            pyc_rt::arena::with_obj(id, |o| match o {
+                PycObj::Tuple(elts) => elts
+                    .iter()
+                    .map(|&e| pyc_rt::heap::as_i64(e))
+                    .collect::<Option<Vec<i64>>>(),
+                _ => None,
+            })
+            .flatten()
+        });
+        if let Some(raw_coords) = tuple_coords {
+            if raw_coords.len() != v4.ndim {
+                return pyc_rt::heap::raise_msg("IndexError", "invalid number of indices");
+            }
+            let mut coords = Vec::with_capacity(v4.ndim);
+            for (d, mut idx) in raw_coords.into_iter().enumerate() {
+                let dim = v4.shape[d] as i64;
+                if idx < 0 {
+                    idx += dim;
+                }
+                if idx < 0 || idx >= dim {
+                    return pyc_rt::heap::raise_msg("IndexError", "index out of bounds");
+                }
+                coords.push(idx as isize);
+            }
+            if v4.ptr != 0 {
+                let p = unsafe {
+                    nd_elem_ptr(v4.ptr as *const u8, &coords, &v4.strides, &v4.suboffsets)
+                };
+                let sl = unsafe { std::slice::from_raw_parts(p, v4.itemsize) };
+                return unpack_element(&v4.format, sl);
+            }
+            // Linear fallback for owned byte copy.
+            let mut flat = 0usize;
+            for (d, &c) in coords.iter().enumerate() {
+                flat = flat * (v4.shape[d].max(1) as usize) + (c as usize);
+            }
+            let off = flat * v4.itemsize;
+            return unpack_element(
+                &v4.format,
+                v4.bytes_copy.get(off..off + v4.itemsize).unwrap_or(&[]),
+            );
+        }
+
+        // 2. Slice index on memoryview: `mv[start:stop:step]`
+        let slice_opt: Option<(Option<i64>, Option<i64>, Option<i64>)> =
+            key.as_obj().and_then(|id| {
+                pyc_rt::arena::with_obj(id, |o| match o {
+                    PycObj::Slice { start, stop, step } => Some((*start, *stop, *step)),
+                    _ => None,
+                })
+                .flatten()
+            });
+        if let Some((st_v, sp_v, step_v)) = slice_opt {
+            if v4.ndim == 0 {
+                return pyc_rt::heap::raise_msg("TypeError", "cannot slice 0-d memoryview");
+            }
+            let dim0 = v4.shape[0] as i64;
+            let step = step_v.unwrap_or(1);
+            if step == 0 {
+                return pyc_rt::heap::raise_msg("ValueError", "slice step cannot be zero");
+            }
+            let (def_start, def_stop) = if step > 0 { (0, dim0) } else { (dim0 - 1, -1) };
+            let mut start = st_v.unwrap_or(def_start);
+            let mut stop = sp_v.unwrap_or(def_stop);
+            if start < 0 {
+                start += dim0;
+            }
+            if sp_v.is_some() && stop < 0 {
+                stop += dim0;
+            }
+            if step > 0 {
+                start = start.clamp(0, dim0);
+                stop = stop.clamp(0, dim0);
+            } else {
+                start = start.clamp(-1, dim0 - 1);
+                stop = stop.clamp(-1, dim0 - 1);
+            }
+            let new_len0 = if (step > 0 && start >= stop) || (step < 0 && start <= stop) {
+                0isize
+            } else if step > 0 {
+                ((stop - start + step - 1) / step) as isize
+            } else {
+                ((start - stop - step - 1) / (-step)) as isize
+            };
+            let mut new_shape = v4.shape.clone();
+            new_shape[0] = new_len0;
+            let mut new_strides = v4.strides.clone();
+            new_strides[0] = v4.strides[0] * (step as isize);
+            let elem_per_row: usize = new_shape[1..].iter().map(|&d| d.max(0) as usize).product();
+            let new_nbytes = (new_len0.max(0) as usize) * elem_per_row * v4.itemsize;
+            let new_ptr = if v4.ptr != 0 && new_len0 > 0 {
+                unsafe { (v4.ptr as *const u8).offset((start as isize) * v4.strides[0]) as usize }
+            } else {
+                0
+            };
+            let bytes_copy = if new_ptr != 0 {
+                unsafe {
+                    linearize_nd_bytes(
+                        new_ptr as *const u8,
+                        v4.itemsize,
+                        &new_shape,
+                        &new_strides,
+                        &v4.suboffsets,
+                    )
+                }
+            } else {
+                let mut cp = Vec::new();
+                let mut cur = start;
+                let row_bytes = elem_per_row * v4.itemsize;
+                while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    let off = (cur as usize) * row_bytes;
+                    if let Some(sl) = v4.bytes_copy.get(off..off + row_bytes) {
+                        cp.extend_from_slice(sl);
+                    }
+                    cur += step;
+                }
+                cp
+            };
+            return make_memoryview_from_view(
+                PyBufferView {
+                    ptr: new_ptr,
+                    len: new_nbytes,
+                    itemsize: v4.itemsize,
+                    ndim: v4.ndim,
+                    format: v4.format.clone(),
+                    shape: new_shape,
+                    strides: new_strides,
+                    suboffsets: v4.suboffsets.clone(),
+                    readonly: v4.readonly,
+                    bytes_copy,
+                },
+                ow4.0,
+            );
+        }
+
+        // 3. Single integer index: 1D scalar or sub-dimension.
+        let Some(mut idx) = pyc_rt::heap::as_i64(key) else {
+            return pyc_rt::heap::raise_msg(
+                "TypeError",
+                "memoryview indices must be integers or tuples",
+            );
+        };
+        if v4.ndim == 0 {
+            return pyc_rt::heap::raise_msg("TypeError", "invalid indexing of 0-dim memory");
+        }
+        let dim0 = v4.shape[0] as i64;
+        if idx < 0 {
+            idx += dim0;
+        }
+        if idx < 0 || idx >= dim0 {
             return pyc_rt::heap::raise_msg("IndexError", "index out of bounds");
         }
-        let off = (idx as usize) * v4.itemsize;
-        if v4.ptr != 0 {
-            let live = unsafe { std::slice::from_raw_parts(v4.ptr as *const u8, v4.len) };
-            unpack_element(&v4.format, &live[off..off + v4.itemsize])
-        } else {
-            unpack_element(&v4.format, &v4.bytes_copy[off..off + v4.itemsize])
+        if v4.ndim == 1 {
+            if v4.ptr != 0 {
+                let p = unsafe {
+                    nd_elem_ptr(
+                        v4.ptr as *const u8,
+                        &[idx as isize],
+                        &v4.strides,
+                        &v4.suboffsets,
+                    )
+                };
+                let sl = unsafe { std::slice::from_raw_parts(p, v4.itemsize) };
+                return unpack_element(&v4.format, sl);
+            }
+            let off = (idx as usize) * v4.itemsize;
+            return unpack_element(
+                &v4.format,
+                v4.bytes_copy.get(off..off + v4.itemsize).unwrap_or(&[]),
+            );
         }
+        // Return (ndim - 1) sub-view
+        let new_shape = v4.shape[1..].to_vec();
+        let new_strides = v4.strides[1..].to_vec();
+        let new_sub = if v4.suboffsets.len() > 1 {
+            v4.suboffsets[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let new_ptr = if v4.ptr != 0 {
+            unsafe {
+                nd_elem_ptr(
+                    v4.ptr as *const u8,
+                    &[idx as isize],
+                    &v4.strides[..1],
+                    &v4.suboffsets,
+                ) as usize
+            }
+        } else {
+            0
+        };
+        let new_nbytes: usize = new_shape
+            .iter()
+            .map(|&d| d.max(0) as usize)
+            .product::<usize>()
+            * v4.itemsize;
+        let bytes_copy = if new_ptr != 0 {
+            unsafe {
+                linearize_nd_bytes(
+                    new_ptr as *const u8,
+                    v4.itemsize,
+                    &new_shape,
+                    &new_strides,
+                    &new_sub,
+                )
+            }
+        } else {
+            let off = (idx as usize) * new_nbytes;
+            v4.bytes_copy
+                .get(off..off + new_nbytes)
+                .unwrap_or(&[])
+                .to_vec()
+        };
+        make_memoryview_from_view(
+            PyBufferView {
+                ptr: new_ptr,
+                len: new_nbytes,
+                itemsize: v4.itemsize,
+                ndim: v4.ndim - 1,
+                format: v4.format.clone(),
+                shape: new_shape,
+                strides: new_strides,
+                suboffsets: new_sub,
+                readonly: v4.readonly,
+                bytes_copy,
+            },
+            ow4.0,
+        )
     });
 
     let v5 = Arc::clone(&view_arc);
+    let r5 = Arc::clone(&released);
     let setitem_fn = make_fn("__setitem__", move |sa, _| {
+        if r5.lock().ok().is_some_and(|g| *g) {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                "operation forbidden on released memoryview object",
+            );
+        }
         if v5.readonly || v5.ptr == 0 {
             return with_rt_mut(|rt| rt.raise_msg("TypeError", "cannot modify read-only memory"));
         }
@@ -1526,42 +2588,139 @@ fn memoryview_ctor(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
                 "memoryview assignment requires key and value",
             );
         }
-        let Some(mut idx) = pyc_rt::heap::as_i64(sa[0]) else {
+        let coords: Vec<isize> = if let Some(t) = sa[0].as_obj().and_then(|id| {
+            pyc_rt::arena::with_obj(id, |o| match o {
+                PycObj::Tuple(elts) => elts
+                    .iter()
+                    .map(|&e| pyc_rt::heap::as_i64(e))
+                    .collect::<Option<Vec<i64>>>(),
+                _ => None,
+            })
+            .flatten()
+        }) {
+            if t.len() != v5.ndim {
+                return pyc_rt::heap::raise_msg("IndexError", "invalid number of indices");
+            }
+            let mut out = Vec::with_capacity(v5.ndim);
+            for (d, mut idx) in t.into_iter().enumerate() {
+                let dim = v5.shape[d] as i64;
+                if idx < 0 {
+                    idx += dim;
+                }
+                if idx < 0 || idx >= dim {
+                    return pyc_rt::heap::raise_msg("IndexError", "index out of bounds");
+                }
+                out.push(idx as isize);
+            }
+            out
+        } else if let Some(mut idx) = pyc_rt::heap::as_i64(sa[0]) {
+            if v5.ndim != 1 {
+                return pyc_rt::heap::raise_msg(
+                    "TypeError",
+                    "expected tuple index for multi-dimensional memoryview",
+                );
+            }
+            let dim0 = v5.shape[0] as i64;
+            if idx < 0 {
+                idx += dim0;
+            }
+            if idx < 0 || idx >= dim0 {
+                return pyc_rt::heap::raise_msg("IndexError", "index out of bounds");
+            }
+            vec![idx as isize]
+        } else {
             return pyc_rt::heap::raise_msg("TypeError", "memoryview indices must be integers");
         };
-        let count = (v5.len / v5.itemsize.max(1)) as i64;
-        if idx < 0 {
-            idx += count;
-        }
-        if idx < 0 || idx >= count {
-            return pyc_rt::heap::raise_msg("IndexError", "index out of bounds");
-        }
-        let off = (idx as usize) * v5.itemsize;
-        let live = unsafe { std::slice::from_raw_parts_mut(v5.ptr as *mut u8, v5.len) };
-        match v5.format.as_str() {
-            "d" if v5.itemsize == 8 => {
-                if let Some(f) = pyc_rt::heap::as_f64(sa[1]) {
-                    live[off..off + 8].copy_from_slice(&f.to_ne_bytes());
-                }
-            }
-            "q" | "l" if v5.itemsize == 8 => {
-                if let Some(i) = pyc_rt::heap::as_i64(sa[1]) {
-                    live[off..off + 8].copy_from_slice(&i.to_ne_bytes());
-                }
-            }
-            "i" if v5.itemsize == 4 => {
-                if let Some(i) = pyc_rt::heap::as_i64(sa[1]) {
-                    live[off..off + 4].copy_from_slice(&(i as i32).to_ne_bytes());
-                }
-            }
-            "B" if v5.itemsize == 1 => {
-                if let Some(i) = pyc_rt::heap::as_i64(sa[1]) {
-                    live[off] = i as u8;
-                }
-            }
-            _ => {}
+
+        let p = unsafe {
+            nd_elem_ptr(v5.ptr as *const u8, &coords, &v5.strides, &v5.suboffsets) as *mut u8
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(p, v5.itemsize) };
+        if let Err(msg) = pack_element(&v5.format, sa[1], dst) {
+            return pyc_rt::heap::raise_msg("TypeError", msg);
         }
         PyVal::NONE
+    });
+
+    let v_cast = Arc::clone(&view_arc);
+    let ow_cast = Arc::clone(&owner_arc);
+    let cast_fn = make_fn("cast", move |args, kw| {
+        let new_fmt = args
+            .first()
+            .map_or_else(|| "B".to_owned(), |&v| fmt::py_str(v));
+        let Some(new_itemsize) = format_itemsize(&new_fmt) else {
+            return pyc_rt::heap::raise_msg(
+                "ValueError",
+                format!("memoryview: destination format '{new_fmt}' unsupported"),
+            );
+        };
+        if !is_c_contiguous(&v_cast.shape, &v_cast.strides, v_cast.itemsize) {
+            return pyc_rt::heap::raise_msg(
+                "TypeError",
+                "memoryview: casts are restricted to C-contiguous views",
+            );
+        }
+        if !v_cast.len.is_multiple_of(new_itemsize) {
+            return pyc_rt::heap::raise_msg(
+                "TypeError",
+                "memoryview: length is not a multiple of itemsize",
+            );
+        }
+        let shape_arg = args
+            .get(1)
+            .copied()
+            .or_else(|| kw.iter().find(|(k, _)| k == "shape").map(|(_, v)| *v));
+        let new_shape: Vec<isize> = if let Some(sv) = shape_arg {
+            let dims: Vec<isize> = ops::collect_iterable(sv)
+                .into_iter()
+                .map(|x| pyc_rt::heap::as_i64(x).unwrap_or(0) as isize)
+                .collect();
+            let prod: usize = dims.iter().map(|&d| d.max(0) as usize).product();
+            if prod * new_itemsize != v_cast.len {
+                return pyc_rt::heap::raise_msg(
+                    "TypeError",
+                    "memoryview: product(shape) * itemsize != buffer size",
+                );
+            }
+            dims
+        } else {
+            vec![(v_cast.len / new_itemsize) as isize]
+        };
+        let mut new_strides = vec![new_itemsize as isize; new_shape.len()];
+        for i in (0..new_shape.len().saturating_sub(1)).rev() {
+            new_strides[i] = new_strides[i + 1] * new_shape[i + 1].max(1);
+        }
+        let bytes_copy = read_view_bytes(&v_cast);
+        make_memoryview_from_view(
+            PyBufferView {
+                ptr: v_cast.ptr,
+                len: v_cast.len,
+                itemsize: new_itemsize,
+                ndim: new_shape.len(),
+                format: new_fmt,
+                shape: new_shape,
+                strides: new_strides,
+                suboffsets: Vec::new(),
+                readonly: v_cast.readonly,
+                bytes_copy,
+            },
+            ow_cast.0,
+        )
+    });
+
+    let r_rel = Arc::clone(&released);
+    let release_fn = make_fn("release", move |_, _| {
+        if let Ok(mut g) = r_rel.lock() {
+            *g = true;
+        }
+        PyVal::NONE
+    });
+    let r_exit = Arc::clone(&released);
+    let exit_fn = make_fn("__exit__", move |_, _| {
+        if let Ok(mut g) = r_exit.lock() {
+            *g = true;
+        }
+        PyVal::FALSE
     });
 
     let shape_tup = with_rt_mut(|rt| {
@@ -1580,13 +2739,31 @@ fn memoryview_ctor(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
             .collect();
         rt.alloc(PycObj::Tuple(xs))
     });
+    let suboffsets_tup = with_rt_mut(|rt| {
+        let xs: Vec<PyVal> = view_arc
+            .suboffsets
+            .iter()
+            .map(|&s| rt.make_int(s as i64))
+            .collect();
+        rt.alloc(PycObj::Tuple(xs))
+    });
+    let c_contig = view_arc.suboffsets.is_empty()
+        && is_c_contiguous(&view_arc.shape, &view_arc.strides, view_arc.itemsize);
+    let f_contig = view_arc.suboffsets.is_empty()
+        && is_f_contiguous(&view_arc.shape, &view_arc.strides, view_arc.itemsize);
     let fmt_s = pyc_rt::heap::make_str(view_arc.format.clone());
     let itemsize_v = pyc_rt::heap::make_int(view_arc.itemsize as i64);
     let nbytes_v = pyc_rt::heap::make_int(view_arc.len as i64);
     let ndim_v = pyc_rt::heap::make_int(view_arc.ndim as i64);
     let ro_v = PyVal::from_bool(view_arc.readonly);
 
-    with_rt_mut(|rt| {
+    let self_holder: Arc<Mutex<Option<PyVal>>> = Arc::new(Mutex::new(None));
+    let sh_enter = Arc::clone(&self_holder);
+    let enter_fn = make_fn("__enter__", move |_, _| {
+        sh_enter.lock().ok().and_then(|g| *g).unwrap_or(PyVal::NONE)
+    });
+
+    let mv_obj = with_rt_mut(|rt| {
         rt.alloc(PycObj::NativeObj {
             type_name: "memoryview".to_owned(),
             attrs: vec![
@@ -1596,16 +2773,44 @@ fn memoryview_ctor(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
                 ("ndim".to_owned(), ndim_v),
                 ("shape".to_owned(), shape_tup),
                 ("strides".to_owned(), strides_tup),
+                ("suboffsets".to_owned(), suboffsets_tup),
                 ("readonly".to_owned(), ro_v),
+                ("c_contiguous".to_owned(), PyVal::from_bool(c_contig)),
+                ("f_contiguous".to_owned(), PyVal::from_bool(f_contig)),
+                (
+                    "contiguous".to_owned(),
+                    PyVal::from_bool(c_contig || f_contig),
+                ),
                 ("tobytes".to_owned(), tobytes_fn),
+                ("hex".to_owned(), hex_fn),
                 ("tolist".to_owned(), tolist_fn),
+                ("cast".to_owned(), cast_fn),
+                ("release".to_owned(), release_fn),
+                ("__enter__".to_owned(), enter_fn),
+                ("__exit__".to_owned(), exit_fn),
                 ("__len__".to_owned(), len_fn),
                 ("__getitem__".to_owned(), getitem_fn),
                 ("__setitem__".to_owned(), setitem_fn),
             ],
             payload: NativePayload(view_arc),
         })
-    })
+    });
+    if let Ok(mut g) = self_holder.lock() {
+        *g = Some(mv_obj);
+    }
+    mv_obj
+}
+
+fn memoryview_ctor(args: &[PyVal], _kw: &[(String, PyVal)]) -> PyVal {
+    let Some(&obj) = args.first() else {
+        return pyc_rt::heap::raise_msg("TypeError", "memoryview() missing argument 'obj'");
+    };
+    let Some(view) = acquire_buffer_view(obj) else {
+        return with_rt_mut(|rt| {
+            rt.raise_msg("TypeError", "memoryview: a bytes-like object is required")
+        });
+    };
+    make_memoryview_from_view(view, Some(obj))
 }
 
 // =========================================================================
@@ -1620,10 +2825,10 @@ fn sync_pyc_sys_path_to_cpython(api: &CPyApi) {
             .copied()
             .and_then(PyVal::as_obj)
             .and_then(|sid| {
-                (pyc_rt::arena::with_obj(sid, |__o| match __o {
+                pyc_rt::arena::with_obj(sid, |o| match o {
                     PycObj::Module { attrs, .. } => attrs.get("path"),
                     _ => None,
-                }))
+                })
                 .flatten()
             })
             .and_then(PyVal::as_obj);
@@ -1634,10 +2839,10 @@ fn sync_pyc_sys_path_to_cpython(api: &CPyApi) {
                 .iter()
                 .filter_map(|&v| {
                     v.as_obj().and_then(|id| {
-                        (pyc_rt::arena::with_obj(id, |__o| match __o {
+                        pyc_rt::arena::with_obj(id, |o| match o {
                             PycObj::Str(s) => Some(s.to_owned_string()),
                             _ => None,
-                        }))
+                        })
                         .flatten()
                     })
                 })
@@ -1705,9 +2910,12 @@ fn cpython_ext_import_hook(mod_name: &str) -> Option<PyVal> {
     Some(unsafe { cpy_to_pyval_owned(api, m) })
 }
 
-/// Registers the Phase 10 Tier-1 C-API Bridge (`ext` importer, `Py_buffer`, and `memoryview`).
+/// Registers the Phase 10 + Phase 36 Tier-1 C-API Bridge (`ext` importer, N-D `Py_buffer`,
+/// `memoryview`, foreign subclassing, and foreign weakrefs).
 pub fn init_capi_bridge() {
     register_ext_import_hook(cpython_ext_import_hook);
     register_buffer_hook(acquire_foreign_buffer);
     register_memoryview_hook(memoryview_ctor);
+    register_foreign_subclass_hook(foreign_subclass_hook);
+    register_foreign_weakref_hook(foreign_weakref_hook);
 }

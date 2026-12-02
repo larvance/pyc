@@ -118,6 +118,24 @@ fn coerce_exception_val(v: PyVal, err_msg: &str) -> Option<PyVal> {
             )));
             return Some(inst);
         }
+        let native_coerce = crate::arena::with_obj(id, |o| match o {
+            PyObject::NativeObj { attrs, .. } => attrs
+                .iter()
+                .find(|(k, _)| k == "__coerce_exception__")
+                .map(|(_, m)| *m),
+            _ => None,
+        })
+        .flatten();
+        if let Some(m) = native_coerce {
+            let coerced = call_value(m, &[], &[]);
+            if !has_exc()
+                && let Some(cid) = coerced.as_obj()
+                && crate::arena::with_obj(cid, |o| matches!(o, PyObject::Exception(_)))
+                    .unwrap_or(false)
+            {
+                return Some(coerced);
+            }
+        }
     }
     crate::heap::raise_msg("TypeError", err_msg);
     None
@@ -190,27 +208,58 @@ pub fn raise_from(exc: Option<PyVal>, cause: Option<PyVal>, has_cause: bool) {
     }
 }
 
-/// Checks if exception `exc` matches `exc_type` (single exception class or tuple of classes).
+/// Checks if exception `exc` matches `exc_type` (single exception class, ForeignPyObj exception class, or tuple of classes).
 pub fn exc_matches(exc: PyVal, exc_type: PyVal) -> bool {
-    (|| {
-        let Some(exc_cls) = exc.as_obj().and_then(|id| {
-            (crate::arena::with_obj(id, |__o| match __o {
-                PyObject::Exception(e) => Some(e.class),
-                _ => None,
-            }))
-            .flatten()
-        }) else {
-            return false;
-        };
-        if let Some(tid) = exc_type.as_obj()
-            && let Some(PyObject::Tuple(elts)) = &crate::arena::snap(tid)
-        {
-            return elts
-                .iter()
-                .any(|&t| crate::heap::is_subclass_arena(exc_cls, t));
+    let Some((exc_cls, foreign_ty)) = exc.as_obj().and_then(|id| {
+        crate::arena::with_obj(id, |o| match o {
+            PyObject::Exception(e) => {
+                let fty = e
+                    .extra_attrs
+                    .iter()
+                    .find(|(k, _)| k == "_foreign_exc_type")
+                    .map(|(_, v)| *v);
+                Some((e.class, fty))
+            }
+            _ => None,
+        })
+        .flatten()
+    }) else {
+        return false;
+    };
+
+    fn match_one(exc_cls: PyVal, foreign_ty: Option<PyVal>, target: PyVal) -> bool {
+        if crate::heap::is_subclass_arena(exc_cls, target) {
+            return true;
         }
-        crate::heap::is_subclass_arena(exc_cls, exc_type)
-    })()
+        if let Some(fty) = foreign_ty
+            && let Some(tid) = target.as_obj()
+        {
+            let sub_chk = crate::arena::with_obj(tid, |o| match o {
+                PyObject::NativeObj { attrs, .. } => attrs
+                    .iter()
+                    .find(|(k, _)| k == "__subclasscheck__")
+                    .map(|(_, m)| *m),
+                _ => None,
+            })
+            .flatten();
+            if let Some(chk) = sub_chk {
+                let r = call_value(chk, &[fty], &[]);
+                if has_exc() {
+                    clear_exc();
+                    return false;
+                }
+                return py_truthy(r);
+            }
+        }
+        false
+    }
+
+    if let Some(tid) = exc_type.as_obj()
+        && let Some(PyObject::Tuple(elts)) = &crate::arena::snap(tid)
+    {
+        return elts.iter().any(|&t| match_one(exc_cls, foreign_ty, t));
+    }
+    match_one(exc_cls, foreign_ty, exc_type)
 }
 
 /// Exact Python floor division toward `-inf` for `i64` (sets `ZeroDivisionError` if `b == 0`).

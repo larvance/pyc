@@ -400,7 +400,6 @@ fn is_native_runtime_module(name: &str) -> bool {
             | "_sqlite3"
             | "sqlite3"
             | "datetime"
-            | "_datetime"
             | "zoneinfo"
             | "_zoneinfo"
             | "calendar"

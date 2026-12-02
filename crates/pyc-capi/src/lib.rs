@@ -10,6 +10,9 @@
 
 #![allow(unsafe_code, clippy::missing_safety_doc)]
 
+mod abi3_ext;
+pub use abi3_ext::*;
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_long, c_longlong, c_ulong, c_void};
 use std::path::PathBuf;
@@ -26,9 +29,10 @@ use rustc_hash::FxHashSet;
 
 const RTLD_LAZY: c_int = 1;
 const RTLD_LOCAL: c_int = 0;
-const METH_KEYWORDS: c_int = 0x0002;
+pub(crate) const METH_KEYWORDS: c_int = 0x0002;
 const METH_NOARGS: c_int = 0x0004;
 const METH_O: c_int = 0x0008;
+pub(crate) const METH_FASTCALL: c_int = 0x0080;
 const PYBUF_FULL_RO: c_int = 0x001c;
 const IMMORTAL_REFCNT: isize = isize::MAX / 4;
 
@@ -92,25 +96,29 @@ impl Default for PycPyBuffer {
     }
 }
 
-type PyCFunction = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
+pub(crate) type PyCFunction =
+    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
 type PyCFunctionWithKw =
     unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
-type UnaryFunc = unsafe extern "C" fn(*mut PycPyObject) -> *mut PycPyObject;
-type BinaryFunc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
-type LenFunc = unsafe extern "C" fn(*mut PycPyObject) -> isize;
-type SsizeArgFunc = unsafe extern "C" fn(*mut PycPyObject, isize) -> *mut PycPyObject;
-type ObjObjArgProc =
+pub(crate) type UnaryFunc = unsafe extern "C" fn(*mut PycPyObject) -> *mut PycPyObject;
+pub(crate) type BinaryFunc =
+    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject) -> *mut PycPyObject;
+pub(crate) type LenFunc = unsafe extern "C" fn(*mut PycPyObject) -> isize;
+pub(crate) type SsizeArgFunc = unsafe extern "C" fn(*mut PycPyObject, isize) -> *mut PycPyObject;
+pub(crate) type ObjObjArgProc =
     unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
-type GetBufferProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyBuffer, c_int) -> c_int;
-type ReleaseBufferProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyBuffer);
-type Destructor = unsafe extern "C" fn(*mut PycPyObject);
-type ReprFunc = unsafe extern "C" fn(*mut PycPyObject) -> *mut PycPyObject;
-type NewFunc = unsafe extern "C" fn(
+pub(crate) type GetBufferProc =
+    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyBuffer, c_int) -> c_int;
+pub(crate) type ReleaseBufferProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyBuffer);
+pub(crate) type Destructor = unsafe extern "C" fn(*mut PycPyObject);
+pub(crate) type ReprFunc = unsafe extern "C" fn(*mut PycPyObject) -> *mut PycPyObject;
+pub(crate) type NewFunc = unsafe extern "C" fn(
     *mut PycPyTypeObject,
     *mut PycPyObject,
     *mut PycPyObject,
 ) -> *mut PycPyObject;
-type InitProc = unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
+pub(crate) type InitProc =
+    unsafe extern "C" fn(*mut PycPyObject, *mut PycPyObject, *mut PycPyObject) -> c_int;
 type AllocFunc = unsafe extern "C" fn(*mut PycPyTypeObject, isize) -> *mut PycPyObject;
 type FreeFunc = unsafe extern "C" fn(*mut c_void);
 
@@ -179,6 +187,14 @@ pub struct PycPyTypeObject {
     pub tp_alloc: Option<AllocFunc>,
     pub tp_new: Option<NewFunc>,
     pub tp_free: Option<FreeFunc>,
+    // Phase 36: PEP 384 / full protocol slots (appended for backwards ABI compatibility)
+    pub tp_members: *mut PycMemberDef,
+    pub tp_getset: *mut PycGetSetDef,
+    pub tp_call: Option<TernaryFunc>,
+    pub tp_iter: Option<UnaryFunc>,
+    pub tp_iternext: Option<UnaryFunc>,
+    pub tp_richcompare: Option<RichCmpFunc>,
+    pub tp_hash: Option<HashFunc>,
 }
 
 #[derive(Debug)]
@@ -198,6 +214,11 @@ pub struct PycModuleDef {
     pub m_doc: *const c_char,
     pub m_size: isize,
     pub m_methods: *mut PycMethodDef,
+    // Phase 36: PEP 489 multi-phase init slots & GC callbacks
+    pub m_slots: *mut PycModuleDefSlot,
+    pub m_traverse: *mut c_void,
+    pub m_clear: *mut c_void,
+    pub m_free: *mut c_void,
 }
 
 #[repr(C)]
@@ -226,6 +247,12 @@ fn registry() -> &'static Mutex<PtrRegistry> {
     })
 }
 
+pub(crate) fn register_custom_type_ptr(addr: usize) {
+    if let Ok(mut reg) = registry().lock() {
+        reg.types.insert(addr);
+    }
+}
+
 thread_local! {
     /// Per-call borrowed reference frame released safely when the C call unwinds.
     static BORROW_FRAMES: RefCell<Vec<Vec<usize>>> = const { RefCell::new(Vec::new()) };
@@ -233,7 +260,7 @@ thread_local! {
     static HPY_STR_POOL: RefCell<Vec<CString>> = const { RefCell::new(Vec::new()) };
 }
 
-fn with_capi_frame<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_capi_frame<T>(f: impl FnOnce() -> T) -> T {
     BORROW_FRAMES.with(|bf| bf.borrow_mut().push(Vec::new()));
     let res = f();
     let borrowed = BORROW_FRAMES.with(|bf| bf.borrow_mut().pop().unwrap_or_default());
@@ -243,7 +270,7 @@ fn with_capi_frame<T>(f: impl FnOnce() -> T) -> T {
     res
 }
 
-fn make_borrowed(v: PyVal) -> *mut PycPyObject {
+pub(crate) fn make_borrowed(v: PyVal) -> *mut PycPyObject {
     let p = box_pyval(v);
     BORROW_FRAMES.with(|bf| {
         if let Some(frame) = bf.borrow_mut().last_mut() {
@@ -253,7 +280,7 @@ fn make_borrowed(v: PyVal) -> *mut PycPyObject {
     p
 }
 
-fn box_pyval(v: PyVal) -> *mut PycPyObject {
+pub(crate) fn box_pyval(v: PyVal) -> *mut PycPyObject {
     if let Some(ptr) = extract_custom_inst_ptr(v) {
         let p = ptr as *mut PycPyObject;
         unsafe { pyc_Py_IncRef(p) };
@@ -277,7 +304,7 @@ fn box_pyval(v: PyVal) -> *mut PycPyObject {
     raw
 }
 
-fn make_immortal_exc(exc_name: &str) -> usize {
+pub(crate) fn make_immortal_exc(exc_name: &str) -> usize {
     let val = with_rt(|rt| rt.exc_classes.get(exc_name).copied().unwrap_or(PyVal::NONE));
     inc_ref(val);
     let boxed = Box::new(PycBoxedObj {
@@ -297,7 +324,7 @@ fn make_immortal_exc(exc_name: &str) -> usize {
     raw
 }
 
-fn make_immortal_val(val: PyVal) -> usize {
+pub(crate) fn make_immortal_val(val: PyVal) -> usize {
     let boxed = Box::new(PycBoxedObj {
         base: PycPyObject {
             ob_refcnt: IMMORTAL_REFCNT,
@@ -315,7 +342,7 @@ fn make_immortal_val(val: PyVal) -> usize {
     raw
 }
 
-fn make_fn<F>(name: &str, f: F) -> PyVal
+pub(crate) fn make_fn<F>(name: &str, f: F) -> PyVal
 where
     F: Fn(&[PyVal], &[(String, PyVal)]) -> PyVal + Send + Sync + 'static,
 {
@@ -356,7 +383,7 @@ fn extract_custom_inst_ptr(v: PyVal) -> Option<usize> {
     })
 }
 
-unsafe fn ptr_to_pyval_borrowed(ptr: *mut PycPyObject) -> PyVal {
+pub(crate) unsafe fn ptr_to_pyval_borrowed(ptr: *mut PycPyObject) -> PyVal {
     if ptr.is_null() {
         return PyVal::NONE;
     }
@@ -383,7 +410,7 @@ unsafe fn ptr_to_pyval_borrowed(ptr: *mut PycPyObject) -> PyVal {
     PyVal::NONE
 }
 
-unsafe fn ptr_to_pyval_owned(ptr: *mut PycPyObject) -> PyVal {
+pub(crate) unsafe fn ptr_to_pyval_owned(ptr: *mut PycPyObject) -> PyVal {
     if ptr.is_null() {
         return PyVal::NONE;
     }
@@ -419,7 +446,9 @@ fn invoke_c_method(
 ) -> PyVal {
     with_capi_frame(|| {
         let self_obj = self_ptr as *mut PycPyObject;
-        let res_ptr = if (flags & METH_NOARGS) != 0 {
+        let res_ptr = if (flags & METH_FASTCALL) != 0 {
+            abi3_ext::invoke_fastcall_method(self_obj, meth_addr, flags, args, kw)
+        } else if (flags & METH_NOARGS) != 0 {
             let f: PyCFunction = unsafe { std::mem::transmute(meth_addr) };
             unsafe { f(self_obj, std::ptr::null_mut()) }
         } else if (flags & METH_O) != 0 {
@@ -466,7 +495,7 @@ fn invoke_c_method(
     })
 }
 
-fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
+pub(crate) fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
     let ty_addr = ty as usize;
     let type_name = unsafe {
         if (*ty).tp_name.is_null() {
@@ -475,6 +504,11 @@ fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
             CStr::from_ptr((*ty).tp_name).to_string_lossy().into_owned()
         }
     };
+    let short_name = type_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(&type_name)
+        .to_owned();
     let call_fn = make_fn("__call__", move |args, kw| {
         with_capi_frame(|| {
             let ty_ptr = ty_addr as *mut PycPyTypeObject;
@@ -521,11 +555,31 @@ fn wrap_custom_type(ty: *mut PycPyTypeObject) -> PyVal {
             wrap_custom_instance(inst)
         })
     });
+    let inst_check = make_fn("__instancecheck__", move |args, _| {
+        let Some(&obj) = args.first() else {
+            return PyVal::FALSE;
+        };
+        if let Some(ptr) = extract_custom_inst_ptr(obj) {
+            let ob_ty = unsafe { (*(ptr as *const PycPyObject)).ob_type as usize };
+            return PyVal::from_bool(ob_ty == ty_addr);
+        }
+        PyVal::FALSE
+    });
+    let name_val = pyc_rt::heap::make_str(short_name);
+    let repr_s = format!("<class '{type_name}'>");
+    let repr_fn = make_fn("__repr__", move |_, _| {
+        pyc_rt::heap::make_str(repr_s.clone())
+    });
 
     with_rt_mut(|rt| {
         rt.alloc(PycObj::NativeObj {
             type_name: format!("type({type_name})"),
-            attrs: vec![("__call__".to_owned(), call_fn)],
+            attrs: vec![
+                ("__call__".to_owned(), call_fn),
+                ("__instancecheck__".to_owned(), inst_check),
+                ("__name__".to_owned(), name_val),
+                ("__repr__".to_owned(), repr_fn),
+            ],
             payload: NativePayload(Arc::new(ty_addr)),
         })
     })
@@ -562,6 +616,117 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
             mp = unsafe { mp.add(1) };
         }
 
+        // Phase 36: `tp_members` + `tp_getset` dynamic descriptor attributes
+        let mut members_meta: Vec<(String, c_int, isize, c_int)> = Vec::new();
+        let mut memp = unsafe { (*ty).tp_members };
+        while !memp.is_null() && unsafe { !(*memp).name.is_null() } {
+            let mname = unsafe { CStr::from_ptr((*memp).name) }
+                .to_string_lossy()
+                .into_owned();
+            members_meta.push((
+                mname,
+                unsafe { (*memp).kind },
+                unsafe { (*memp).offset },
+                unsafe { (*memp).flags },
+            ));
+            memp = unsafe { memp.add(1) };
+        }
+        let mut getset_meta: Vec<(String, usize, usize, usize)> = Vec::new();
+        let mut gsp = unsafe { (*ty).tp_getset };
+        while !gsp.is_null() && unsafe { !(*gsp).name.is_null() } {
+            let gname = unsafe { CStr::from_ptr((*gsp).name) }
+                .to_string_lossy()
+                .into_owned();
+            let g_addr = unsafe { (*gsp).get }.map_or(0, |f| f as usize);
+            let s_addr = unsafe { (*gsp).set }.map_or(0, |f| f as usize);
+            let clos = unsafe { (*gsp).closure as usize };
+            getset_meta.push((gname, g_addr, s_addr, clos));
+            gsp = unsafe { gsp.add(1) };
+        }
+        if !members_meta.is_empty() || !getset_meta.is_empty() {
+            let m_arc = Arc::new(members_meta);
+            let gs_arc = Arc::new(getset_meta);
+            let tname_ga = type_name.clone();
+            let m1 = Arc::clone(&m_arc);
+            let g1 = Arc::clone(&gs_arc);
+            attrs.push((
+                "__getattr__".to_owned(),
+                make_fn("__getattr__", move |args, _| {
+                    let attr = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+                    if let Some((_, kind, offset, _)) = m1.iter().find(|(n, ..)| n == &attr) {
+                        return unsafe {
+                            abi3_ext::read_c_member(addr as *const u8, *kind, *offset)
+                        };
+                    }
+                    if let Some((_, g_addr, _, clos)) = g1.iter().find(|(n, ..)| n == &attr) {
+                        if *g_addr == 0 {
+                            return pyc_rt::heap::raise_msg(
+                                "AttributeError",
+                                format!("unreadable attribute '{attr}'"),
+                            );
+                        }
+                        return with_capi_frame(|| {
+                            let getter: abi3_ext::GetterFunc =
+                                unsafe { std::mem::transmute(*g_addr) };
+                            let r =
+                                unsafe { getter(addr as *mut PycPyObject, *clos as *mut c_void) };
+                            if r.is_null() {
+                                PyVal::NONE
+                            } else {
+                                unsafe { ptr_to_pyval_owned(r) }
+                            }
+                        });
+                    }
+                    pyc_rt::heap::raise_msg(
+                        "AttributeError",
+                        format!("'{tname_ga}' object has no attribute '{attr}'"),
+                    )
+                }),
+            ));
+            let tname_sa = type_name.clone();
+            attrs.push((
+                "__setattr__".to_owned(),
+                make_fn("__setattr__", move |args, _| {
+                    if args.len() < 2 {
+                        return PyVal::NONE;
+                    }
+                    let attr = fmt::py_str(args[0]);
+                    let val = args[1];
+                    if let Some((_, kind, offset, flags)) = m_arc.iter().find(|(n, ..)| n == &attr)
+                    {
+                        unsafe {
+                            abi3_ext::write_c_member(addr as *mut u8, *kind, *offset, *flags, val);
+                        }
+                        return PyVal::NONE;
+                    }
+                    if let Some((_, _, s_addr, clos)) = gs_arc.iter().find(|(n, ..)| n == &attr) {
+                        if *s_addr == 0 {
+                            return pyc_rt::heap::raise_msg(
+                                "AttributeError",
+                                format!(
+                                    "attribute '{attr}' of '{tname_sa}' objects is not writable"
+                                ),
+                            );
+                        }
+                        with_capi_frame(|| {
+                            let setter: abi3_ext::SetterFunc =
+                                unsafe { std::mem::transmute(*s_addr) };
+                            let vp = box_pyval(val);
+                            let _ = unsafe {
+                                setter(addr as *mut PycPyObject, vp, *clos as *mut c_void)
+                            };
+                            unsafe { pyc_Py_DecRef(vp) };
+                        });
+                        return PyVal::NONE;
+                    }
+                    pyc_rt::heap::raise_msg(
+                        "AttributeError",
+                        format!("'{tname_sa}' object has no attribute '{attr}'"),
+                    )
+                }),
+            ));
+        }
+
         // `tp_str` / `tp_repr`
         if let Some(f_str) = unsafe { (*ty).tp_str } {
             let fa = f_str as usize;
@@ -586,6 +751,115 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                         let r = unsafe { f(addr as *mut PycPyObject) };
                         unsafe { ptr_to_pyval_owned(r) }
                     })
+                }),
+            ));
+        }
+
+        // Phase 36: `tp_call`, `tp_iter`, `tp_iternext`, `tp_richcompare`, `tp_hash`
+        if let Some(f_call) = unsafe { (*ty).tp_call } {
+            let fa = f_call as usize;
+            attrs.push((
+                "__call__".to_owned(),
+                make_fn("__call__", move |args, kw| {
+                    with_capi_frame(|| {
+                        let tup = box_pyval(pyc_rt::heap::alloc(PycObj::Tuple(args.to_vec())));
+                        let kwp = if kw.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            box_pyval(pyc_rt::heap::make_str_dict(kw))
+                        };
+                        let f: abi3_ext::TernaryFunc = unsafe { std::mem::transmute(fa) };
+                        let r = unsafe { f(addr as *mut PycPyObject, tup, kwp) };
+                        unsafe {
+                            pyc_Py_DecRef(tup);
+                            if !kwp.is_null() {
+                                pyc_Py_DecRef(kwp);
+                            }
+                        }
+                        if r.is_null() {
+                            PyVal::NONE
+                        } else {
+                            unsafe { ptr_to_pyval_owned(r) }
+                        }
+                    })
+                }),
+            ));
+        }
+        if let Some(f_iter) = unsafe { (*ty).tp_iter } {
+            let fa = f_iter as usize;
+            attrs.push((
+                "__iter__".to_owned(),
+                make_fn("__iter__", move |_, _| {
+                    with_capi_frame(|| {
+                        let f: UnaryFunc = unsafe { std::mem::transmute(fa) };
+                        let r = unsafe { f(addr as *mut PycPyObject) };
+                        if r.is_null() {
+                            PyVal::NONE
+                        } else {
+                            unsafe { ptr_to_pyval_owned(r) }
+                        }
+                    })
+                }),
+            ));
+        }
+        if let Some(f_next) = unsafe { (*ty).tp_iternext } {
+            let fa = f_next as usize;
+            attrs.push((
+                "__next__".to_owned(),
+                make_fn("__next__", move |_, _| {
+                    with_capi_frame(|| {
+                        let f: UnaryFunc = unsafe { std::mem::transmute(fa) };
+                        let r = unsafe { f(addr as *mut PycPyObject) };
+                        if r.is_null() {
+                            if !ops::has_exc() {
+                                return pyc_rt::heap::raise_msg("StopIteration", "");
+                            }
+                            return PyVal::NONE;
+                        }
+                        unsafe { ptr_to_pyval_owned(r) }
+                    })
+                }),
+            ));
+        }
+        if let Some(f_rcmp) = unsafe { (*ty).tp_richcompare } {
+            let fa = f_rcmp as usize;
+            for (dunder, opid) in [
+                ("__lt__", 0 as c_int),
+                ("__le__", 1),
+                ("__eq__", 2),
+                ("__ne__", 3),
+                ("__gt__", 4),
+                ("__ge__", 5),
+            ] {
+                attrs.push((
+                    dunder.to_owned(),
+                    make_fn(dunder, move |args, _| {
+                        let Some(&rhs) = args.first() else {
+                            return with_rt(|rt| rt.not_implemented);
+                        };
+                        with_capi_frame(|| {
+                            let rp = box_pyval(rhs);
+                            let f: abi3_ext::RichCmpFunc = unsafe { std::mem::transmute(fa) };
+                            let r = unsafe { f(addr as *mut PycPyObject, rp, opid) };
+                            unsafe { pyc_Py_DecRef(rp) };
+                            if r.is_null() {
+                                PyVal::NONE
+                            } else {
+                                unsafe { ptr_to_pyval_owned(r) }
+                            }
+                        })
+                    }),
+                ));
+            }
+        }
+        if let Some(f_hash) = unsafe { (*ty).tp_hash } {
+            let fa = f_hash as usize;
+            attrs.push((
+                "__hash__".to_owned(),
+                make_fn("__hash__", move |_, _| {
+                    let f: abi3_ext::HashFunc = unsafe { std::mem::transmute(fa) };
+                    let h = unsafe { f(addr as *mut PycPyObject) };
+                    pyc_rt::heap::make_int(h as i64)
                 }),
             ));
         }
@@ -616,7 +890,7 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                     ));
                 }
             };
-            let (nb_add, nb_sub, nb_mul, nb_rem, nb_tdiv, nb_fdiv, nb_neg) = unsafe {
+            let (nb_add, nb_sub, nb_mul, nb_rem, nb_tdiv, nb_fdiv, nb_neg, nb_pos) = unsafe {
                 (
                     (*num).nb_add,
                     (*num).nb_subtract,
@@ -625,6 +899,7 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                     (*num).nb_true_divide,
                     (*num).nb_floor_divide,
                     (*num).nb_negative,
+                    (*num).nb_positive,
                 )
             };
             add_bin("__add__", nb_add);
@@ -638,6 +913,19 @@ fn wrap_custom_instance(inst: *mut PycPyObject) -> PyVal {
                 attrs.push((
                     "__neg__".to_owned(),
                     make_fn("__neg__", move |_, _| {
+                        with_capi_frame(|| {
+                            let f: UnaryFunc = unsafe { std::mem::transmute(fa) };
+                            let res = unsafe { f(addr as *mut PycPyObject) };
+                            unsafe { ptr_to_pyval_owned(res) }
+                        })
+                    }),
+                ));
+            }
+            if let Some(uf) = nb_pos {
+                let fa = uf as usize;
+                attrs.push((
+                    "__pos__".to_owned(),
+                    make_fn("__pos__", move |_, _| {
                         with_capi_frame(|| {
                             let f: UnaryFunc = unsafe { std::mem::transmute(fa) };
                             let res = unsafe { f(addr as *mut PycPyObject) };
@@ -777,6 +1065,11 @@ fn acquire_native_buffer(obj: PyVal) -> Option<PyBufferView> {
     } else {
         vec![itemsize as isize]
     };
+    let suboffsets = if !buf.suboffsets.is_null() && ndim > 0 {
+        unsafe { std::slice::from_raw_parts(buf.suboffsets, ndim) }.to_vec()
+    } else {
+        Vec::new()
+    };
     let bytes_copy = if pyc_rt::hooks::buffer_copy_wanted() && !buf.buf.is_null() && len > 0 {
         unsafe { std::slice::from_raw_parts(buf.buf.cast::<u8>(), len) }.to_vec()
     } else {
@@ -793,6 +1086,7 @@ fn acquire_native_buffer(obj: PyVal) -> Option<PyBufferView> {
         format,
         shape,
         strides,
+        suboffsets,
         readonly,
         bytes_copy,
     })
@@ -1023,6 +1317,7 @@ pub unsafe extern "C" fn pyc_PyModule_Create2(
             }
         });
     }
+    abi3_ext::register_module_meta(mod_val, def, name);
     mod_ptr
 }
 
@@ -1722,7 +2017,7 @@ pub extern "C" fn pyc_PyErr_Clear() {
 }
 
 // =========================================================================
-// Part 2: Clean-Room Native HPy Runtime (HPy == 64-bit NaN-boxed PyVal!)
+// Part 2: Clean-Room Native HPy 0.9 Runtime (HPy == 64-bit NaN-boxed PyVal!)
 // =========================================================================
 
 #[derive(Copy, Clone, Debug)]
@@ -1743,16 +2038,72 @@ impl HPy {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+pub struct HPyField {
+    pub i: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+pub struct HPyGlobal {
+    pub i: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+pub struct HPyTracker {
+    pub i: usize,
+}
+
 const HPY_FUNC_VARARGS: c_int = 1;
 const HPY_FUNC_KEYWORDS: c_int = 2;
 const HPY_FUNC_NOARGS: c_int = 3;
 const HPY_FUNC_O: c_int = 4;
 
+const HPY_DEF_KIND_METH: c_int = 1;
+const HPY_DEF_KIND_SLOT: c_int = 2;
+const HPY_DEF_KIND_MEMBER: c_int = 3;
+const HPY_DEF_KIND_GETSET: c_int = 4;
+
+const HPY_MP_ASS_SUBSCRIPT: c_int = 3;
+const HPY_MP_LENGTH: c_int = 4;
+const HPY_MP_SUBSCRIPT: c_int = 5;
+const HPY_NB_ADD: c_int = 7;
+const HPY_NB_MULTIPLY: c_int = 24;
+const HPY_NB_NEGATIVE: c_int = 25;
+const HPY_NB_SUBTRACT: c_int = 31;
+const HPY_SQ_ITEM: c_int = 44;
+const HPY_SQ_LENGTH: c_int = 45;
+const HPY_TP_CALL: c_int = 50;
+const HPY_TP_HASH: c_int = 59;
+const HPY_TP_INIT: c_int = 60;
+const HPY_TP_NEW: c_int = 65;
+const HPY_TP_REPR: c_int = 66;
+const HPY_TP_RICHCOMPARE: c_int = 67;
+const HPY_TP_STR: c_int = 70;
+const HPY_TP_DESTROY: c_int = 1000;
+const HPY_MOD_EXEC: c_int = 2000;
+
 type HPyFuncNoargs = unsafe extern "C" fn(*mut HPyContext, HPy) -> HPy;
 type HPyFuncO = unsafe extern "C" fn(*mut HPyContext, HPy, HPy) -> HPy;
 type HPyFuncVarargs = unsafe extern "C" fn(*mut HPyContext, HPy, *const HPy, usize) -> HPy;
 type HPyFuncKeywords = unsafe extern "C" fn(*mut HPyContext, HPy, *const HPy, usize, HPy) -> HPy;
+type HPyFuncDestroy = unsafe extern "C" fn(*mut c_void);
+type HPyFuncInit = unsafe extern "C" fn(*mut HPyContext, HPy, *const HPy, isize, HPy) -> c_int;
+type HPyFuncNew = unsafe extern "C" fn(*mut HPyContext, HPy, *const HPy, isize, HPy) -> HPy;
+type HPyFuncUnary = unsafe extern "C" fn(*mut HPyContext, HPy) -> HPy;
+type HPyFuncBinary = unsafe extern "C" fn(*mut HPyContext, HPy, HPy) -> HPy;
+type HPyFuncRichCmp = unsafe extern "C" fn(*mut HPyContext, HPy, HPy, c_int) -> HPy;
+type HPyFuncHash = unsafe extern "C" fn(*mut HPyContext, HPy) -> isize;
+type HPyFuncLen = unsafe extern "C" fn(*mut HPyContext, HPy) -> isize;
+type HPyFuncSsizeArg = unsafe extern "C" fn(*mut HPyContext, HPy, isize) -> HPy;
+type HPyFuncObjObjArg = unsafe extern "C" fn(*mut HPyContext, HPy, HPy, HPy) -> c_int;
+type HPyFuncGetter = unsafe extern "C" fn(*mut HPyContext, HPy, *mut c_void) -> HPy;
+type HPyFuncSetter = unsafe extern "C" fn(*mut HPyContext, HPy, HPy, *mut c_void) -> c_int;
+type HPyFuncModExec = unsafe extern "C" fn(*mut HPyContext, HPy) -> c_int;
 
+#[derive(Copy, Clone)]
 #[repr(C)]
 struct HPyMeth {
     name: *const c_char,
@@ -1761,10 +2112,47 @@ struct HPyMeth {
     doc: *const c_char,
 }
 
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct HPySlot {
+    slot: c_int,
+    impl_fn: *mut c_void,
+    cpy_trampoline: *mut c_void,
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct HPyMember {
+    name: *const c_char,
+    kind: c_int,
+    offset: isize,
+    readonly: c_int,
+    doc: *const c_char,
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct HPyGetSet {
+    name: *const c_char,
+    getter_impl: *mut c_void,
+    setter_impl: *mut c_void,
+    doc: *const c_char,
+    closure: *mut c_void,
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+union HPyDefData {
+    meth: HPyMeth,
+    slot: HPySlot,
+    member: HPyMember,
+    getset: HPyGetSet,
+}
+
 #[repr(C)]
 struct HPyDef {
     kind: c_int,
-    meth: HPyMeth,
+    data: HPyDefData,
 }
 
 #[repr(C)]
@@ -1773,6 +2161,21 @@ struct HPyModuleDef {
     doc: *const c_char,
     size: isize,
     defines: *mut *mut HPyDef,
+}
+
+#[repr(C)]
+struct HPyTypeSpec {
+    name: *const c_char,
+    basicsize: c_int,
+    itemsize: c_int,
+    flags: c_ulong,
+    defines: *mut *mut HPyDef,
+}
+
+#[repr(C)]
+struct HPyTypeSpecParam {
+    kind: c_int,
+    object: HPy,
 }
 
 #[repr(C)]
@@ -1822,6 +2225,30 @@ struct HPyContext {
     ctx_err_set_string: unsafe extern "C" fn(*mut HPyContext, HPy, *const c_char),
     ctx_err_occurred: unsafe extern "C" fn(*mut HPyContext) -> c_int,
     ctx_err_clear: unsafe extern "C" fn(*mut HPyContext),
+
+    // Phase 36: HPy 0.9 slots (appended to preserve Phase 11 binary compatibility)
+    ctx_field_store: unsafe extern "C" fn(*mut HPyContext, HPy, *mut HPyField, HPy),
+    ctx_field_load: unsafe extern "C" fn(*mut HPyContext, HPy, HPyField) -> HPy,
+    ctx_global_store: unsafe extern "C" fn(*mut HPyContext, *mut HPyGlobal, HPy),
+    ctx_global_load: unsafe extern "C" fn(*mut HPyContext, HPyGlobal) -> HPy,
+    ctx_tracker_new: unsafe extern "C" fn(*mut HPyContext, isize) -> HPyTracker,
+    ctx_tracker_add: unsafe extern "C" fn(*mut HPyContext, HPyTracker, HPy) -> c_int,
+    ctx_tracker_forget_all: unsafe extern "C" fn(*mut HPyContext, HPyTracker),
+    ctx_tracker_close: unsafe extern "C" fn(*mut HPyContext, HPyTracker),
+    ctx_type_from_spec:
+        unsafe extern "C" fn(*mut HPyContext, *mut HPyTypeSpec, *mut HPyTypeSpecParam) -> HPy,
+    ctx_new: unsafe extern "C" fn(*mut HPyContext, HPy, *mut *mut c_void) -> HPy,
+    ctx_as_struct_object: unsafe extern "C" fn(*mut HPyContext, HPy) -> *mut c_void,
+    ctx_getattr_s: unsafe extern "C" fn(*mut HPyContext, HPy, *const c_char) -> HPy,
+    ctx_setattr_s: unsafe extern "C" fn(*mut HPyContext, HPy, *const c_char, HPy) -> c_int,
+    ctx_hasattr_s: unsafe extern "C" fn(*mut HPyContext, HPy, *const c_char) -> c_int,
+    ctx_repr: unsafe extern "C" fn(*mut HPyContext, HPy) -> HPy,
+    ctx_str: unsafe extern "C" fn(*mut HPyContext, HPy) -> HPy,
+    ctx_is_true: unsafe extern "C" fn(*mut HPyContext, HPy) -> c_int,
+    ctx_richcompare_bool: unsafe extern "C" fn(*mut HPyContext, HPy, HPy, c_int) -> c_int,
+    ctx_type: unsafe extern "C" fn(*mut HPyContext, HPy) -> HPy,
+    ctx_typecheck: unsafe extern "C" fn(*mut HPyContext, HPy, HPy) -> c_int,
+    ctx_bool_from_bool: unsafe extern "C" fn(*mut HPyContext, c_int) -> HPy,
 }
 
 unsafe extern "C" fn hpy_dup(_ctx: *mut HPyContext, h: HPy) -> HPy {
@@ -2054,29 +2481,29 @@ unsafe extern "C" fn hpy_setitem_s(
 }
 
 unsafe extern "C" fn hpy_add(_ctx: *mut HPyContext, a: HPy, b: HPy) -> HPy {
-    let res = ops::py_binop(0, a.to_val(), b.to_val());
+    let res = ops::py_binop(ops::BINOP_ADD, a.to_val(), b.to_val());
     if ops::has_exc() {
         HPy::NULL
     } else {
-        HPy::from_val(res)
+        hpy_owned(res)
     }
 }
 
 unsafe extern "C" fn hpy_sub(_ctx: *mut HPyContext, a: HPy, b: HPy) -> HPy {
-    let res = ops::py_binop(1, a.to_val(), b.to_val());
+    let res = ops::py_binop(ops::BINOP_SUB, a.to_val(), b.to_val());
     if ops::has_exc() {
         HPy::NULL
     } else {
-        HPy::from_val(res)
+        hpy_owned(res)
     }
 }
 
 unsafe extern "C" fn hpy_mul(_ctx: *mut HPyContext, a: HPy, b: HPy) -> HPy {
-    let res = ops::py_binop(2, a.to_val(), b.to_val());
+    let res = ops::py_binop(ops::BINOP_MUL, a.to_val(), b.to_val());
     if ops::has_exc() {
         HPy::NULL
     } else {
-        HPy::from_val(res)
+        hpy_owned(res)
     }
 }
 
@@ -2129,7 +2556,7 @@ unsafe extern "C" fn hpy_call_tuple_dict(
     if ops::has_exc() {
         HPy::NULL
     } else {
-        HPy::from_val(res)
+        hpy_owned(res)
     }
 }
 
@@ -2167,6 +2594,831 @@ unsafe extern "C" fn hpy_err_clear(_ctx: *mut HPyContext) {
     ops::clear_exc();
 }
 
+// --- HPy 0.9: HPyField, HPyGlobal, HPyTracker ---
+
+unsafe extern "C" fn hpy_field_store(
+    _ctx: *mut HPyContext,
+    _target: HPy,
+    pf: *mut HPyField,
+    h: HPy,
+) {
+    if pf.is_null() {
+        return;
+    }
+    let old = unsafe { (*pf).i };
+    if h.i != 0 {
+        inc_ref(h.to_val());
+    }
+    unsafe { (*pf).i = h.i };
+    if old != 0 {
+        dec_ref(PyVal::from_bits(old));
+    }
+}
+
+unsafe extern "C" fn hpy_field_load(_ctx: *mut HPyContext, _source: HPy, pf: HPyField) -> HPy {
+    if pf.i == 0 {
+        return HPy::NULL;
+    }
+    inc_ref(PyVal::from_bits(pf.i));
+    HPy { i: pf.i }
+}
+
+unsafe extern "C" fn hpy_global_store(_ctx: *mut HPyContext, global: *mut HPyGlobal, h: HPy) {
+    if global.is_null() {
+        return;
+    }
+    let old = unsafe { (*global).i };
+    if h.i != 0 {
+        inc_ref(h.to_val());
+    }
+    unsafe { (*global).i = h.i };
+    if old != 0 {
+        dec_ref(PyVal::from_bits(old));
+    }
+}
+
+unsafe extern "C" fn hpy_global_load(_ctx: *mut HPyContext, global: HPyGlobal) -> HPy {
+    if global.i == 0 {
+        return HPy::NULL;
+    }
+    inc_ref(PyVal::from_bits(global.i));
+    HPy { i: global.i }
+}
+
+unsafe extern "C" fn hpy_tracker_new(_ctx: *mut HPyContext, size: isize) -> HPyTracker {
+    let v: Box<Vec<u64>> = Box::new(Vec::with_capacity(size.max(0) as usize));
+    HPyTracker {
+        i: Box::into_raw(v) as usize,
+    }
+}
+
+unsafe extern "C" fn hpy_tracker_add(_ctx: *mut HPyContext, ht: HPyTracker, h: HPy) -> c_int {
+    if ht.i == 0 {
+        return -1;
+    }
+    let v = unsafe { &mut *(ht.i as *mut Vec<u64>) };
+    v.push(h.i);
+    0
+}
+
+unsafe extern "C" fn hpy_tracker_forget_all(_ctx: *mut HPyContext, ht: HPyTracker) {
+    if ht.i == 0 {
+        return;
+    }
+    let v = unsafe { &mut *(ht.i as *mut Vec<u64>) };
+    v.clear();
+}
+
+unsafe extern "C" fn hpy_tracker_close(_ctx: *mut HPyContext, ht: HPyTracker) {
+    if ht.i == 0 {
+        return;
+    }
+    let v = unsafe { Box::from_raw(ht.i as *mut Vec<u64>) };
+    for bits in *v {
+        if bits != 0 {
+            dec_ref(PyVal::from_bits(bits));
+        }
+    }
+}
+
+// --- HPy 0.9: HPyType_FromSpec / HPy_New / HPy_AsStruct ---
+
+struct HpyTypeMeta {
+    name: String,
+    basicsize: usize,
+    methods: Vec<(String, usize, c_int)>,
+    members: Vec<(String, c_int, isize, c_int)>,
+    getsets: Vec<(String, usize, usize, usize)>,
+    tp_new: Option<usize>,
+    tp_init: Option<usize>,
+    tp_destroy: Option<usize>,
+    tp_repr: Option<usize>,
+    tp_str: Option<usize>,
+    tp_call: Option<usize>,
+    tp_richcompare: Option<usize>,
+    tp_hash: Option<usize>,
+    nb_add: Option<usize>,
+    nb_sub: Option<usize>,
+    nb_mul: Option<usize>,
+    nb_neg: Option<usize>,
+    sq_len: Option<usize>,
+    sq_item: Option<usize>,
+    mp_len: Option<usize>,
+    mp_sub: Option<usize>,
+    mp_ass_sub: Option<usize>,
+}
+
+struct HpyInstPayload {
+    type_bits: u64,
+    data_ptr: usize,
+    destroy_fn: Option<usize>,
+}
+
+impl Drop for HpyInstPayload {
+    fn drop(&mut self) {
+        if self.data_ptr != 0 {
+            if let Some(daddr) = self.destroy_fn {
+                let dtor: HPyFuncDestroy = unsafe { std::mem::transmute(daddr) };
+                unsafe { dtor(self.data_ptr as *mut c_void) };
+            }
+            unsafe { free(self.data_ptr as *mut c_void) };
+            self.data_ptr = 0;
+        }
+    }
+}
+
+fn invoke_hpy_method(
+    ctx_addr: usize,
+    self_h: HPy,
+    impl_addr: usize,
+    sig: c_int,
+    args: &[PyVal],
+    kw: &[(String, PyVal)],
+) -> PyVal {
+    let cptr = ctx_addr as *mut HPyContext;
+    let res = match sig {
+        HPY_FUNC_NOARGS => {
+            let func: HPyFuncNoargs = unsafe { std::mem::transmute(impl_addr) };
+            unsafe { func(cptr, self_h) }
+        }
+        HPY_FUNC_O => {
+            let a = HPy::from_val(args.first().copied().unwrap_or(PyVal::NONE));
+            let func: HPyFuncO = unsafe { std::mem::transmute(impl_addr) };
+            unsafe { func(cptr, self_h, a) }
+        }
+        HPY_FUNC_VARARGS => {
+            let hargs: Vec<HPy> = args.iter().map(|&v| HPy::from_val(v)).collect();
+            let func: HPyFuncVarargs = unsafe { std::mem::transmute(impl_addr) };
+            unsafe { func(cptr, self_h, hargs.as_ptr(), hargs.len()) }
+        }
+        HPY_FUNC_KEYWORDS => {
+            let mut hargs: Vec<HPy> = args.iter().map(|&v| HPy::from_val(v)).collect();
+            let mut knames = Vec::with_capacity(kw.len());
+            for (k, v) in kw {
+                knames.push(pyc_rt::heap::make_str(k.clone()));
+                hargs.push(HPy::from_val(*v));
+            }
+            let kwtup = if knames.is_empty() {
+                HPy::NULL
+            } else {
+                HPy::from_val(pyc_rt::heap::alloc(PycObj::Tuple(knames)))
+            };
+            let func: HPyFuncKeywords = unsafe { std::mem::transmute(impl_addr) };
+            unsafe { func(cptr, self_h, hargs.as_ptr(), args.len(), kwtup) }
+        }
+        _ => HPy::NULL,
+    };
+    if res.i == 0 {
+        PyVal::NONE
+    } else {
+        res.to_val()
+    }
+}
+
+fn build_hpy_args_kw(args: &[PyVal], kw: &[(String, PyVal)]) -> (Vec<HPy>, HPy) {
+    let mut hargs: Vec<HPy> = args.iter().map(|&v| HPy::from_val(v)).collect();
+    let mut knames = Vec::with_capacity(kw.len());
+    for (k, v) in kw {
+        knames.push(pyc_rt::heap::make_str(k.clone()));
+        hargs.push(HPy::from_val(*v));
+    }
+    let kwtup = if knames.is_empty() {
+        HPy::NULL
+    } else {
+        HPy::from_val(pyc_rt::heap::alloc(PycObj::Tuple(knames)))
+    };
+    (hargs, kwtup)
+}
+
+fn extract_hpy_type_meta(h_type: HPy) -> Option<Arc<HpyTypeMeta>> {
+    let id = h_type.to_val().as_obj()?;
+    pyc_rt::arena::with_obj(id, |o| match o {
+        PycObj::NativeObj { payload, .. } => Arc::clone(&payload.0).downcast::<HpyTypeMeta>().ok(),
+        _ => None,
+    })
+    .flatten()
+}
+
+fn extract_hpy_inst_payload(v: PyVal) -> Option<Arc<HpyInstPayload>> {
+    let id = v.as_obj()?;
+    pyc_rt::arena::with_obj(id, |o| match o {
+        PycObj::NativeObj { payload, .. } => {
+            Arc::clone(&payload.0).downcast::<HpyInstPayload>().ok()
+        }
+        _ => None,
+    })
+    .flatten()
+}
+
+fn alloc_hpy_instance(
+    ctx: *mut HPyContext,
+    h_type: HPy,
+    meta: &Arc<HpyTypeMeta>,
+) -> (HPy, *mut c_void) {
+    let sz = meta.basicsize.max(8);
+    let data = unsafe { calloc(1, sz) };
+    let data_addr = data as usize;
+    let ctx_addr = ctx as usize;
+    let payload = Arc::new(HpyInstPayload {
+        type_bits: h_type.i,
+        data_ptr: data_addr,
+        destroy_fn: meta.tp_destroy,
+    });
+    let inst_val = with_rt_mut(|rt| {
+        rt.alloc(PycObj::NativeObj {
+            type_name: meta.name.clone(),
+            attrs: Vec::new(),
+            payload: NativePayload(payload),
+        })
+    });
+    let self_h = HPy::from_val(inst_val);
+    let mut attrs: Vec<(String, PyVal)> = Vec::new();
+
+    for (mname, impl_addr, sig) in &meta.methods {
+        let ia = *impl_addr;
+        let sg = *sig;
+        attrs.push((
+            mname.clone(),
+            make_fn(mname, move |args, kw| {
+                invoke_hpy_method(ctx_addr, self_h, ia, sg, args, kw)
+            }),
+        ));
+    }
+
+    if !meta.members.is_empty() || !meta.getsets.is_empty() {
+        let mems = meta.members.clone();
+        let gss = meta.getsets.clone();
+        let tname_ga = meta.name.clone();
+        let mems2 = mems.clone();
+        let gss2 = gss.clone();
+        let tname_sa = meta.name.clone();
+        attrs.push((
+            "__getattr__".to_owned(),
+            make_fn("__getattr__", move |args, _| {
+                let attr = args.first().map_or_else(String::new, |&v| fmt::py_str(v));
+                if let Some((_, kind, offset, _)) = mems.iter().find(|(n, ..)| n == &attr) {
+                    if *kind == abi3_ext::T_OBJECT || *kind == abi3_ext::T_OBJECT_EX {
+                        let bits =
+                            unsafe { *((data_addr as *const u8).offset(*offset) as *const u64) };
+                        return if bits == 0 {
+                            if *kind == abi3_ext::T_OBJECT_EX {
+                                pyc_rt::heap::raise_msg("AttributeError", "member not set")
+                            } else {
+                                PyVal::NONE
+                            }
+                        } else {
+                            PyVal::from_bits(bits)
+                        };
+                    }
+                    return unsafe {
+                        abi3_ext::read_c_member(data_addr as *const u8, *kind, *offset)
+                    };
+                }
+                if let Some((_, gaddr, _, clos)) = gss.iter().find(|(n, ..)| n == &attr) {
+                    if *gaddr == 0 {
+                        return pyc_rt::heap::raise_msg(
+                            "AttributeError",
+                            format!("unreadable attribute '{attr}'"),
+                        );
+                    }
+                    let getter: HPyFuncGetter = unsafe { std::mem::transmute(*gaddr) };
+                    let r = unsafe {
+                        getter(ctx_addr as *mut HPyContext, self_h, *clos as *mut c_void)
+                    };
+                    return if r.i == 0 { PyVal::NONE } else { r.to_val() };
+                }
+                pyc_rt::heap::raise_msg(
+                    "AttributeError",
+                    format!("'{tname_ga}' object has no attribute '{attr}'"),
+                )
+            }),
+        ));
+        attrs.push((
+            "__setattr__".to_owned(),
+            make_fn("__setattr__", move |args, _| {
+                if args.len() < 2 {
+                    return PyVal::NONE;
+                }
+                let attr = fmt::py_str(args[0]);
+                let val = args[1];
+                if let Some((_, kind, offset, ro)) = mems2.iter().find(|(n, ..)| n == &attr) {
+                    if *ro != 0 {
+                        return pyc_rt::heap::raise_msg("AttributeError", "readonly attribute");
+                    }
+                    if *kind == abi3_ext::T_OBJECT || *kind == abi3_ext::T_OBJECT_EX {
+                        let slot =
+                            unsafe { (data_addr as *mut u8).offset(*offset) as *mut HPyField };
+                        unsafe {
+                            hpy_field_store(
+                                ctx_addr as *mut HPyContext,
+                                self_h,
+                                slot,
+                                HPy::from_val(val),
+                            );
+                        }
+                        return PyVal::NONE;
+                    }
+                    unsafe {
+                        abi3_ext::write_c_member(data_addr as *mut u8, *kind, *offset, 0, val);
+                    }
+                    return PyVal::NONE;
+                }
+                if let Some((_, _, saddr, clos)) = gss2.iter().find(|(n, ..)| n == &attr) {
+                    if *saddr == 0 {
+                        return pyc_rt::heap::raise_msg(
+                            "AttributeError",
+                            format!("attribute '{attr}' of '{tname_sa}' objects is not writable"),
+                        );
+                    }
+                    let setter: HPyFuncSetter = unsafe { std::mem::transmute(*saddr) };
+                    let _ = unsafe {
+                        setter(
+                            ctx_addr as *mut HPyContext,
+                            self_h,
+                            HPy::from_val(val),
+                            *clos as *mut c_void,
+                        )
+                    };
+                    return PyVal::NONE;
+                }
+                pyc_rt::heap::raise_msg(
+                    "AttributeError",
+                    format!("'{tname_sa}' object has no attribute '{attr}'"),
+                )
+            }),
+        ));
+    }
+
+    if let Some(fa) = meta.tp_repr {
+        attrs.push((
+            "__repr__".to_owned(),
+            make_fn("__repr__", move |_, _| {
+                let f: HPyFuncUnary = unsafe { std::mem::transmute(fa) };
+                let r = unsafe { f(ctx_addr as *mut HPyContext, self_h) };
+                if r.i == 0 { PyVal::NONE } else { r.to_val() }
+            }),
+        ));
+    }
+    if let Some(fa) = meta.tp_str {
+        attrs.push((
+            "__str__".to_owned(),
+            make_fn("__str__", move |_, _| {
+                let f: HPyFuncUnary = unsafe { std::mem::transmute(fa) };
+                let r = unsafe { f(ctx_addr as *mut HPyContext, self_h) };
+                if r.i == 0 { PyVal::NONE } else { r.to_val() }
+            }),
+        ));
+    }
+    if let Some(fa) = meta.tp_call {
+        attrs.push((
+            "__call__".to_owned(),
+            make_fn("__call__", move |args, kw| {
+                let (hargs, kwtup) = build_hpy_args_kw(args, kw);
+                let f: HPyFuncKeywords = unsafe { std::mem::transmute(fa) };
+                let r = unsafe {
+                    f(
+                        ctx_addr as *mut HPyContext,
+                        self_h,
+                        hargs.as_ptr(),
+                        args.len(),
+                        kwtup,
+                    )
+                };
+                if r.i == 0 { PyVal::NONE } else { r.to_val() }
+            }),
+        ));
+    }
+    if let Some(fa) = meta.tp_richcompare {
+        for (dunder, opid) in [
+            ("__lt__", 0 as c_int),
+            ("__le__", 1),
+            ("__eq__", 2),
+            ("__ne__", 3),
+            ("__gt__", 4),
+            ("__ge__", 5),
+        ] {
+            attrs.push((
+                dunder.to_owned(),
+                make_fn(dunder, move |args, _| {
+                    let Some(&rhs) = args.first() else {
+                        return with_rt(|rt| rt.not_implemented);
+                    };
+                    let f: HPyFuncRichCmp = unsafe { std::mem::transmute(fa) };
+                    let r = unsafe {
+                        f(
+                            ctx_addr as *mut HPyContext,
+                            self_h,
+                            HPy::from_val(rhs),
+                            opid,
+                        )
+                    };
+                    if r.i == 0 { PyVal::NONE } else { r.to_val() }
+                }),
+            ));
+        }
+    }
+    if let Some(fa) = meta.tp_hash {
+        attrs.push((
+            "__hash__".to_owned(),
+            make_fn("__hash__", move |_, _| {
+                let f: HPyFuncHash = unsafe { std::mem::transmute(fa) };
+                let h = unsafe { f(ctx_addr as *mut HPyContext, self_h) };
+                pyc_rt::heap::make_int(h as i64)
+            }),
+        ));
+    }
+    for (dunder, slot_fn) in [
+        ("__add__", meta.nb_add),
+        ("__sub__", meta.nb_sub),
+        ("__mul__", meta.nb_mul),
+    ] {
+        if let Some(fa) = slot_fn {
+            attrs.push((
+                dunder.to_owned(),
+                make_fn(dunder, move |args, _| {
+                    let Some(&rhs) = args.first() else {
+                        return with_rt(|rt| rt.not_implemented);
+                    };
+                    let f: HPyFuncBinary = unsafe { std::mem::transmute(fa) };
+                    let r = unsafe { f(ctx_addr as *mut HPyContext, self_h, HPy::from_val(rhs)) };
+                    if r.i == 0 { PyVal::NONE } else { r.to_val() }
+                }),
+            ));
+        }
+    }
+    if let Some(fa) = meta.nb_neg {
+        attrs.push((
+            "__neg__".to_owned(),
+            make_fn("__neg__", move |_, _| {
+                let f: HPyFuncUnary = unsafe { std::mem::transmute(fa) };
+                let r = unsafe { f(ctx_addr as *mut HPyContext, self_h) };
+                if r.i == 0 { PyVal::NONE } else { r.to_val() }
+            }),
+        ));
+    }
+    if let Some(fa) = meta.sq_len.or(meta.mp_len) {
+        attrs.push((
+            "__len__".to_owned(),
+            make_fn("__len__", move |_, _| {
+                let f: HPyFuncLen = unsafe { std::mem::transmute(fa) };
+                let n = unsafe { f(ctx_addr as *mut HPyContext, self_h) };
+                pyc_rt::heap::make_int(n as i64)
+            }),
+        ));
+    }
+    if let Some(fa) = meta.mp_sub {
+        attrs.push((
+            "__getitem__".to_owned(),
+            make_fn("__getitem__", move |args, _| {
+                let Some(&k) = args.first() else {
+                    return PyVal::NONE;
+                };
+                let f: HPyFuncBinary = unsafe { std::mem::transmute(fa) };
+                let r = unsafe { f(ctx_addr as *mut HPyContext, self_h, HPy::from_val(k)) };
+                if r.i == 0 { PyVal::NONE } else { r.to_val() }
+            }),
+        ));
+    } else if let Some(fa) = meta.sq_item {
+        attrs.push((
+            "__getitem__".to_owned(),
+            make_fn("__getitem__", move |args, _| {
+                let Some(idx) = args.first().and_then(|&x| pyc_rt::heap::as_i64(x)) else {
+                    return pyc_rt::heap::raise_msg("TypeError", "sequence index must be int");
+                };
+                let f: HPyFuncSsizeArg = unsafe { std::mem::transmute(fa) };
+                let r = unsafe { f(ctx_addr as *mut HPyContext, self_h, idx as isize) };
+                if r.i == 0 { PyVal::NONE } else { r.to_val() }
+            }),
+        ));
+    }
+    if let Some(fa) = meta.mp_ass_sub {
+        attrs.push((
+            "__setitem__".to_owned(),
+            make_fn("__setitem__", move |args, _| {
+                if args.len() < 2 {
+                    return PyVal::NONE;
+                }
+                let f: HPyFuncObjObjArg = unsafe { std::mem::transmute(fa) };
+                let _ = unsafe {
+                    f(
+                        ctx_addr as *mut HPyContext,
+                        self_h,
+                        HPy::from_val(args[0]),
+                        HPy::from_val(args[1]),
+                    )
+                };
+                PyVal::NONE
+            }),
+        ));
+    }
+
+    if let Some(id) = inst_val.as_obj() {
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PycObj::NativeObj { attrs: ma, .. } = o {
+                *ma = attrs;
+            }
+        });
+    }
+    (HPy::from_val(inst_val), data)
+}
+
+unsafe extern "C" fn hpy_type_from_spec(
+    ctx: *mut HPyContext,
+    spec: *mut HPyTypeSpec,
+    _params: *mut HPyTypeSpecParam,
+) -> HPy {
+    if spec.is_null() {
+        return HPy::NULL;
+    }
+    let name = if unsafe { (*spec).name.is_null() } {
+        "HPyType".to_owned()
+    } else {
+        unsafe { CStr::from_ptr((*spec).name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let short_name = name.rsplit('.').next().unwrap_or(&name).to_owned();
+    let mut meta = HpyTypeMeta {
+        name: name.clone(),
+        basicsize: unsafe { (*spec).basicsize.max(0) as usize },
+        methods: Vec::new(),
+        members: Vec::new(),
+        getsets: Vec::new(),
+        tp_new: None,
+        tp_init: None,
+        tp_destroy: None,
+        tp_repr: None,
+        tp_str: None,
+        tp_call: None,
+        tp_richcompare: None,
+        tp_hash: None,
+        nb_add: None,
+        nb_sub: None,
+        nb_mul: None,
+        nb_neg: None,
+        sq_len: None,
+        sq_item: None,
+        mp_len: None,
+        mp_sub: None,
+        mp_ass_sub: None,
+    };
+
+    let mut dp = unsafe { (*spec).defines };
+    while !dp.is_null() && unsafe { !(*dp).is_null() } {
+        let d = unsafe { *dp };
+        let kind = unsafe { (*d).kind };
+        match kind {
+            HPY_DEF_KIND_METH => {
+                let m = unsafe { (*d).data.meth };
+                if !m.name.is_null() && !m.impl_fn.is_null() {
+                    let mname = unsafe { CStr::from_ptr(m.name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    meta.methods.push((mname, m.impl_fn as usize, m.signature));
+                }
+            }
+            HPY_DEF_KIND_SLOT => {
+                let s = unsafe { (*d).data.slot };
+                if !s.impl_fn.is_null() {
+                    let addr = Some(s.impl_fn as usize);
+                    match s.slot {
+                        HPY_TP_NEW => meta.tp_new = addr,
+                        HPY_TP_INIT => meta.tp_init = addr,
+                        HPY_TP_DESTROY => meta.tp_destroy = addr,
+                        HPY_TP_REPR => meta.tp_repr = addr,
+                        HPY_TP_STR => meta.tp_str = addr,
+                        HPY_TP_CALL => meta.tp_call = addr,
+                        HPY_TP_RICHCOMPARE => meta.tp_richcompare = addr,
+                        HPY_TP_HASH => meta.tp_hash = addr,
+                        HPY_NB_ADD => meta.nb_add = addr,
+                        HPY_NB_SUBTRACT => meta.nb_sub = addr,
+                        HPY_NB_MULTIPLY => meta.nb_mul = addr,
+                        HPY_NB_NEGATIVE => meta.nb_neg = addr,
+                        HPY_SQ_LENGTH => meta.sq_len = addr,
+                        HPY_SQ_ITEM => meta.sq_item = addr,
+                        HPY_MP_LENGTH => meta.mp_len = addr,
+                        HPY_MP_SUBSCRIPT => meta.mp_sub = addr,
+                        HPY_MP_ASS_SUBSCRIPT => meta.mp_ass_sub = addr,
+                        _ => {}
+                    }
+                }
+            }
+            HPY_DEF_KIND_MEMBER => {
+                let mem = unsafe { (*d).data.member };
+                if !mem.name.is_null() {
+                    let mname = unsafe { CStr::from_ptr(mem.name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    meta.members
+                        .push((mname, mem.kind, mem.offset, mem.readonly));
+                }
+            }
+            HPY_DEF_KIND_GETSET => {
+                let gs = unsafe { (*d).data.getset };
+                if !gs.name.is_null() {
+                    let gname = unsafe { CStr::from_ptr(gs.name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    meta.getsets.push((
+                        gname,
+                        gs.getter_impl as usize,
+                        gs.setter_impl as usize,
+                        gs.closure as usize,
+                    ));
+                }
+            }
+            _ => {}
+        }
+        dp = unsafe { dp.add(1) };
+    }
+
+    let meta_arc = Arc::new(meta);
+    let ty_val = with_rt_mut(|rt| {
+        rt.alloc(PycObj::NativeObj {
+            type_name: format!("type({name})"),
+            attrs: Vec::new(),
+            payload: NativePayload(Arc::clone(&meta_arc) as Arc<dyn std::any::Any + Send + Sync>),
+        })
+    });
+    let ty_h = HPy::from_val(ty_val);
+    let ctx_addr = ctx as usize;
+    let m_call = Arc::clone(&meta_arc);
+    let call_fn = make_fn("__call__", move |args, kw| {
+        let cptr = ctx_addr as *mut HPyContext;
+        let (hargs, kwtup) = build_hpy_args_kw(args, kw);
+        let inst_h = if let Some(new_addr) = m_call.tp_new {
+            let f: HPyFuncNew = unsafe { std::mem::transmute(new_addr) };
+            unsafe { f(cptr, ty_h, hargs.as_ptr(), args.len() as isize, kwtup) }
+        } else {
+            alloc_hpy_instance(cptr, ty_h, &m_call).0
+        };
+        if inst_h.i == 0 {
+            return PyVal::NONE;
+        }
+        if let Some(init_addr) = m_call.tp_init {
+            let f: HPyFuncInit = unsafe { std::mem::transmute(init_addr) };
+            let rc = unsafe { f(cptr, inst_h, hargs.as_ptr(), args.len() as isize, kwtup) };
+            if rc < 0 {
+                dec_ref(inst_h.to_val());
+                return PyVal::NONE;
+            }
+        }
+        inst_h.to_val()
+    });
+    let inst_check = make_fn("__instancecheck__", move |args, _| {
+        let Some(&obj) = args.first() else {
+            return PyVal::FALSE;
+        };
+        let matched = extract_hpy_inst_payload(obj).is_some_and(|p| p.type_bits == ty_h.i);
+        PyVal::from_bool(matched)
+    });
+    let repr_s = format!("<class '{name}'>");
+    let repr_fn = make_fn("__repr__", move |_, _| {
+        pyc_rt::heap::make_str(repr_s.clone())
+    });
+    let name_val = pyc_rt::heap::make_str(short_name);
+
+    if let Some(id) = ty_val.as_obj() {
+        let _ = pyc_rt::arena::with_obj_mut(id, |o| {
+            if let PycObj::NativeObj { attrs, .. } = o {
+                *attrs = vec![
+                    ("__call__".to_owned(), call_fn),
+                    ("__instancecheck__".to_owned(), inst_check),
+                    ("__name__".to_owned(), name_val),
+                    ("__repr__".to_owned(), repr_fn),
+                ];
+            }
+        });
+    }
+    hpy_owned(ty_val)
+}
+
+unsafe extern "C" fn hpy_new(ctx: *mut HPyContext, h_type: HPy, data: *mut *mut c_void) -> HPy {
+    let Some(meta) = extract_hpy_type_meta(h_type) else {
+        let _ = pyc_rt::heap::raise_msg("TypeError", "HPy_New requires an HPy type");
+        return HPy::NULL;
+    };
+    let (inst_h, ptr) = alloc_hpy_instance(ctx, h_type, &meta);
+    if !data.is_null() {
+        unsafe { *data = ptr };
+    }
+    inst_h
+}
+
+unsafe extern "C" fn hpy_as_struct_object(_ctx: *mut HPyContext, h: HPy) -> *mut c_void {
+    extract_hpy_inst_payload(h.to_val()).map_or(std::ptr::null_mut(), |p| p.data_ptr as *mut c_void)
+}
+
+unsafe extern "C" fn hpy_getattr_s(_ctx: *mut HPyContext, obj: HPy, name: *const c_char) -> HPy {
+    if name.is_null() {
+        return HPy::NULL;
+    }
+    let attr = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let res = ops::py_getattr(obj.to_val(), &attr);
+    if ops::has_exc() {
+        HPy::NULL
+    } else {
+        hpy_owned(res)
+    }
+}
+
+unsafe extern "C" fn hpy_setattr_s(
+    _ctx: *mut HPyContext,
+    obj: HPy,
+    name: *const c_char,
+    val: HPy,
+) -> c_int {
+    if name.is_null() {
+        return -1;
+    }
+    let attr = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    ops::py_setattr(obj.to_val(), &attr, val.to_val());
+    if ops::has_exc() { -1 } else { 0 }
+}
+
+unsafe extern "C" fn hpy_hasattr_s(_ctx: *mut HPyContext, obj: HPy, name: *const c_char) -> c_int {
+    if name.is_null() {
+        return 0;
+    }
+    let attr = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let _ = ops::py_getattr(obj.to_val(), &attr);
+    if ops::has_exc() {
+        ops::clear_exc();
+        0
+    } else {
+        1
+    }
+}
+
+unsafe extern "C" fn hpy_repr(_ctx: *mut HPyContext, h: HPy) -> HPy {
+    let s = fmt::py_repr(h.to_val());
+    hpy_owned(pyc_rt::heap::make_str(s))
+}
+
+unsafe extern "C" fn hpy_str(_ctx: *mut HPyContext, h: HPy) -> HPy {
+    let s = fmt::py_str(h.to_val());
+    hpy_owned(pyc_rt::heap::make_str(s))
+}
+
+unsafe extern "C" fn hpy_is_true(_ctx: *mut HPyContext, h: HPy) -> c_int {
+    c_int::from(ops::py_truthy(h.to_val()))
+}
+
+unsafe extern "C" fn hpy_richcompare_bool(
+    _ctx: *mut HPyContext,
+    v: HPy,
+    w: HPy,
+    op: c_int,
+) -> c_int {
+    let av = v.to_val();
+    let bv = w.to_val();
+    let res = match op {
+        0 => ops::py_cmp(ops::CMP_LT, av, bv),
+        1 => ops::py_cmp(ops::CMP_LTE, av, bv),
+        2 => ops::py_cmp(ops::CMP_EQ, av, bv),
+        3 => ops::py_cmp(ops::CMP_NOTEQ, av, bv),
+        4 => ops::py_cmp(ops::CMP_GT, av, bv),
+        5 => ops::py_cmp(ops::CMP_GTE, av, bv),
+        _ => PyVal::FALSE,
+    };
+    if ops::has_exc() {
+        -1
+    } else {
+        c_int::from(ops::py_truthy(res))
+    }
+}
+
+unsafe extern "C" fn hpy_type(_ctx: *mut HPyContext, obj: HPy) -> HPy {
+    if let Some(p) = extract_hpy_inst_payload(obj.to_val()) {
+        return hpy_owned(PyVal::from_bits(p.type_bits));
+    }
+    let ty = with_rt(|rt| rt.type_of(obj.to_val()));
+    hpy_owned(ty)
+}
+
+unsafe extern "C" fn hpy_typecheck(_ctx: *mut HPyContext, obj: HPy, tp: HPy) -> c_int {
+    if let Some(p) = extract_hpy_inst_payload(obj.to_val()) {
+        return c_int::from(p.type_bits == tp.i);
+    }
+    let isinst = with_rt(|rt| {
+        rt.builtins
+            .get("isinstance")
+            .copied()
+            .unwrap_or(PyVal::NONE)
+    });
+    let r = ops::call_value(isinst, &[obj.to_val(), tp.to_val()], &[]);
+    if ops::has_exc() {
+        ops::clear_exc();
+        0
+    } else {
+        c_int::from(ops::py_truthy(r))
+    }
+}
+
+unsafe extern "C" fn hpy_bool_from_bool(_ctx: *mut HPyContext, v: c_int) -> HPy {
+    HPy::from_val(PyVal::from_bool(v != 0))
+}
+
 unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModuleDef) -> HPy {
     if def.is_null() {
         return HPy::NULL;
@@ -2190,59 +3442,30 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
     let ctx_addr = ctx as usize;
 
     let mut attrs = vec![("__name__".to_owned(), pyc_rt::heap::make_str(name))];
+    let mut exec_slots: Vec<usize> = Vec::new();
 
     let mut dp = unsafe { (*def).defines };
     while !dp.is_null() && unsafe { !(*dp).is_null() } {
         let d = unsafe { *dp };
-        if unsafe { (*d).kind } == 1
-            && unsafe { !(*d).meth.name.is_null() && !(*d).meth.impl_fn.is_null() }
-        {
-            let mname = unsafe { CStr::from_ptr((*d).meth.name) }
-                .to_string_lossy()
-                .into_owned();
-            let impl_addr = unsafe { (*d).meth.impl_fn as usize };
-            let sig = unsafe { (*d).meth.signature };
-            let f = make_fn(&mname, move |args, kw| {
-                let cptr = ctx_addr as *mut HPyContext;
-                let res = match sig {
-                    HPY_FUNC_NOARGS => {
-                        let func: HPyFuncNoargs = unsafe { std::mem::transmute(impl_addr) };
-                        unsafe { func(cptr, self_h) }
-                    }
-                    HPY_FUNC_O => {
-                        let a = HPy::from_val(args.first().copied().unwrap_or(PyVal::NONE));
-                        let func: HPyFuncO = unsafe { std::mem::transmute(impl_addr) };
-                        unsafe { func(cptr, self_h, a) }
-                    }
-                    HPY_FUNC_VARARGS => {
-                        let hargs: Vec<HPy> = args.iter().map(|&v| HPy::from_val(v)).collect();
-                        let func: HPyFuncVarargs = unsafe { std::mem::transmute(impl_addr) };
-                        unsafe { func(cptr, self_h, hargs.as_ptr(), hargs.len()) }
-                    }
-                    HPY_FUNC_KEYWORDS => {
-                        let mut hargs: Vec<HPy> = args.iter().map(|&v| HPy::from_val(v)).collect();
-                        let mut knames = Vec::with_capacity(kw.len());
-                        for (k, v) in kw {
-                            knames.push(pyc_rt::heap::make_str(k.clone()));
-                            hargs.push(HPy::from_val(*v));
-                        }
-                        let kwtup = if knames.is_empty() {
-                            HPy::NULL
-                        } else {
-                            HPy::from_val(pyc_rt::heap::alloc(PycObj::Tuple(knames)))
-                        };
-                        let func: HPyFuncKeywords = unsafe { std::mem::transmute(impl_addr) };
-                        unsafe { func(cptr, self_h, hargs.as_ptr(), args.len(), kwtup) }
-                    }
-                    _ => HPy::NULL,
-                };
-                if res.i == 0 {
-                    PyVal::NONE
-                } else {
-                    res.to_val()
-                }
-            });
-            attrs.push((mname, f));
+        let kind = unsafe { (*d).kind };
+        if kind == HPY_DEF_KIND_METH {
+            let m = unsafe { (*d).data.meth };
+            if !m.name.is_null() && !m.impl_fn.is_null() {
+                let mname = unsafe { CStr::from_ptr(m.name) }
+                    .to_string_lossy()
+                    .into_owned();
+                let impl_addr = m.impl_fn as usize;
+                let sig = m.signature;
+                let f = make_fn(&mname, move |args, kw| {
+                    invoke_hpy_method(ctx_addr, self_h, impl_addr, sig, args, kw)
+                });
+                attrs.push((mname, f));
+            }
+        } else if kind == HPY_DEF_KIND_SLOT {
+            let s = unsafe { (*d).data.slot };
+            if s.slot == HPY_MOD_EXEC && !s.impl_fn.is_null() {
+                exec_slots.push(s.impl_fn as usize);
+            }
         }
         dp = unsafe { dp.add(1) };
     }
@@ -2253,6 +3476,14 @@ unsafe extern "C" fn hpy_module_create(ctx: *mut HPyContext, def: *mut HPyModule
                 *ma = pyc_rt::OrderedAttrMap::from_vec(attrs);
             }
         });
+    }
+
+    for exec_addr in exec_slots {
+        let efn: HPyFuncModExec = unsafe { std::mem::transmute(exec_addr) };
+        let rc = unsafe { efn(ctx, self_h) };
+        if rc < 0 {
+            return HPy::NULL;
+        }
     }
     self_h
 }
@@ -2266,7 +3497,7 @@ fn get_hpy_ctx() -> *mut HPyContext {
             }))
         };
         let b = Box::new(HPyContext {
-            abi_version: 0,
+            abi_version: 9,
             h_none: HPy::from_val(PyVal::NONE),
             h_true: HPy::from_val(PyVal::TRUE),
             h_false: HPy::from_val(PyVal::FALSE),
@@ -2304,6 +3535,27 @@ fn get_hpy_ctx() -> *mut HPyContext {
             ctx_err_set_string: hpy_err_set_string,
             ctx_err_occurred: hpy_err_occurred,
             ctx_err_clear: hpy_err_clear,
+            ctx_field_store: hpy_field_store,
+            ctx_field_load: hpy_field_load,
+            ctx_global_store: hpy_global_store,
+            ctx_global_load: hpy_global_load,
+            ctx_tracker_new: hpy_tracker_new,
+            ctx_tracker_add: hpy_tracker_add,
+            ctx_tracker_forget_all: hpy_tracker_forget_all,
+            ctx_tracker_close: hpy_tracker_close,
+            ctx_type_from_spec: hpy_type_from_spec,
+            ctx_new: hpy_new,
+            ctx_as_struct_object: hpy_as_struct_object,
+            ctx_getattr_s: hpy_getattr_s,
+            ctx_setattr_s: hpy_setattr_s,
+            ctx_hasattr_s: hpy_hasattr_s,
+            ctx_repr: hpy_repr,
+            ctx_str: hpy_str,
+            ctx_is_true: hpy_is_true,
+            ctx_richcompare_bool: hpy_richcompare_bool,
+            ctx_type: hpy_type,
+            ctx_typecheck: hpy_typecheck,
+            ctx_bool_from_bool: hpy_bool_from_bool,
         });
         Box::into_raw(b) as usize
     }) as *mut HPyContext
@@ -2420,6 +3672,10 @@ fn native_capi_import_hook(mod_name: &str) -> Option<PyVal> {
                         unsafe { std::mem::transmute(pinit) };
                     let m = with_capi_frame(|| unsafe { init_fn() });
                     if !m.is_null() {
+                        // Phase 36: PEP 489 multi-phase module initialization (`PyModuleDef_Init`)
+                        if let Some(mp_mod) = abi3_ext::try_exec_multiphase_marker(m) {
+                            return Some(mp_mod);
+                        }
                         return Some(unsafe { ptr_to_pyval_owned(m) });
                     }
                     return None;
@@ -2433,7 +3689,7 @@ fn native_capi_import_hook(mod_name: &str) -> Option<PyVal> {
     None
 }
 
-/// Registers the Phase 11 Clean-Room Native C-API (HPy + `abi3` + Core C-API) hooks.
+/// Registers the Phase 11/36 Clean-Room Native C-API (HPy 0.9 + `abi3` + Core C-API) hooks.
 pub fn init_native_capi() {
     register_native_capi_import_hook(native_capi_import_hook);
     register_native_buffer_hook(acquire_native_buffer);

@@ -73,7 +73,7 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "dataclasses" => Some(typing_inspect_mod::build_dataclasses_module()),
         "abc" => Some(typing_inspect_mod::build_abc_module()),
         "typing" => Some(typing_inspect_mod::build_typing_module()),
-        "datetime" | "_datetime" => Some(datetime_mod::build_datetime_module(name)),
+        "datetime" => Some(datetime_mod::build_datetime_module(name)),
         "zoneinfo" | "_zoneinfo" => Some(datetime_mod::build_zoneinfo_module(name)),
         "calendar" => Some(datetime_mod::build_calendar_module()),
         "gzip" => Some(archive_mod::build_gzip_module()),

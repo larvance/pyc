@@ -448,6 +448,8 @@ pub fn init_builtins() {
         let _ = reg_exc("SyntaxError", exc);
         let _ = reg_exc("RecursionError", exc);
         let _ = reg_exc("MemoryError", exc);
+        let _ = reg_exc("BufferError", exc);
+        let _ = reg_exc("SystemError", exc);
         let _ = reg_exc("EOFError", exc);
         let unicode_err = reg_exc("UnicodeError", exc);
         let _ = reg_exc("UnicodeDecodeError", unicode_err);
@@ -2525,6 +2527,9 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             let Some(&target) = args.first() else {
                 return crate::heap::raise_msg("TypeError", "ref() expected at least 1 argument");
             };
+            if let Some(wr) = crate::hooks::try_foreign_weakref(target, args.get(1).copied()) {
+                return wr;
+            }
             gc::make_weakref(target)
         }
         // Phase 6: Threading & queue

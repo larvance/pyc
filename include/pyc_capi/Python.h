@@ -69,11 +69,30 @@ typedef struct Py_buffer {
 
 typedef PyObject *(*PyCFunction)(PyObject *, PyObject *);
 typedef PyObject *(*PyCFunctionWithKeywords)(PyObject *, PyObject *, PyObject *);
+typedef PyObject *(*_PyCFunctionFast)(PyObject *, PyObject *const *, Py_ssize_t);
+typedef PyObject *(*_PyCFunctionFastWithKeywords)(PyObject *, PyObject *const *, Py_ssize_t, PyObject *);
+typedef PyObject *(*getter)(PyObject *, void *);
+typedef int (*setter)(PyObject *, PyObject *, void *);
+typedef PyObject *(*ternaryfunc)(PyObject *, PyObject *, PyObject *);
+typedef PyObject *(*richcmpfunc)(PyObject *, PyObject *, int);
+typedef Py_ssize_t (*hashfunc)(PyObject *);
+typedef void (*PyCapsule_Destructor)(PyObject *);
+typedef void PyThreadState;
 
 #define METH_VARARGS  0x0001
 #define METH_KEYWORDS 0x0002
 #define METH_NOARGS   0x0004
 #define METH_O        0x0008
+#define METH_FASTCALL 0x0080
+
+#define Py_LT 0
+#define Py_LE 1
+#define Py_EQ 2
+#define Py_NE 3
+#define Py_GT 4
+#define Py_GE 5
+
+#define PY_VECTORCALL_ARGUMENTS_OFFSET ((size_t)1 << (8 * sizeof(size_t) - 1))
 
 typedef struct PyMethodDef {
     const char *ml_name;
@@ -81,6 +100,109 @@ typedef struct PyMethodDef {
     int ml_flags;
     const char *ml_doc;
 } PyMethodDef;
+
+typedef struct PyGetSetDef {
+    const char *name;
+    getter get;
+    setter set;
+    const char *doc;
+    void *closure;
+} PyGetSetDef;
+
+#define T_SHORT     0
+#define T_INT       1
+#define T_LONG      2
+#define T_FLOAT     3
+#define T_DOUBLE    4
+#define T_STRING    5
+#define T_OBJECT    6
+#define T_CHAR      7
+#define T_BYTE      8
+#define T_UBYTE     9
+#define T_USHORT    10
+#define T_UINT      11
+#define T_ULONG     12
+#define T_BOOL      14
+#define T_OBJECT_EX 16
+#define T_LONGLONG  17
+#define T_ULONGLONG 18
+#define T_PYSSIZET  19
+#define READONLY    1
+
+typedef struct PyMemberDef {
+    const char *name;
+    int type;
+    Py_ssize_t offset;
+    int flags;
+    const char *doc;
+} PyMemberDef;
+
+typedef struct PyType_Slot {
+    int slot;
+    void *pfunc;
+} PyType_Slot;
+
+typedef struct PyType_Spec {
+    const char *name;
+    int basicsize;
+    int itemsize;
+    unsigned int flags;
+    PyType_Slot *slots;
+} PyType_Spec;
+
+#define Py_bf_getbuffer      1
+#define Py_bf_releasebuffer  2
+#define Py_mp_ass_subscript  3
+#define Py_mp_length         4
+#define Py_mp_subscript      5
+#define Py_nb_add            7
+#define Py_nb_floor_divide   12
+#define Py_nb_multiply       24
+#define Py_nb_negative       25
+#define Py_nb_positive       27
+#define Py_nb_remainder      29
+#define Py_nb_subtract       31
+#define Py_nb_true_divide    32
+#define Py_sq_item           44
+#define Py_sq_length         45
+#define Py_tp_call           50
+#define Py_tp_dealloc        52
+#define Py_tp_doc            56
+#define Py_tp_hash           59
+#define Py_tp_init           60
+#define Py_tp_iter           62
+#define Py_tp_iternext       63
+#define Py_tp_methods        64
+#define Py_tp_new            65
+#define Py_tp_repr           66
+#define Py_tp_richcompare    67
+#define Py_tp_str            70
+#define Py_tp_members        72
+#define Py_tp_getset         73
+
+#define Py_mod_create                 1
+#define Py_mod_exec                   2
+#define Py_mod_multiple_interpreters  3
+#define Py_mod_gil                    4
+#define Py_MOD_PER_INTERPRETER_GIL_SUPPORTED ((void *)2)
+#define Py_MOD_GIL_NOT_USED           ((void *)0)
+
+typedef struct PyModuleDef_Slot {
+    int slot;
+    void *value;
+} PyModuleDef_Slot;
+
+typedef struct PyStructSequence_Field {
+    const char *name;
+    const char *doc;
+} PyStructSequence_Field;
+
+typedef struct PyStructSequence_Desc {
+    const char *name;
+    const char *doc;
+    PyStructSequence_Field *fields;
+    int n_in_sequence;
+} PyStructSequence_Desc;
 
 typedef PyObject *(*unaryfunc)(PyObject *);
 typedef PyObject *(*binaryfunc)(PyObject *, PyObject *);
@@ -123,7 +245,9 @@ typedef struct {
     releasebufferproc bf_releasebuffer;
 } PyBufferProcs;
 
-#define Py_TPFLAGS_DEFAULT 0UL
+#define Py_TPFLAGS_DEFAULT  0UL
+#define Py_TPFLAGS_BASETYPE (1UL << 10)
+#define Py_TPFLAGS_HEAPTYPE (1UL << 9)
 
 typedef struct _typeobject {
     PyVarObject ob_base;
@@ -144,6 +268,14 @@ typedef struct _typeobject {
     allocfunc tp_alloc;
     newfunc tp_new;
     freefunc tp_free;
+    /* Phase 36 extended slots */
+    PyMemberDef *tp_members;
+    PyGetSetDef *tp_getset;
+    ternaryfunc tp_call;
+    unaryfunc tp_iter;
+    unaryfunc tp_iternext;
+    richcmpfunc tp_richcompare;
+    hashfunc tp_hash;
 } PyTypeObject;
 
 typedef struct PyModuleDef_Base {
@@ -161,12 +293,18 @@ typedef struct PyModuleDef {
     const char *m_doc;
     Py_ssize_t m_size;
     PyMethodDef *m_methods;
+    /* Phase 36 PEP 489 multi-phase init slots & GC callbacks */
+    PyModuleDef_Slot *m_slots;
+    void *m_traverse;
+    void *m_clear;
+    void *m_free;
 } PyModuleDef;
 
 /* Native ABI exports from `libpyc_runtime.so` (`crates/pyc-capi`) */
 extern PyObject *pyc_Py_None(void);
 extern PyObject *pyc_Py_True(void);
 extern PyObject *pyc_Py_False(void);
+extern PyObject *pyc_Py_NotImplemented(void);
 extern PyObject *pyc_PyExc_Exception(void);
 extern PyObject *pyc_PyExc_ValueError(void);
 extern PyObject *pyc_PyExc_TypeError(void);
@@ -174,16 +312,31 @@ extern PyObject *pyc_PyExc_RuntimeError(void);
 extern PyObject *pyc_PyExc_ZeroDivisionError(void);
 extern PyObject *pyc_PyExc_IndexError(void);
 extern PyObject *pyc_PyExc_KeyError(void);
+extern PyObject *pyc_PyExc_AttributeError(void);
+extern PyObject *pyc_PyExc_MemoryError(void);
+extern PyObject *pyc_PyExc_OverflowError(void);
+extern PyObject *pyc_PyExc_StopIteration(void);
+extern PyObject *pyc_PyExc_NotImplementedError(void);
+extern PyObject *pyc_PyExc_OSError(void);
+extern PyObject *pyc_PyExc_BufferError(void);
 
 extern void pyc_Py_IncRef(PyObject *o);
 extern void pyc_Py_DecRef(PyObject *o);
 
 extern PyObject *pyc_PyModule_Create2(PyModuleDef *def, int apiver);
+extern PyObject *pyc_PyModuleDef_Init(PyModuleDef *def);
+extern void *pyc_PyModule_GetState(PyObject *m);
+extern PyModuleDef *pyc_PyModule_GetDef(PyObject *m);
+extern const char *pyc_PyModule_GetName(PyObject *m);
 extern int pyc_PyModule_AddObject(PyObject *m, const char *name, PyObject *val);
+extern int pyc_PyModule_AddObjectRef(PyObject *m, const char *name, PyObject *val);
+extern int pyc_PyModule_AddType(PyObject *m, PyTypeObject *ty);
 extern int pyc_PyModule_AddIntConstant(PyObject *m, const char *name, long val);
 extern int pyc_PyModule_AddStringConstant(PyObject *m, const char *name, const char *val);
 
 extern int pyc_PyType_Ready(PyTypeObject *ty);
+extern PyObject *pyc_PyType_FromSpec(PyType_Spec *spec);
+extern PyObject *pyc_PyType_FromSpecWithBases(PyType_Spec *spec, PyObject *bases);
 extern PyObject *pyc_PyType_GenericAlloc(PyTypeObject *ty, Py_ssize_t nitems);
 extern void pyc_PyObject_Free(void *p);
 
@@ -201,9 +354,25 @@ extern PyObject *pyc_PyUnicode_FromString(const char *s);
 extern PyObject *pyc_PyUnicode_FromStringAndSize(const char *s, Py_ssize_t len);
 extern const char *pyc_PyUnicode_AsUTF8(PyObject *o);
 extern const char *pyc_PyUnicode_AsUTF8AndSize(PyObject *o, Py_ssize_t *size);
+extern Py_ssize_t pyc_PyUnicode_GetLength(PyObject *o);
+extern int pyc_PyUnicode_CompareWithASCIIString(PyObject *uni, const char *s);
+extern PyObject *pyc_PyUnicode_Concat(PyObject *left, PyObject *right);
+extern PyObject *pyc_PyUnicode_Join(PyObject *sep, PyObject *seq);
+extern PyObject *pyc_PyUnicode_AsUTF8String(PyObject *o);
 
+extern PyObject *pyc_PyBytes_FromString(const char *s);
 extern PyObject *pyc_PyBytes_FromStringAndSize(const char *s, Py_ssize_t len);
 extern int pyc_PyBytes_AsStringAndSize(PyObject *o, char **buf, Py_ssize_t *len);
+extern Py_ssize_t pyc_PyBytes_Size(PyObject *o);
+extern char *pyc_PyBytes_AsString(PyObject *o);
+
+extern PyObject *pyc_PyByteArray_FromStringAndSize(const char *s, Py_ssize_t len);
+extern Py_ssize_t pyc_PyByteArray_Size(PyObject *o);
+extern char *pyc_PyByteArray_AsString(PyObject *o);
+extern int pyc_PyByteArray_Resize(PyObject *o, Py_ssize_t new_len);
+
+extern PyObject *pyc_PyMemoryView_FromObject(PyObject *base);
+extern PyObject *pyc_PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags);
 
 extern PyObject *pyc_PyList_New(Py_ssize_t len);
 extern Py_ssize_t pyc_PyList_Size(PyObject *lst);
@@ -217,16 +386,87 @@ extern PyObject *pyc_PyTuple_GetItem(PyObject *tup, Py_ssize_t idx);
 extern int pyc_PyTuple_SetItem(PyObject *tup, Py_ssize_t idx, PyObject *item);
 
 extern PyObject *pyc_PyDict_New(void);
+extern int pyc_PyDict_SetItem(PyObject *d, PyObject *k, PyObject *v);
+extern PyObject *pyc_PyDict_GetItem(PyObject *d, PyObject *k);
 extern int pyc_PyDict_SetItemString(PyObject *d, const char *key, PyObject *val);
 extern PyObject *pyc_PyDict_GetItemString(PyObject *d, const char *key);
+extern int pyc_PyDict_DelItemString(PyObject *d, const char *key);
 extern Py_ssize_t pyc_PyDict_Size(PyObject *d);
 
+extern PyObject *pyc_PySet_New(PyObject *iterable);
+extern int pyc_PySet_Add(PyObject *s, PyObject *key);
+extern int pyc_PySet_Contains(PyObject *s, PyObject *key);
+extern Py_ssize_t pyc_PySet_Size(PyObject *s);
+
 extern PyObject *pyc_PyObject_Call(PyObject *callable, PyObject *args, PyObject *kw);
+extern PyObject *pyc_PyObject_Vectorcall(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+extern PyObject *pyc_PyObject_CallNoArgs(PyObject *callable);
+extern PyObject *pyc_PyObject_CallOneArg(PyObject *callable, PyObject *arg);
 extern PyObject *pyc_PyObject_GetAttrString(PyObject *o, const char *name);
 extern int pyc_PyObject_SetAttrString(PyObject *o, const char *name, PyObject *val);
+extern int pyc_PyObject_HasAttrString(PyObject *o, const char *name);
+extern PyObject *pyc_PyObject_GetItem(PyObject *o, PyObject *key);
+extern int pyc_PyObject_SetItem(PyObject *o, PyObject *key, PyObject *val);
+extern int pyc_PyObject_DelItem(PyObject *o, PyObject *key);
 extern PyObject *pyc_PyObject_Str(PyObject *o);
 extern PyObject *pyc_PyObject_Repr(PyObject *o);
 extern Py_ssize_t pyc_PyObject_Length(PyObject *o);
+extern int pyc_PyObject_IsTrue(PyObject *o);
+extern int pyc_PyObject_RichCompareBool(PyObject *a, PyObject *b, int opid);
+extern Py_ssize_t pyc_PyObject_Hash(PyObject *o);
+extern int pyc_PyObject_IsInstance(PyObject *inst, PyObject *cls);
+extern PyObject *pyc_PyObject_GetIter(PyObject *o);
+extern PyObject *pyc_PyIter_Next(PyObject *it);
+
+extern int pyc_PySequence_Check(PyObject *o);
+extern Py_ssize_t pyc_PySequence_Size(PyObject *o);
+extern PyObject *pyc_PySequence_GetItem(PyObject *o, Py_ssize_t i);
+extern PyObject *pyc_PySequence_List(PyObject *o);
+extern PyObject *pyc_PySequence_Tuple(PyObject *o);
+extern PyObject *pyc_PySequence_Fast(PyObject *o, const char *msg);
+extern int pyc_PySequence_Contains(PyObject *seq, PyObject *item);
+extern PyObject *pyc_PySequence_Concat(PyObject *a, PyObject *b);
+
+extern int pyc_PyMapping_Check(PyObject *o);
+extern Py_ssize_t pyc_PyMapping_Size(PyObject *o);
+extern PyObject *pyc_PyMapping_GetItemString(PyObject *o, const char *key);
+extern int pyc_PyMapping_SetItemString(PyObject *o, const char *key, PyObject *val);
+extern int pyc_PyMapping_HasKeyString(PyObject *o, const char *key);
+extern PyObject *pyc_PyMapping_Keys(PyObject *o);
+extern PyObject *pyc_PyMapping_Values(PyObject *o);
+extern PyObject *pyc_PyMapping_Items(PyObject *o);
+
+extern PyObject *pyc_PyNumber_Add(PyObject *a, PyObject *b);
+extern PyObject *pyc_PyNumber_Subtract(PyObject *a, PyObject *b);
+extern PyObject *pyc_PyNumber_Multiply(PyObject *a, PyObject *b);
+extern PyObject *pyc_PyNumber_TrueDivide(PyObject *a, PyObject *b);
+extern PyObject *pyc_PyNumber_FloorDivide(PyObject *a, PyObject *b);
+extern PyObject *pyc_PyNumber_Remainder(PyObject *a, PyObject *b);
+extern PyObject *pyc_PyNumber_Power(PyObject *a, PyObject *b, PyObject *c);
+extern PyObject *pyc_PyNumber_Negative(PyObject *a);
+extern PyObject *pyc_PyNumber_Positive(PyObject *a);
+extern PyObject *pyc_PyNumber_Absolute(PyObject *a);
+extern PyObject *pyc_PyNumber_Long(PyObject *a);
+extern PyObject *pyc_PyNumber_Float(PyObject *a);
+extern PyObject *pyc_PyNumber_Index(PyObject *a);
+
+extern PyObject *pyc_PyCapsule_New(void *pointer, const char *name, PyCapsule_Destructor destructor);
+extern void *pyc_PyCapsule_GetPointer(PyObject *capsule, const char *name);
+extern const char *pyc_PyCapsule_GetName(PyObject *capsule);
+extern void *pyc_PyCapsule_GetContext(PyObject *capsule);
+extern int pyc_PyCapsule_SetContext(PyObject *capsule, void *context);
+extern int pyc_PyCapsule_SetPointer(PyObject *capsule, void *pointer);
+extern int pyc_PyCapsule_IsValid(PyObject *capsule, const char *name);
+extern int pyc_PyCapsule_CheckExact(PyObject *o);
+
+extern PyObject *pyc_PyWeakref_NewRef(PyObject *ob, PyObject *callback);
+extern int pyc_PyWeakref_GetRef(PyObject *wr, PyObject **pobj);
+extern PyObject *pyc_PyWeakref_GetObject(PyObject *wr);
+
+extern PyTypeObject *pyc_PyStructSequence_NewType(PyStructSequence_Desc *desc);
+extern PyObject *pyc_PyStructSequence_New(PyTypeObject *ty);
+extern void pyc_PyStructSequence_SetItem(PyObject *seq, Py_ssize_t pos, PyObject *val);
+extern PyObject *pyc_PyStructSequence_GetItem(PyObject *seq, Py_ssize_t pos);
 
 extern int pyc_PyBuffer_FillInfo(Py_buffer *view, PyObject *exporter, void *buf,
                                  Py_ssize_t len, int readonly, int flags);
@@ -234,13 +474,26 @@ extern int pyc_PyObject_GetBuffer(PyObject *exporter, Py_buffer *view, int flags
 extern void pyc_PyBuffer_Release(Py_buffer *view);
 
 extern void pyc_PyErr_SetString(PyObject *exc_type, const char *msg);
+extern void pyc_PyErr_SetObject(PyObject *exc_type, PyObject *value);
+extern PyObject *pyc_PyErr_NoMemory(void);
 extern PyObject *pyc_PyErr_Occurred(void);
+extern int pyc_PyErr_ExceptionMatches(PyObject *exc_type);
+extern PyObject *pyc_PyErr_NewException(const char *name, PyObject *base, PyObject *dict);
 extern void pyc_PyErr_Clear(void);
+
+extern PyThreadState *pyc_PyEval_SaveThread(void);
+extern void pyc_PyEval_RestoreThread(PyThreadState *state);
+
+extern void *pyc_PyMem_Malloc(size_t n);
+extern void *pyc_PyMem_Calloc(size_t nelem, size_t elsize);
+extern void *pyc_PyMem_Realloc(void *p, size_t n);
+extern void pyc_PyMem_Free(void *p);
 
 /* Standard CPython macro mappings -> zero-collision `pyc_Py*` symbols */
 #define Py_None                  (pyc_Py_None())
 #define Py_True                  (pyc_Py_True())
 #define Py_False                 (pyc_Py_False())
+#define Py_NotImplemented        (pyc_Py_NotImplemented())
 #define PyExc_Exception          (pyc_PyExc_Exception())
 #define PyExc_ValueError         (pyc_PyExc_ValueError())
 #define PyExc_TypeError          (pyc_PyExc_TypeError())
@@ -248,23 +501,40 @@ extern void pyc_PyErr_Clear(void);
 #define PyExc_ZeroDivisionError  (pyc_PyExc_ZeroDivisionError())
 #define PyExc_IndexError         (pyc_PyExc_IndexError())
 #define PyExc_KeyError           (pyc_PyExc_KeyError())
+#define PyExc_AttributeError     (pyc_PyExc_AttributeError())
+#define PyExc_MemoryError        (pyc_PyExc_MemoryError())
+#define PyExc_OverflowError      (pyc_PyExc_OverflowError())
+#define PyExc_StopIteration      (pyc_PyExc_StopIteration())
+#define PyExc_NotImplementedError (pyc_PyExc_NotImplementedError())
+#define PyExc_OSError            (pyc_PyExc_OSError())
+#define PyExc_BufferError        (pyc_PyExc_BufferError())
 
 #define Py_INCREF(o)             pyc_Py_IncRef((PyObject *)(o))
 #define Py_DECREF(o)             pyc_Py_DecRef((PyObject *)(o))
 #define Py_XINCREF(o)            do { if ((o) != NULL) pyc_Py_IncRef((PyObject *)(o)); } while (0)
 #define Py_XDECREF(o)            do { if ((o) != NULL) pyc_Py_DecRef((PyObject *)(o)); } while (0)
+#define Py_NewRef(o)             (Py_INCREF(o), (PyObject *)(o))
 #define Py_RETURN_NONE           do { PyObject *_r = Py_None; Py_INCREF(_r); return _r; } while (0)
 #define Py_RETURN_TRUE           do { PyObject *_r = Py_True; Py_INCREF(_r); return _r; } while (0)
 #define Py_RETURN_FALSE          do { PyObject *_r = Py_False; Py_INCREF(_r); return _r; } while (0)
+#define Py_RETURN_NOTIMPLEMENTED do { PyObject *_r = Py_NotImplemented; Py_INCREF(_r); return _r; } while (0)
 
 #define PYTHON_API_VERSION 1013
 #define PyModule_Create2          pyc_PyModule_Create2
 #define PyModule_Create(def)      pyc_PyModule_Create2((def), PYTHON_API_VERSION)
+#define PyModuleDef_Init          pyc_PyModuleDef_Init
+#define PyModule_GetState         pyc_PyModule_GetState
+#define PyModule_GetDef           pyc_PyModule_GetDef
+#define PyModule_GetName          pyc_PyModule_GetName
 #define PyModule_AddObject        pyc_PyModule_AddObject
+#define PyModule_AddObjectRef     pyc_PyModule_AddObjectRef
+#define PyModule_AddType          pyc_PyModule_AddType
 #define PyModule_AddIntConstant   pyc_PyModule_AddIntConstant
 #define PyModule_AddStringConstant pyc_PyModule_AddStringConstant
 
 #define PyType_Ready              pyc_PyType_Ready
+#define PyType_FromSpec           pyc_PyType_FromSpec
+#define PyType_FromSpecWithBases  pyc_PyType_FromSpecWithBases
 #define PyType_GenericAlloc       pyc_PyType_GenericAlloc
 #define PyObject_Free             pyc_PyObject_Free
 
@@ -279,8 +549,22 @@ extern void pyc_PyErr_Clear(void);
 #define PyUnicode_FromStringAndSize pyc_PyUnicode_FromStringAndSize
 #define PyUnicode_AsUTF8          pyc_PyUnicode_AsUTF8
 #define PyUnicode_AsUTF8AndSize   pyc_PyUnicode_AsUTF8AndSize
+#define PyUnicode_GetLength       pyc_PyUnicode_GetLength
+#define PyUnicode_CompareWithASCIIString pyc_PyUnicode_CompareWithASCIIString
+#define PyUnicode_Concat          pyc_PyUnicode_Concat
+#define PyUnicode_Join            pyc_PyUnicode_Join
+#define PyUnicode_AsUTF8String    pyc_PyUnicode_AsUTF8String
+#define PyBytes_FromString        pyc_PyBytes_FromString
 #define PyBytes_FromStringAndSize pyc_PyBytes_FromStringAndSize
 #define PyBytes_AsStringAndSize   pyc_PyBytes_AsStringAndSize
+#define PyBytes_Size              pyc_PyBytes_Size
+#define PyBytes_AsString          pyc_PyBytes_AsString
+#define PyByteArray_FromStringAndSize pyc_PyByteArray_FromStringAndSize
+#define PyByteArray_Size          pyc_PyByteArray_Size
+#define PyByteArray_AsString      pyc_PyByteArray_AsString
+#define PyByteArray_Resize        pyc_PyByteArray_Resize
+#define PyMemoryView_FromObject   pyc_PyMemoryView_FromObject
+#define PyMemoryView_FromMemory   pyc_PyMemoryView_FromMemory
 #define PyList_New                pyc_PyList_New
 #define PyList_Size               pyc_PyList_Size
 #define PyList_GetItem            pyc_PyList_GetItem
@@ -291,21 +575,100 @@ extern void pyc_PyErr_Clear(void);
 #define PyTuple_GetItem           pyc_PyTuple_GetItem
 #define PyTuple_SetItem           pyc_PyTuple_SetItem
 #define PyDict_New                pyc_PyDict_New
+#define PyDict_SetItem            pyc_PyDict_SetItem
+#define PyDict_GetItem            pyc_PyDict_GetItem
 #define PyDict_SetItemString      pyc_PyDict_SetItemString
 #define PyDict_GetItemString      pyc_PyDict_GetItemString
+#define PyDict_DelItemString      pyc_PyDict_DelItemString
 #define PyDict_Size               pyc_PyDict_Size
+#define PySet_New                 pyc_PySet_New
+#define PySet_Add                 pyc_PySet_Add
+#define PySet_Contains            pyc_PySet_Contains
+#define PySet_Size                pyc_PySet_Size
 #define PyObject_Call             pyc_PyObject_Call
+#define PyObject_Vectorcall       pyc_PyObject_Vectorcall
+#define PyObject_CallNoArgs       pyc_PyObject_CallNoArgs
+#define PyObject_CallOneArg       pyc_PyObject_CallOneArg
 #define PyObject_GetAttrString    pyc_PyObject_GetAttrString
 #define PyObject_SetAttrString    pyc_PyObject_SetAttrString
+#define PyObject_HasAttrString    pyc_PyObject_HasAttrString
+#define PyObject_GetItem          pyc_PyObject_GetItem
+#define PyObject_SetItem          pyc_PyObject_SetItem
+#define PyObject_DelItem          pyc_PyObject_DelItem
 #define PyObject_Str              pyc_PyObject_Str
 #define PyObject_Repr             pyc_PyObject_Repr
 #define PyObject_Length           pyc_PyObject_Length
+#define PyObject_Size             pyc_PyObject_Length
+#define PyObject_IsTrue           pyc_PyObject_IsTrue
+#define PyObject_RichCompareBool  pyc_PyObject_RichCompareBool
+#define PyObject_Hash             pyc_PyObject_Hash
+#define PyObject_IsInstance       pyc_PyObject_IsInstance
+#define PyObject_GetIter          pyc_PyObject_GetIter
+#define PyIter_Next               pyc_PyIter_Next
+#define PySequence_Check          pyc_PySequence_Check
+#define PySequence_Size           pyc_PySequence_Size
+#define PySequence_Length         pyc_PySequence_Size
+#define PySequence_GetItem        pyc_PySequence_GetItem
+#define PySequence_List           pyc_PySequence_List
+#define PySequence_Tuple          pyc_PySequence_Tuple
+#define PySequence_Fast           pyc_PySequence_Fast
+#define PySequence_Contains       pyc_PySequence_Contains
+#define PySequence_Concat         pyc_PySequence_Concat
+#define PyMapping_Check           pyc_PyMapping_Check
+#define PyMapping_Size            pyc_PyMapping_Size
+#define PyMapping_Length          pyc_PyMapping_Size
+#define PyMapping_GetItemString   pyc_PyMapping_GetItemString
+#define PyMapping_SetItemString   pyc_PyMapping_SetItemString
+#define PyMapping_HasKeyString    pyc_PyMapping_HasKeyString
+#define PyMapping_Keys            pyc_PyMapping_Keys
+#define PyMapping_Values          pyc_PyMapping_Values
+#define PyMapping_Items           pyc_PyMapping_Items
+#define PyNumber_Add              pyc_PyNumber_Add
+#define PyNumber_Subtract         pyc_PyNumber_Subtract
+#define PyNumber_Multiply         pyc_PyNumber_Multiply
+#define PyNumber_TrueDivide       pyc_PyNumber_TrueDivide
+#define PyNumber_FloorDivide      pyc_PyNumber_FloorDivide
+#define PyNumber_Remainder        pyc_PyNumber_Remainder
+#define PyNumber_Power            pyc_PyNumber_Power
+#define PyNumber_Negative         pyc_PyNumber_Negative
+#define PyNumber_Positive         pyc_PyNumber_Positive
+#define PyNumber_Absolute         pyc_PyNumber_Absolute
+#define PyNumber_Long             pyc_PyNumber_Long
+#define PyNumber_Float            pyc_PyNumber_Float
+#define PyNumber_Index            pyc_PyNumber_Index
+#define PyCapsule_New             pyc_PyCapsule_New
+#define PyCapsule_GetPointer      pyc_PyCapsule_GetPointer
+#define PyCapsule_GetName         pyc_PyCapsule_GetName
+#define PyCapsule_GetContext      pyc_PyCapsule_GetContext
+#define PyCapsule_SetContext      pyc_PyCapsule_SetContext
+#define PyCapsule_SetPointer      pyc_PyCapsule_SetPointer
+#define PyCapsule_IsValid         pyc_PyCapsule_IsValid
+#define PyCapsule_CheckExact      pyc_PyCapsule_CheckExact
+#define PyWeakref_NewRef          pyc_PyWeakref_NewRef
+#define PyWeakref_GetRef          pyc_PyWeakref_GetRef
+#define PyWeakref_GetObject       pyc_PyWeakref_GetObject
+#define PyStructSequence_NewType  pyc_PyStructSequence_NewType
+#define PyStructSequence_New      pyc_PyStructSequence_New
+#define PyStructSequence_SetItem  pyc_PyStructSequence_SetItem
+#define PyStructSequence_GetItem  pyc_PyStructSequence_GetItem
 #define PyBuffer_FillInfo         pyc_PyBuffer_FillInfo
 #define PyObject_GetBuffer        pyc_PyObject_GetBuffer
 #define PyBuffer_Release          pyc_PyBuffer_Release
 #define PyErr_SetString           pyc_PyErr_SetString
+#define PyErr_SetObject           pyc_PyErr_SetObject
+#define PyErr_NoMemory            pyc_PyErr_NoMemory
 #define PyErr_Occurred            pyc_PyErr_Occurred
+#define PyErr_ExceptionMatches    pyc_PyErr_ExceptionMatches
+#define PyErr_NewException        pyc_PyErr_NewException
 #define PyErr_Clear               pyc_PyErr_Clear
+#define PyEval_SaveThread         pyc_PyEval_SaveThread
+#define PyEval_RestoreThread      pyc_PyEval_RestoreThread
+#define Py_BEGIN_ALLOW_THREADS    { PyThreadState *_save; _save = PyEval_SaveThread();
+#define Py_END_ALLOW_THREADS      PyEval_RestoreThread(_save); }
+#define PyMem_Malloc              pyc_PyMem_Malloc
+#define PyMem_Calloc              pyc_PyMem_Calloc
+#define PyMem_Realloc             pyc_PyMem_Realloc
+#define PyMem_Free                pyc_PyMem_Free
 
 /* Standard C variadic helpers implemented inline in C99/C++17 */
 static inline PyObject *PyTuple_Pack(Py_ssize_t n, ...) {
