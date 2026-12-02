@@ -6,6 +6,26 @@ use std::sync::OnceLock;
 
 use crate::{AotOptions, BuildReport, compile_main_object_with_backend, frontend_to_ir};
 
+fn search_runtime_in_exe_dirs(exe_dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for dir in exe_dirs {
+        let mut search_dirs: Vec<PathBuf> = vec![dir.clone()];
+        if let Some(parent) = dir.parent() {
+            search_dirs.push(parent.join("lib"));
+            search_dirs.push(parent.join("lib64"));
+            search_dirs.push(parent.to_path_buf());
+        }
+        for sdir in search_dirs {
+            for &lib_name in names {
+                let candidate = sdir.join(lib_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn search_runtime_lib(names: &[&str], env_var: &str) -> Result<PathBuf, String> {
     // 1. Explicit override via env var.
     if let Ok(explicit) = std::env::var(env_var) {
@@ -15,29 +35,33 @@ fn search_runtime_lib(names: &[&str], env_var: &str) -> Result<PathBuf, String> 
         }
     }
 
-    // 2. Sibling of current binary (`target/release/` or `target/debug/` or `target/*/deps/`).
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for &lib_name in names {
-            let direct = dir.join(lib_name);
-            if direct.is_file() {
-                return Ok(direct);
-            }
-            if let Some(parent) = dir.parent() {
-                let up = parent.join(lib_name);
-                if up.is_file() {
-                    return Ok(up);
-                }
-            }
+    // 2. Relative to the running binary and its canonicalized symlink target:
+    //    `<exe_dir>/`, `<exe_dir>/../lib/` (standard release tarball layout),
+    //    `<exe_dir>/../lib64/`, and `<exe_dir>/../` (Cargo `target/*/deps/`).
+    let mut exe_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(canon) = std::fs::canonicalize(&exe)
+            && let Some(dir) = canon.parent()
+        {
+            exe_dirs.push(dir.to_path_buf());
+        }
+        if let Some(dir) = exe.parent()
+            && !exe_dirs.iter().any(|existing| existing == dir)
+        {
+            exe_dirs.push(dir.to_path_buf());
         }
     }
+    if let Some(found) = search_runtime_in_exe_dirs(&exe_dirs, names) {
+        return Ok(found);
+    }
 
-    // 3. Workspace target directories relative to `CARGO_MANIFEST_DIR` or cwd.
+    // 3. Local workspace target directories relative to cwd (and `CARGO_MANIFEST_DIR` in debug
+    //    builds only so release binaries never embed the builder's filesystem path).
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
     }
+    #[cfg(debug_assertions)]
     if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -56,15 +80,20 @@ fn search_runtime_lib(names: &[&str], env_var: &str) -> Result<PathBuf, String> 
     }
 
     Err(format!(
-        "could not locate {} (build it with `cargo build -p pyc-runtime` or set {env_var})",
+        "could not locate {} (expected in ../lib/ next to `pyc`, build with `cargo build -p pyc-runtime`, or set {env_var})",
         names.join(" or ")
     ))
 }
 
-/// Locates the host shared runtime library (`libpyc_runtime.so` / `libpyc_runtime.dylib` / `pyc_runtime.dll`)
-/// or static archive (`libpyc_runtime.a` / `pyc_runtime.lib`).
+/// Locates the host runtime library for standard AOT builds (`libpyc_runtime.so`/`.dylib` on
+/// POSIX with static fallback; `pyc_runtime.lib` or `pyc_runtime.dll.lib` on Windows MSVC).
 pub fn find_runtime_staticlib() -> Result<PathBuf, String> {
     let host = pyc_sys::TargetSpec::host();
+    if host.os == pyc_sys::TargetOs::Windows {
+        let archive = host.runtime_lib_filename(true);
+        let names = [archive.as_str(), "pyc_runtime.dll.lib"];
+        return search_runtime_lib(&names, "PYC_RT_LIB");
+    }
     let shared = host.runtime_lib_filename(false);
     let archive = host.runtime_lib_filename(true);
     let names = [shared.as_str(), archive.as_str()];
@@ -133,6 +162,59 @@ pub fn link_objects(
     link_objects_with_options(object_paths, runtime_lib, output_exe, false)
 }
 
+fn invoke_windows_link(
+    host: pyc_sys::TargetSpec,
+    object_paths: &[&Path],
+    runtime_lib: &Path,
+    output_exe: &Path,
+    export_dynamic: bool,
+    reproducible: bool,
+) -> Result<(), String> {
+    let mut plan = crate::windows::build_windows_link_plan(
+        host,
+        object_paths,
+        runtime_lib,
+        output_exe,
+        export_dynamic,
+        false,
+        None,
+        None,
+    )?;
+    if reproducible {
+        plan.link_args.push("/BREPRO".to_owned());
+    }
+    let out = match Command::new(plan.linker_program)
+        .args(&plan.link_args)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("lld-link")
+            .args(&plan.link_args)
+            .output()
+            .map_err(|e2| {
+                format!(
+                    "failed to invoke Windows linker `{}` ({e}) or fallback `lld-link` ({e2})",
+                    plan.linker_program
+                )
+            })?,
+        Err(e) => {
+            return Err(format!(
+                "failed to invoke Windows linker `{}`: {e}",
+                plan.linker_program
+            ));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "Windows linker failed (status {}):\n{stdout}{stderr}",
+            out.status
+        ));
+    }
+    Ok(())
+}
+
 fn invoke_cc_link(
     object_paths: &[&Path],
     runtime_lib: &Path,
@@ -181,6 +263,15 @@ fn invoke_cc_link(
         .map_err(|e| format!("failed to invoke system linker `cc`: {e}"))
 }
 
+fn ad_hoc_codesign_macos_arm64(host: pyc_sys::TargetSpec, output_exe: &Path) {
+    if host.os == pyc_sys::TargetOs::MacOs && host.arch == pyc_sys::TargetArch::AArch64 {
+        let _ = Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(output_exe)
+            .output();
+    }
+}
+
 /// Links compiled object files with optional symbol export (`export_dynamic`) and optional
 /// deterministic linking (`reproducible`: strips linker build-id variance).
 pub fn link_objects_ex(
@@ -190,6 +281,17 @@ pub fn link_objects_ex(
     export_dynamic: bool,
     reproducible: bool,
 ) -> Result<(), String> {
+    let host = pyc_sys::TargetSpec::host();
+    if host.os == pyc_sys::TargetOs::Windows {
+        return invoke_windows_link(
+            host,
+            object_paths,
+            runtime_lib,
+            output_exe,
+            export_dynamic,
+            reproducible,
+        );
+    }
     if let Some(fast_ld) = detect_fast_linker() {
         let out = invoke_cc_link(
             object_paths,
@@ -200,6 +302,7 @@ pub fn link_objects_ex(
             Some(fast_ld),
         )?;
         if out.status.success() {
+            ad_hoc_codesign_macos_arm64(host, output_exe);
             return Ok(());
         }
         // Gracefully fall back to system default linker if `-fuse-ld=<fast_ld>` is unsupported by `cc`.
@@ -216,6 +319,7 @@ pub fn link_objects_ex(
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("linker failed (status {}):\n{stderr}", out.status));
     }
+    ad_hoc_codesign_macos_arm64(host, output_exe);
     Ok(())
 }
 
@@ -278,4 +382,43 @@ pub fn build_executable_from_bytes(
         clif_ir: compiled.clif_ir,
         exe_path: output_exe.to_path_buf(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_runtime_in_exe_dirs_supports_release_tarball_layout() {
+        let root = std::env::temp_dir().join(format!("pyc_rt_search_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let lib_dir = root.join("lib");
+        if let Err(e) = std::fs::create_dir_all(&bin_dir) {
+            panic!("failed to create bin dir: {e}");
+        }
+        if let Err(e) = std::fs::create_dir_all(&lib_dir) {
+            panic!("failed to create lib dir: {e}");
+        }
+        let shared = lib_dir.join("libpyc_runtime.so");
+        let archive = lib_dir.join("libpyc_runtime.a");
+        if let Err(e) = std::fs::write(&shared, b"stub-so") {
+            panic!("failed to write stub so: {e}");
+        }
+        if let Err(e) = std::fs::write(&archive, b"stub-a") {
+            panic!("failed to write stub a: {e}");
+        }
+
+        let got_shared = search_runtime_in_exe_dirs(
+            std::slice::from_ref(&bin_dir),
+            &["libpyc_runtime.so", "libpyc_runtime.a"],
+        );
+        assert_eq!(got_shared.as_deref(), Some(shared.as_path()));
+
+        let got_archive =
+            search_runtime_in_exe_dirs(std::slice::from_ref(&bin_dir), &["libpyc_runtime.a"]);
+        assert_eq!(got_archive.as_deref(), Some(archive.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
