@@ -414,6 +414,10 @@ fn is_native_runtime_module(name: &str) -> bool {
             | "pickle"
             | "_pickle"
             | "logging"
+            | "concurrent"
+            | "multiprocessing"
+            | "abc"
+            | "typing"
     )
 }
 

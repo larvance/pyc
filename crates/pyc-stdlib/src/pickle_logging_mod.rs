@@ -1401,6 +1401,16 @@ fn decode_raw_unicode_escape(s: &str) -> String {
     out
 }
 
+pub(crate) fn pickle_dumps_bytes(obj: PyVal) -> Result<Vec<u8>, String> {
+    let mut p = Pickler::new(DEFAULT_PROTOCOL, None);
+    p.dump(obj)
+}
+
+pub(crate) fn pickle_loads_bytes(data: &[u8]) -> Result<PyVal, String> {
+    let mut u = Unpickler::new(data, Vec::new());
+    u.load()
+}
+
 pub(crate) fn build_pickle_module(name: &str) -> PyVal {
     let pickle_err = ensure_exc_subclass("PickleError", "Exception");
     let pickling_err = ensure_exc_subclass("PicklingError", "PickleError");

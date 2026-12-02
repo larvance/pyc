@@ -11,6 +11,7 @@ mod datetime_mod;
 mod introspect_mod;
 mod io_mod;
 mod iter_func_mod;
+mod mp_futures_mod;
 mod os_mod;
 mod pickle_logging_mod;
 mod re_mod;
@@ -18,6 +19,8 @@ mod selectors_mod;
 mod sqlite_ffi;
 mod ssl_mod;
 mod sys_net_mod;
+mod typing_inspect_mod;
+mod unittest_mod;
 mod zlib_ffi;
 
 use std::sync::Arc;
@@ -60,8 +63,10 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "string" => Some(data_mod::build_string_module()),
         "copy" => Some(data_mod::build_copy_module()),
         "fractions" => Some(data_mod::build_fractions_module()),
-        "enum" => Some(data_mod::build_enum_module()),
-        "dataclasses" => Some(data_mod::build_dataclasses_module()),
+        "enum" => Some(typing_inspect_mod::build_enum_module()),
+        "dataclasses" => Some(typing_inspect_mod::build_dataclasses_module()),
+        "abc" => Some(typing_inspect_mod::build_abc_module()),
+        "typing" => Some(typing_inspect_mod::build_typing_module()),
         "datetime" | "_datetime" => Some(datetime_mod::build_datetime_module(name)),
         "zoneinfo" | "_zoneinfo" => Some(datetime_mod::build_zoneinfo_module(name)),
         "calendar" => Some(datetime_mod::build_calendar_module()),
@@ -83,11 +88,16 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "ssl" | "_ssl" => Some(ssl_mod::build_ssl_module(name)),
         "asyncio" => Some(asyncio_mod::build_asyncio_module()),
         "asyncio.subprocess" => Some(asyncio_mod::build_asyncio_subprocess_module()),
+        "concurrent" => Some(mp_futures_mod::build_concurrent_pkg_module()),
+        "concurrent.futures" => Some(mp_futures_mod::build_concurrent_futures_module()),
+        "multiprocessing" => Some(mp_futures_mod::build_multiprocessing_module()),
+        "multiprocessing.shared_memory" => Some(mp_futures_mod::build_shared_memory_module()),
         "subprocess" => Some(sys_net_mod::build_subprocess_module()),
         "errno" => Some(sys_net_mod::build_errno_module()),
         "platform" => Some(sys_net_mod::build_platform_module()),
         "argparse" => Some(sys_net_mod::build_argparse_module()),
-        "unittest" => Some(sys_net_mod::build_unittest_module()),
+        "unittest" => Some(unittest_mod::build_unittest_module()),
+        "unittest.mock" => Some(unittest_mod::build_unittest_mock_module()),
         "zlib" => Some(zlib_ffi::build_zlib_module()),
         "ctypes" | "_ctypes" => Some(ctypes_ffi::build_ctypes_module(name)),
         _ => None,
@@ -156,6 +166,37 @@ pub(crate) fn extract_payload<T: Send + Sync + 'static>(v: PyVal) -> Option<Arc<
         }))
         .flatten()
     })
+}
+
+/// RAII reference-counted holder for borrowed `PyVal` values captured across calls.
+pub(crate) struct KeepVal(pub(crate) PyVal);
+
+impl KeepVal {
+    #[inline]
+    pub(crate) fn new(v: PyVal) -> Self {
+        pyc_rt::heap::inc_ref(v);
+        Self(v)
+    }
+
+    #[inline]
+    pub(crate) fn val(&self) -> PyVal {
+        self.0
+    }
+}
+
+impl Clone for KeepVal {
+    #[inline]
+    fn clone(&self) -> Self {
+        pyc_rt::heap::inc_ref(self.0);
+        Self(self.0)
+    }
+}
+
+impl Drop for KeepVal {
+    #[inline]
+    fn drop(&mut self) {
+        pyc_rt::heap::dec_ref(self.0);
+    }
 }
 
 pub(crate) fn py_str_val(s: impl Into<String>) -> PyVal {

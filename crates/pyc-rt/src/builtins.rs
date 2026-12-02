@@ -1763,26 +1763,130 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
             if args.len() < 2 {
                 return crate::heap::raise_msg("TypeError", "isinstance expected 2 args");
             }
-            let obj_ty = with_rt(|rt| rt.type_of(args[0]));
+            let inst = args[0];
             let target = args[1];
-            let res = (|| {
-                if let Some(tid) = target.as_obj()
-                    && let Some(PyObject::Tuple(elts)) = &crate::arena::snap(tid)
-                {
-                    return elts
-                        .iter()
-                        .any(|&t| crate::heap::is_subclass_arena(obj_ty, t));
+            fn check_inst(inst: PyVal, target: PyVal, depth: u8) -> Result<bool, ()> {
+                if depth > 16 {
+                    return Ok(false);
                 }
-                crate::heap::is_subclass_arena(obj_ty, target)
-            })();
-            PyVal::from_bool(res)
+                if let Some(tid) = target.as_obj() {
+                    enum TargetKind {
+                        Tuple(Vec<PyVal>),
+                        NativeCheck(PyVal),
+                        MetaCheck(PyVal),
+                        Normal,
+                    }
+                    let kind = crate::arena::with_obj(tid, |o| match o {
+                        PyObject::Tuple(elts) => TargetKind::Tuple(elts.clone()),
+                        PyObject::NativeObj { attrs, .. } => attrs
+                            .iter()
+                            .find(|(k, _)| k == "__instancecheck__")
+                            .map_or(TargetKind::Normal, |(_, m)| TargetKind::NativeCheck(*m)),
+                        PyObject::Class(c) => TargetKind::MetaCheck(c.metaclass),
+                        _ => TargetKind::Normal,
+                    })
+                    .unwrap_or(TargetKind::Normal);
+                    match kind {
+                        TargetKind::Tuple(elts) => {
+                            for t in elts {
+                                if check_inst(inst, t, depth + 1)? {
+                                    return Ok(true);
+                                }
+                            }
+                            return Ok(false);
+                        }
+                        TargetKind::NativeCheck(m) => {
+                            let r = ops::call_value(m, &[inst], &[]);
+                            if ops::has_exc() {
+                                return Err(());
+                            }
+                            return Ok(ops::py_truthy(r));
+                        }
+                        TargetKind::MetaCheck(meta) => {
+                            if let Some(m) =
+                                crate::heap::class_lookup_arena(meta, "__instancecheck__")
+                            {
+                                let r = ops::call_value(m, &[target, inst], &[]);
+                                if ops::has_exc() {
+                                    return Err(());
+                                }
+                                return Ok(ops::py_truthy(r));
+                            }
+                        }
+                        TargetKind::Normal => {}
+                    }
+                }
+                let obj_ty = with_rt(|rt| rt.type_of(inst));
+                Ok(crate::heap::is_subclass_arena(obj_ty, target))
+            }
+            match check_inst(inst, target, 0) {
+                Ok(b) => PyVal::from_bool(b),
+                Err(()) => PyVal::NONE,
+            }
         }
         BuiltinId::IsSubclass => {
             if args.len() < 2 {
                 return crate::heap::raise_msg("TypeError", "issubclass expected 2 args");
             }
-            let res = crate::heap::is_subclass_arena(args[0], args[1]);
-            PyVal::from_bool(res)
+            let sub = args[0];
+            let target = args[1];
+            fn check_sub(sub: PyVal, target: PyVal, depth: u8) -> Result<bool, ()> {
+                if depth > 16 {
+                    return Ok(false);
+                }
+                if let Some(tid) = target.as_obj() {
+                    enum TargetKind {
+                        Tuple(Vec<PyVal>),
+                        NativeCheck(PyVal),
+                        MetaCheck(PyVal),
+                        Normal,
+                    }
+                    let kind = crate::arena::with_obj(tid, |o| match o {
+                        PyObject::Tuple(elts) => TargetKind::Tuple(elts.clone()),
+                        PyObject::NativeObj { attrs, .. } => attrs
+                            .iter()
+                            .find(|(k, _)| k == "__subclasscheck__")
+                            .map_or(TargetKind::Normal, |(_, m)| TargetKind::NativeCheck(*m)),
+                        PyObject::Class(c) => TargetKind::MetaCheck(c.metaclass),
+                        _ => TargetKind::Normal,
+                    })
+                    .unwrap_or(TargetKind::Normal);
+                    match kind {
+                        TargetKind::Tuple(elts) => {
+                            for t in elts {
+                                if check_sub(sub, t, depth + 1)? {
+                                    return Ok(true);
+                                }
+                            }
+                            return Ok(false);
+                        }
+                        TargetKind::NativeCheck(m) => {
+                            let r = ops::call_value(m, &[sub], &[]);
+                            if ops::has_exc() {
+                                return Err(());
+                            }
+                            return Ok(ops::py_truthy(r));
+                        }
+                        TargetKind::MetaCheck(meta) => {
+                            if let Some(m) =
+                                crate::heap::class_lookup_arena(meta, "__subclasscheck__")
+                            {
+                                let r = ops::call_value(m, &[target, sub], &[]);
+                                if ops::has_exc() {
+                                    return Err(());
+                                }
+                                return Ok(ops::py_truthy(r));
+                            }
+                        }
+                        TargetKind::Normal => {}
+                    }
+                }
+                Ok(crate::heap::is_subclass_arena(sub, target))
+            }
+            match check_sub(sub, target, 0) {
+                Ok(b) => PyVal::from_bool(b),
+                Err(()) => PyVal::NONE,
+            }
         }
         BuiltinId::Enumerate => {
             let Some(&src) = args.first() else {
