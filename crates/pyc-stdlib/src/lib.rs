@@ -1,6 +1,7 @@
 //! Phase 9 Core Standard Library (`pyc-stdlib`): pure-safe Rust implementations of essential
 //! Python standard library modules plus isolated FFI shims for `zlib` (`libz`) and `ctypes` (`libffi`).
 
+mod asyncio_mod;
 mod codecs_mod;
 mod collections_mod;
 mod ctypes_ffi;
@@ -10,6 +11,8 @@ mod io_mod;
 mod iter_func_mod;
 mod os_mod;
 mod re_mod;
+mod selectors_mod;
+mod ssl_mod;
 mod sys_net_mod;
 mod zlib_ffi;
 
@@ -57,6 +60,11 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "dataclasses" => Some(data_mod::build_dataclasses_module()),
         "re" | "_sre" => Some(re_mod::build_re_module(name)),
         "socket" | "_socket" => Some(sys_net_mod::build_socket_module(name)),
+        "select" => Some(selectors_mod::build_select_module()),
+        "selectors" => Some(selectors_mod::build_selectors_module()),
+        "ssl" | "_ssl" => Some(ssl_mod::build_ssl_module(name)),
+        "asyncio" => Some(asyncio_mod::build_asyncio_module()),
+        "asyncio.subprocess" => Some(asyncio_mod::build_asyncio_subprocess_module()),
         "subprocess" => Some(sys_net_mod::build_subprocess_module()),
         "errno" => Some(sys_net_mod::build_errno_module()),
         "platform" => Some(sys_net_mod::build_platform_module()),
@@ -158,6 +166,72 @@ pub(crate) fn py_dict_val(pairs: Vec<(PyVal, PyVal)>) -> PyVal {
 
 pub(crate) fn raise_exc(kind: &str, msg: impl Into<String>) -> PyVal {
     pyc_rt::heap::raise_msg(kind, msg)
+}
+
+/// Ensures a stdlib exception class `name` inheriting from `base_name` exists in `rt.exc_classes`
+/// (without polluting `builtins`) and returns its class `PyVal`.
+pub(crate) fn ensure_exc_subclass(name: &str, base_name: &str) -> PyVal {
+    with_rt_mut(|rt| {
+        if let Some(&existing) = rt.exc_classes.get(name) {
+            return existing;
+        }
+        let base = rt
+            .exc_classes
+            .get(base_name)
+            .copied()
+            .or_else(|| rt.exc_classes.get("Exception").copied())
+            .unwrap_or(PyVal::NONE);
+        let type_cls = rt.builtins.get("type").copied().unwrap_or(PyVal::NONE);
+        let base_mro = rt.class_mro(base);
+        let cls = rt.alloc(PyObject::Class(pyc_rt::heap::PyClass {
+            name: name.to_owned(),
+            qualname: name.to_owned(),
+            doc: None,
+            bases: vec![base],
+            mro: Vec::new(),
+            metaclass: type_cls,
+            slots: None,
+            has_dict: true,
+            attrs: pyc_rt::OrderedAttrMap::new(),
+            builtin_type: Some(pyc_rt::heap::BuiltinType::Exception),
+            is_exception: true,
+        }));
+        let mut mro = vec![cls];
+        mro.extend(base_mro);
+        if let Some(cid) = cls.as_obj() {
+            let _ = pyc_rt::arena::with_obj_mut(cid, |o| {
+                if let PyObject::Class(c) = o {
+                    c.mro = mro;
+                }
+            });
+        }
+        rt.exc_classes.insert(name.to_owned(), cls);
+        cls
+    })
+}
+
+/// Instantiates an exception object of registered class `kind` without setting thread `pending_exc`.
+pub(crate) fn make_exc_instance(kind: &str, msg: impl Into<String>) -> PyVal {
+    let msg_s = msg.into();
+    with_rt_mut(|rt| {
+        let cls = rt
+            .exc_classes
+            .get(kind)
+            .copied()
+            .or_else(|| rt.exc_classes.get("Exception").copied())
+            .unwrap_or(PyVal::NONE);
+        let args = if msg_s.is_empty() {
+            Vec::new()
+        } else {
+            vec![rt.make_str(&msg_s)]
+        };
+        rt.alloc(PyObject::Exception(pyc_rt::heap::PyException::new(
+            cls,
+            kind.to_owned(),
+            args,
+            None,
+        )))
+    })
 }
 
 pub(crate) fn as_str_exact(v: PyVal) -> Option<String> {

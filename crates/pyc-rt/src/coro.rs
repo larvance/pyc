@@ -411,6 +411,7 @@ pub fn get_awaitable(val: PyVal) -> PyVal {
     enum AwaitKind {
         Direct,
         CustomAwait(PyVal),
+        CustomNativeAwait(PyVal),
         NotAwaitable,
     }
     let kind = (|| {
@@ -429,6 +430,12 @@ pub fn get_awaitable(val: PyVal) -> PyVal {
                     None => AwaitKind::NotAwaitable,
                 }
             }
+            Some(PyObject::NativeObj { attrs, .. }) => {
+                match attrs.iter().find(|(k, _)| k == "__await__") {
+                    Some((_, m)) => AwaitKind::CustomNativeAwait(*m),
+                    None => AwaitKind::NotAwaitable,
+                }
+            }
             _ => AwaitKind::NotAwaitable,
         }
     })();
@@ -437,6 +444,13 @@ pub fn get_awaitable(val: PyVal) -> PyVal {
         AwaitKind::Direct => val,
         AwaitKind::CustomAwait(m) => {
             let res = ops::call_value(m, &[val], &[]);
+            if ops::has_exc() {
+                return PyVal::NONE;
+            }
+            ops::py_get_iter(res)
+        }
+        AwaitKind::CustomNativeAwait(m) => {
+            let res = ops::call_value(m, &[], &[]);
             if ops::has_exc() {
                 return PyVal::NONE;
             }
@@ -479,6 +493,29 @@ pub fn subiter_send(sub: PyVal, sent: PyVal) -> PyVal {
                 }
                 GenStep::Raised => PyVal::NONE,
             };
+            dec_ref(exc);
+            return res;
+        }
+
+        // Check if `sub` (or its wrapped `PyIter::Custom` target) exposes a native `.throw(exc)` hook.
+        let custom_throw: Option<PyVal> = sub.as_obj().and_then(|id| {
+            let target = crate::arena::with_obj(id, |o| match o {
+                PyObject::Iterator(crate::heap::PyIter::Custom(inner)) => Some(*inner),
+                PyObject::NativeObj { .. } => Some(sub),
+                _ => None,
+            })
+            .flatten()?;
+            let tid = target.as_obj()?;
+            crate::arena::with_obj(tid, |o| match o {
+                PyObject::NativeObj { attrs, .. } => {
+                    attrs.iter().find(|(k, _)| k == "throw").map(|(_, m)| *m)
+                }
+                _ => None,
+            })
+            .flatten()
+        });
+        if let Some(throw_m) = custom_throw {
+            let res = ops::call_value(throw_m, &[exc], &[]);
             dec_ref(exc);
             return res;
         }
@@ -815,8 +852,8 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
             }
             GenStep::Raised => {
                 let exc = ops::get_exc();
-                ops::clear_exc();
                 crate::arena::inc_ref_val(exc);
+                ops::clear_exc();
                 let _ = crate::arena::with_obj_mut(tid, |o| {
                     if let PyObject::AsyncTask(t) = o {
                         t.context = updated_ctx;
@@ -830,11 +867,21 @@ pub fn asyncio_run(args: &[PyVal]) -> PyVal {
 }
 
 fn step_task_coro(coro: PyVal) -> GenStep {
+    step_coro_with_exc(coro, None)
+}
+
+/// Steps any Python coroutine, generator, or custom awaitable iterator, optionally injecting `exc`
+/// (e.g. `CancelledError` from `Task.cancel()`). Used by `pyc-stdlib`'s event-driven `asyncio`.
+pub fn step_coro_with_exc(coro: PyVal, exc: Option<PyVal>) -> GenStep {
     let is_gen = coro.as_obj().is_some_and(|id| {
         crate::arena::with_obj(id, |o| matches!(o, PyObject::Generator(_))).unwrap_or(false)
     });
     if is_gen {
-        return gen_step_raw(coro, PyVal::NONE, None);
+        return gen_step_raw(coro, PyVal::NONE, exc);
+    }
+    if let Some(e) = exc {
+        inc_ref(e);
+        set_thread_exc(Some(e));
     }
     let v = subiter_send(coro, PyVal::NONE);
     if ops::has_exc() {

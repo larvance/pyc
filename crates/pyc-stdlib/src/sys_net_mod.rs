@@ -1,7 +1,11 @@
 //! `socket`, `subprocess`, `errno`, `platform`, `argparse`, and `unittest`.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,26 +16,91 @@ use pyc_rt::ops;
 use pyc_rt::val::PyVal;
 
 use crate::{
-    as_bytes_exact, as_f64, as_i64, collect_seq, kw_get, make_fn, make_module, make_native_obj,
-    py_bytes_val, py_int_val, py_io_err, py_str_val, py_tuple_val, raise_exc,
+    as_bytes_exact, as_f64, as_i64, collect_seq, extract_payload, kw_get, make_fn, make_module,
+    make_native_obj, make_native_obj_with, py_bytes_val, py_int_val, py_io_err, py_str_val,
+    py_tuple_val, raise_exc,
 };
 
 // =========================================================================
-// socket (TCP & UDP real OS sockets)
+// socket (TCP, UDP & Unix socketpair real OS sockets)
 // =========================================================================
 
+const AF_UNIX: i64 = 1;
 const AF_INET: i64 = 2;
+const AF_INET6: i64 = 10;
 const SOCK_STREAM: i64 = 1;
 const SOCK_DGRAM: i64 = 2;
 const SOL_SOCKET: i64 = 1;
 const SO_REUSEADDR: i64 = 2;
+const SO_KEEPALIVE: i64 = 9;
+const SO_REUSEPORT: i64 = 15;
+const IPPROTO_TCP: i64 = 6;
+const TCP_NODELAY: i64 = 1;
+const SHUT_RD: i64 = 0;
+const SHUT_WR: i64 = 1;
+const SHUT_RDWR: i64 = 2;
 
-enum SockInner {
-    Unbound { sock_type: i64 },
+pub(crate) enum SockInner {
+    Unbound {
+        sock_type: i64,
+        nonblocking: bool,
+        timeout: Option<Duration>,
+    },
     TcpListener(TcpListener),
     TcpStream(TcpStream),
     Udp(UdpSocket),
+    #[cfg(unix)]
+    UnixStream(UnixStream),
     Closed,
+}
+
+impl SockInner {
+    #[cfg(unix)]
+    pub(crate) fn raw_fd(&self) -> Option<i32> {
+        match self {
+            Self::TcpListener(l) => Some(l.as_raw_fd()),
+            Self::TcpStream(s) => Some(s.as_raw_fd()),
+            Self::Udp(u) => Some(u.as_raw_fd()),
+            Self::UnixStream(u) => Some(u.as_raw_fd()),
+            Self::Unbound { .. } | Self::Closed => None,
+        }
+    }
+
+    pub(crate) fn set_nonblocking(&mut self, nb: bool) -> std::io::Result<()> {
+        match self {
+            Self::Unbound { nonblocking, .. } => {
+                *nonblocking = nb;
+                Ok(())
+            }
+            Self::TcpListener(l) => l.set_nonblocking(nb),
+            Self::TcpStream(s) => s.set_nonblocking(nb),
+            Self::Udp(u) => u.set_nonblocking(nb),
+            #[cfg(unix)]
+            Self::UnixStream(u) => u.set_nonblocking(nb),
+            Self::Closed => Err(std::io::Error::other("socket is closed")),
+        }
+    }
+}
+
+pub(crate) struct SocketHandle(pub(crate) Arc<Mutex<SockInner>>);
+
+pub(crate) fn extract_socket_handle(v: PyVal) -> Option<Arc<Mutex<SockInner>>> {
+    extract_payload::<SocketHandle>(v).map(|h| Arc::clone(&h.0))
+}
+
+pub(crate) fn wrap_tcp_stream(s: TcpStream) -> PyVal {
+    wrap_socket(SockInner::TcpStream(s))
+}
+
+pub(crate) fn wrap_tcp_listener(l: TcpListener) -> PyVal {
+    wrap_socket(SockInner::TcpListener(l))
+}
+
+pub(crate) fn sock_io_err(e: &std::io::Error) -> PyVal {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return raise_exc("BlockingIOError", e.to_string());
+    }
+    py_io_err(e)
 }
 
 fn parse_sockaddr(v: PyVal) -> Result<(String, u16), String> {
@@ -49,6 +118,8 @@ fn parse_sockaddr(v: PyVal) -> Result<(String, u16), String> {
 
 fn wrap_socket(inner: SockInner) -> PyVal {
     let st = Arc::new(Mutex::new(inner));
+    let blocking_flag = Arc::new(Mutex::new(true));
+    let timeout_val = Arc::new(Mutex::new(None::<f64>));
     let self_ref: Arc<Mutex<Option<PyVal>>> = Arc::new(Mutex::new(None));
 
     let s = Arc::clone(&st);
@@ -63,19 +134,31 @@ fn wrap_socket(inner: SockInner) -> PyVal {
         let Ok(mut g) = s.lock() else {
             return raise_exc("RuntimeError", "socket lock poisoned");
         };
-        let stype = match *g {
-            SockInner::Unbound { sock_type } => sock_type,
+        let (stype, nb, tmo) = match *g {
+            SockInner::Unbound {
+                sock_type,
+                nonblocking,
+                timeout,
+            } => (sock_type, nonblocking, timeout),
             _ => return raise_exc("OSError", "socket already bound"),
         };
         if stype == SOCK_DGRAM {
             match UdpSocket::bind((host.as_str(), port)) {
-                Ok(u) => *g = SockInner::Udp(u),
-                Err(e) => return py_io_err(&e),
+                Ok(u) => {
+                    let _ = u.set_nonblocking(nb);
+                    let _ = u.set_read_timeout(tmo);
+                    let _ = u.set_write_timeout(tmo);
+                    *g = SockInner::Udp(u);
+                }
+                Err(e) => return sock_io_err(&e),
             }
         } else {
             match TcpListener::bind((host.as_str(), port)) {
-                Ok(l) => *g = SockInner::TcpListener(l),
-                Err(e) => return py_io_err(&e),
+                Ok(l) => {
+                    let _ = l.set_nonblocking(nb);
+                    *g = SockInner::TcpListener(l);
+                }
+                Err(e) => return sock_io_err(&e),
             }
         }
         PyVal::NONE
@@ -85,7 +168,6 @@ fn wrap_socket(inner: SockInner) -> PyVal {
 
     let s = Arc::clone(&st);
     let accept_fn = make_fn("accept", move |_, _| {
-        // Clone listener handle so we don't hold the mutex while blocking in `accept()`!
         let listener = {
             let Ok(g) = s.lock() else {
                 return raise_exc("RuntimeError", "socket lock poisoned");
@@ -104,7 +186,7 @@ fn wrap_socket(inner: SockInner) -> PyVal {
                 ]);
                 py_tuple_val(vec![conn, addr_tup])
             }
-            Err(e) => py_io_err(&e),
+            Err(e) => sock_io_err(&e),
         }
     });
 
@@ -117,14 +199,29 @@ fn wrap_socket(inner: SockInner) -> PyVal {
             Ok(p) => p,
             Err(e) => return raise_exc("TypeError", e),
         };
+        let (nb, tmo) = s
+            .lock()
+            .ok()
+            .map(|g| match *g {
+                SockInner::Unbound {
+                    nonblocking,
+                    timeout,
+                    ..
+                } => (nonblocking, timeout),
+                _ => (false, None),
+            })
+            .unwrap_or((false, None));
         match TcpStream::connect((host.as_str(), port)) {
             Ok(stream) => {
+                let _ = stream.set_nonblocking(nb);
+                let _ = stream.set_read_timeout(tmo);
+                let _ = stream.set_write_timeout(tmo);
                 if let Ok(mut g) = s.lock() {
                     *g = SockInner::TcpStream(stream);
                 }
                 PyVal::NONE
             }
-            Err(e) => py_io_err(&e),
+            Err(e) => sock_io_err(&e),
         }
     });
 
@@ -139,7 +236,12 @@ fn wrap_socket(inner: SockInner) -> PyVal {
         match &mut *g {
             SockInner::TcpStream(stream) => match stream.write(&data) {
                 Ok(n) => py_int_val(n as i64),
-                Err(e) => py_io_err(&e),
+                Err(e) => sock_io_err(&e),
+            },
+            #[cfg(unix)]
+            SockInner::UnixStream(stream) => match stream.write(&data) {
+                Ok(n) => py_int_val(n as i64),
+                Err(e) => sock_io_err(&e),
             },
             _ => raise_exc("OSError", "socket is not connected"),
         }
@@ -156,7 +258,12 @@ fn wrap_socket(inner: SockInner) -> PyVal {
         match &mut *g {
             SockInner::TcpStream(stream) => match stream.write_all(&data) {
                 Ok(()) => PyVal::NONE,
-                Err(e) => py_io_err(&e),
+                Err(e) => sock_io_err(&e),
+            },
+            #[cfg(unix)]
+            SockInner::UnixStream(stream) => match stream.write_all(&data) {
+                Ok(()) => PyVal::NONE,
+                Err(e) => sock_io_err(&e),
             },
             _ => raise_exc("OSError", "socket is not connected"),
         }
@@ -165,26 +272,90 @@ fn wrap_socket(inner: SockInner) -> PyVal {
     let s = Arc::clone(&st);
     let recv_fn = make_fn("recv", move |args, _| {
         let bufsize = args.first().and_then(|&v| as_i64(v)).unwrap_or(4096).max(1) as usize;
-        let stream_res = {
+        enum RecvTarget {
+            Tcp(TcpStream),
+            #[cfg(unix)]
+            Unix(UnixStream),
+            Udp(UdpSocket),
+        }
+        let target = {
             let Ok(g) = s.lock() else {
                 return raise_exc("RuntimeError", "socket lock poisoned");
             };
             match &*g {
-                SockInner::TcpStream(st) => st.try_clone(),
+                SockInner::TcpStream(st) => st.try_clone().map(RecvTarget::Tcp),
+                #[cfg(unix)]
+                SockInner::UnixStream(st) => st.try_clone().map(RecvTarget::Unix),
+                SockInner::Udp(u) => u.try_clone().map(RecvTarget::Udp),
                 _ => return raise_exc("OSError", "socket is not connected"),
             }
         };
-        let mut stream = match stream_res {
-            Ok(s) => s,
-            Err(e) => return py_io_err(&e),
-        };
         let mut buf = vec![0u8; bufsize];
-        match stream.read(&mut buf) {
+        let res = match target {
+            Ok(RecvTarget::Tcp(mut st)) => st.read(&mut buf),
+            #[cfg(unix)]
+            Ok(RecvTarget::Unix(mut st)) => st.read(&mut buf),
+            Ok(RecvTarget::Udp(u)) => u.recv(&mut buf),
+            Err(e) => return sock_io_err(&e),
+        };
+        match res {
             Ok(n) => {
                 buf.truncate(n);
                 py_bytes_val(buf)
             }
-            Err(e) => py_io_err(&e),
+            Err(e) => sock_io_err(&e),
+        }
+    });
+
+    let s = Arc::clone(&st);
+    let sendto_fn = make_fn("sendto", move |args, _| {
+        let Some(data) = args.first().and_then(|&v| as_bytes_exact(v)) else {
+            return raise_exc("TypeError", "a bytes-like object is required");
+        };
+        let Some(&addr) = args.get(1) else {
+            return raise_exc("TypeError", "sendto() requires address");
+        };
+        let (host, port) = match parse_sockaddr(addr) {
+            Ok(p) => p,
+            Err(e) => return raise_exc("TypeError", e),
+        };
+        let Ok(g) = s.lock() else {
+            return raise_exc("RuntimeError", "socket lock poisoned");
+        };
+        match &*g {
+            SockInner::Udp(u) => match u.send_to(&data, (host.as_str(), port)) {
+                Ok(n) => py_int_val(n as i64),
+                Err(e) => sock_io_err(&e),
+            },
+            _ => raise_exc("OSError", "sendto() requires a UDP socket"),
+        }
+    });
+
+    let s = Arc::clone(&st);
+    let recvfrom_fn = make_fn("recvfrom", move |args, _| {
+        let bufsize = args.first().and_then(|&v| as_i64(v)).unwrap_or(4096).max(1) as usize;
+        let udp = {
+            let Ok(g) = s.lock() else {
+                return raise_exc("RuntimeError", "socket lock poisoned");
+            };
+            match &*g {
+                SockInner::Udp(u) => u.try_clone(),
+                _ => return raise_exc("OSError", "recvfrom() requires a UDP socket"),
+            }
+        };
+        let mut buf = vec![0u8; bufsize];
+        match udp.and_then(|u| u.recv_from(&mut buf)) {
+            Ok((n, addr)) => {
+                buf.truncate(n);
+                py_tuple_val(vec![
+                    py_bytes_val(buf),
+                    py_tuple_val(vec![
+                        py_str_val(addr.ip().to_string()),
+                        py_int_val(i64::from(addr.port())),
+                    ]),
+                ])
+            }
+            Err(e) => sock_io_err(&e),
         }
     });
 
@@ -204,27 +375,168 @@ fn wrap_socket(inner: SockInner) -> PyVal {
                 py_str_val(a.ip().to_string()),
                 py_int_val(i64::from(a.port())),
             ]),
-            Err(e) => py_io_err(&e),
+            Err(e) => sock_io_err(&e),
         }
     });
 
     let s = Arc::clone(&st);
-    let settimeout_fn = make_fn("settimeout", move |args, _| {
-        let dur = args
-            .first()
-            .filter(|v| !v.is_none())
-            .and_then(|&v| as_f64(v))
-            .map(|secs| Duration::from_secs_f64(secs.max(0.0)));
-        if let Ok(g) = s.lock()
-            && let SockInner::TcpStream(stream) = &*g
+    let getpeername_fn = make_fn("getpeername", move |_, _| {
+        let Ok(g) = s.lock() else {
+            return raise_exc("RuntimeError", "socket lock poisoned");
+        };
+        let res = match &*g {
+            SockInner::TcpStream(st) => st.peer_addr(),
+            SockInner::Udp(u) => u.peer_addr(),
+            _ => return raise_exc("OSError", "socket is not connected"),
+        };
+        match res {
+            Ok(a) => py_tuple_val(vec![
+                py_str_val(a.ip().to_string()),
+                py_int_val(i64::from(a.port())),
+            ]),
+            Err(e) => sock_io_err(&e),
+        }
+    });
+
+    let s = Arc::clone(&st);
+    let fileno_fn = make_fn("fileno", move |_, _| {
+        let Ok(g) = s.lock() else {
+            return py_int_val(-1);
+        };
+        #[cfg(unix)]
         {
-            let _ = stream.set_read_timeout(dur);
-            let _ = stream.set_write_timeout(dur);
+            py_int_val(i64::from(g.raw_fd().unwrap_or(-1)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &*g;
+            py_int_val(-1)
+        }
+    });
+
+    let s = Arc::clone(&st);
+    let bf = Arc::clone(&blocking_flag);
+    let tv = Arc::clone(&timeout_val);
+    let setblocking_fn = make_fn("setblocking", move |args, _| {
+        let Some(&v) = args.first() else {
+            return raise_exc("TypeError", "setblocking() takes exactly 1 argument");
+        };
+        let blocking = ops::py_truthy(v);
+        if let Ok(mut b) = bf.lock() {
+            *b = blocking;
+        }
+        if let Ok(mut t) = tv.lock() {
+            *t = if blocking { None } else { Some(0.0) };
+        }
+        if let Ok(mut g) = s.lock()
+            && let Err(e) = g.set_nonblocking(!blocking)
+        {
+            return sock_io_err(&e);
         }
         PyVal::NONE
     });
 
-    let setsockopt_fn = make_fn("setsockopt", |_, _| PyVal::NONE);
+    let bf = Arc::clone(&blocking_flag);
+    let getblocking_fn = make_fn("getblocking", move |_, _| {
+        PyVal::from_bool(bf.lock().ok().map(|b| *b).unwrap_or(true))
+    });
+
+    let s = Arc::clone(&st);
+    let bf = Arc::clone(&blocking_flag);
+    let tv = Arc::clone(&timeout_val);
+    let settimeout_fn = make_fn("settimeout", move |args, _| {
+        let secs_opt = args
+            .first()
+            .filter(|v| !v.is_none())
+            .and_then(|&v| as_f64(v));
+        if let Ok(mut t) = tv.lock() {
+            *t = secs_opt;
+        }
+        if let Some(secs) = secs_opt
+            && secs == 0.0
+        {
+            if let Ok(mut b) = bf.lock() {
+                *b = false;
+            }
+            if let Ok(mut g) = s.lock() {
+                let _ = g.set_nonblocking(true);
+            }
+            return PyVal::NONE;
+        }
+        if let Ok(mut b) = bf.lock() {
+            *b = true;
+        }
+        let dur = secs_opt.map(|secs| Duration::from_secs_f64(secs.max(0.0)));
+        if let Ok(mut g) = s.lock() {
+            let _ = g.set_nonblocking(false);
+            match &mut *g {
+                SockInner::Unbound { timeout, .. } => *timeout = dur,
+                SockInner::TcpStream(stream) => {
+                    let _ = stream.set_read_timeout(dur);
+                    let _ = stream.set_write_timeout(dur);
+                }
+                SockInner::Udp(u) => {
+                    let _ = u.set_read_timeout(dur);
+                    let _ = u.set_write_timeout(dur);
+                }
+                #[cfg(unix)]
+                SockInner::UnixStream(u) => {
+                    let _ = u.set_read_timeout(dur);
+                    let _ = u.set_write_timeout(dur);
+                }
+                _ => {}
+            }
+        }
+        PyVal::NONE
+    });
+
+    let tv = Arc::clone(&timeout_val);
+    let gettimeout_fn = make_fn("gettimeout", move |_, _| {
+        match tv.lock().ok().and_then(|t| *t) {
+            Some(secs) => PyVal::from_float(secs),
+            None => PyVal::NONE,
+        }
+    });
+
+    let s = Arc::clone(&st);
+    let setsockopt_fn = make_fn("setsockopt", move |args, _| {
+        if args.len() >= 3 {
+            let level = as_i64(args[0]).unwrap_or(0);
+            let opt = as_i64(args[1]).unwrap_or(0);
+            let val = as_i64(args[2]).unwrap_or(0);
+            if level == IPPROTO_TCP
+                && opt == TCP_NODELAY
+                && let Ok(g) = s.lock()
+                && let SockInner::TcpStream(stream) = &*g
+            {
+                let _ = stream.set_nodelay(val != 0);
+            }
+        }
+        PyVal::NONE
+    });
+
+    let s = Arc::clone(&st);
+    let shutdown_fn = make_fn("shutdown", move |args, _| {
+        let how = args.first().and_then(|&v| as_i64(v)).unwrap_or(SHUT_RDWR);
+        let mode = match how {
+            SHUT_RD => Shutdown::Read,
+            SHUT_WR => Shutdown::Write,
+            _ => Shutdown::Both,
+        };
+        let Ok(g) = s.lock() else {
+            return raise_exc("RuntimeError", "socket lock poisoned");
+        };
+        let res = match &*g {
+            SockInner::TcpStream(st) => st.shutdown(mode),
+            #[cfg(unix)]
+            SockInner::UnixStream(st) => st.shutdown(mode),
+            _ => return PyVal::NONE,
+        };
+        if let Err(e) = res {
+            return sock_io_err(&e);
+        }
+        PyVal::NONE
+    });
 
     let s = Arc::clone(&st);
     let close_fn = make_fn("close", move |_, _| {
@@ -247,7 +559,7 @@ fn wrap_socket(inner: SockInner) -> PyVal {
         PyVal::FALSE
     });
 
-    let obj = make_native_obj(
+    let obj = make_native_obj_with(
         "socket",
         vec![
             ("bind".to_owned(), bind_fn),
@@ -257,13 +569,22 @@ fn wrap_socket(inner: SockInner) -> PyVal {
             ("send".to_owned(), send_fn),
             ("sendall".to_owned(), sendall_fn),
             ("recv".to_owned(), recv_fn),
+            ("sendto".to_owned(), sendto_fn),
+            ("recvfrom".to_owned(), recvfrom_fn),
             ("getsockname".to_owned(), getsockname_fn),
+            ("getpeername".to_owned(), getpeername_fn),
+            ("fileno".to_owned(), fileno_fn),
+            ("setblocking".to_owned(), setblocking_fn),
+            ("getblocking".to_owned(), getblocking_fn),
             ("settimeout".to_owned(), settimeout_fn),
+            ("gettimeout".to_owned(), gettimeout_fn),
             ("setsockopt".to_owned(), setsockopt_fn),
+            ("shutdown".to_owned(), shutdown_fn),
             ("close".to_owned(), close_fn),
             ("__enter__".to_owned(), enter_fn),
             ("__exit__".to_owned(), exit_fn),
         ],
+        SocketHandle(st),
     );
     if let Ok(mut g) = self_ref.lock() {
         *g = Some(obj);
@@ -274,9 +595,13 @@ fn wrap_socket(inner: SockInner) -> PyVal {
 pub(crate) fn build_socket_module(name: &str) -> PyVal {
     let socket_ctor = make_fn("socket", |args, _| {
         let sock_type = args.get(1).and_then(|&v| as_i64(v)).unwrap_or(SOCK_STREAM);
-        wrap_socket(SockInner::Unbound { sock_type })
+        wrap_socket(SockInner::Unbound {
+            sock_type,
+            nonblocking: false,
+            timeout: None,
+        })
     });
-    let create_conn = make_fn("create_connection", |args, _| {
+    let create_conn = make_fn("create_connection", |args, kw| {
         let Some(&addr) = args.first() else {
             return raise_exc("TypeError", "create_connection() requires address");
         };
@@ -284,21 +609,74 @@ pub(crate) fn build_socket_module(name: &str) -> PyVal {
             Ok(p) => p,
             Err(e) => return raise_exc("TypeError", e),
         };
+        let timeout_opt = args
+            .get(1)
+            .copied()
+            .or_else(|| kw_get(kw, "timeout"))
+            .filter(|v| !v.is_none())
+            .and_then(as_f64);
         match TcpStream::connect((host.as_str(), port)) {
-            Ok(s) => wrap_socket(SockInner::TcpStream(s)),
-            Err(e) => py_io_err(&e),
+            Ok(s) => {
+                if let Some(secs) = timeout_opt {
+                    let dur = Some(Duration::from_secs_f64(secs.max(0.0)));
+                    let _ = s.set_read_timeout(dur);
+                    let _ = s.set_write_timeout(dur);
+                }
+                wrap_socket(SockInner::TcpStream(s))
+            }
+            Err(e) => sock_io_err(&e),
         }
+    });
+    let socketpair_fn = make_fn("socketpair", |_args, _| {
+        #[cfg(unix)]
+        {
+            match UnixStream::pair() {
+                Ok((a, b)) => py_tuple_val(vec![
+                    wrap_socket(SockInner::UnixStream(a)),
+                    wrap_socket(SockInner::UnixStream(b)),
+                ]),
+                Err(e) => sock_io_err(&e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            raise_exc("OSError", "socketpair() not supported on this platform")
+        }
+    });
+    let err_cls = with_rt(|rt| {
+        rt.exc_classes
+            .get("OSError")
+            .copied()
+            .unwrap_or(PyVal::NONE)
+    });
+    let tmo_cls = with_rt(|rt| {
+        rt.exc_classes
+            .get("TimeoutError")
+            .copied()
+            .unwrap_or(err_cls)
     });
     make_module(
         name,
         vec![
+            ("AF_UNIX".to_owned(), py_int_val(AF_UNIX)),
             ("AF_INET".to_owned(), py_int_val(AF_INET)),
+            ("AF_INET6".to_owned(), py_int_val(AF_INET6)),
             ("SOCK_STREAM".to_owned(), py_int_val(SOCK_STREAM)),
             ("SOCK_DGRAM".to_owned(), py_int_val(SOCK_DGRAM)),
             ("SOL_SOCKET".to_owned(), py_int_val(SOL_SOCKET)),
             ("SO_REUSEADDR".to_owned(), py_int_val(SO_REUSEADDR)),
+            ("SO_KEEPALIVE".to_owned(), py_int_val(SO_KEEPALIVE)),
+            ("SO_REUSEPORT".to_owned(), py_int_val(SO_REUSEPORT)),
+            ("IPPROTO_TCP".to_owned(), py_int_val(IPPROTO_TCP)),
+            ("TCP_NODELAY".to_owned(), py_int_val(TCP_NODELAY)),
+            ("SHUT_RD".to_owned(), py_int_val(SHUT_RD)),
+            ("SHUT_WR".to_owned(), py_int_val(SHUT_WR)),
+            ("SHUT_RDWR".to_owned(), py_int_val(SHUT_RDWR)),
+            ("error".to_owned(), err_cls),
+            ("timeout".to_owned(), tmo_cls),
             ("socket".to_owned(), socket_ctor),
             ("create_connection".to_owned(), create_conn),
+            ("socketpair".to_owned(), socketpair_fn),
         ],
     )
 }
