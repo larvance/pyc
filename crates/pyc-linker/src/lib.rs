@@ -19,7 +19,7 @@ use pyc_codegen::{
     LlvmStartupConfig, LlvmSubModuleSpec, RuntimeStartupFlags, compile_main_object_with_config,
     compile_multi_main_object_ex, compile_sub_module_object_with_backend, detected_linker_name,
     emit_llvm_stage, find_runtime_static_archive, find_runtime_staticlib, frontend_to_ir,
-    link_objects, link_objects_with_options,
+    link_objects_ex,
 };
 use pyc_ir::{
     IrModule, NativeStubTable, detect_native_class_methods, detect_native_stubs, dump_module,
@@ -783,10 +783,17 @@ pub fn build_project_executable(
         aot_options.emit_clif = true;
     }
 
+    let repro = aot_options.reproducible;
+    let repro_entry_name = entry_abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "__main__.py".to_owned());
+
     let mut main_aot = aot_options.clone();
     main_aot.source_path = Some(match options.main_file_override.as_deref() {
         Some("") => PathBuf::from("<string>"),
         Some(custom) => PathBuf::from(custom),
+        None if repro => PathBuf::from(&repro_entry_name),
         None => entry_abs.clone(),
     });
     let main_ir = frontend_to_ir("__main__", &main_bytes, main_aot)?;
@@ -824,15 +831,20 @@ pub fn build_project_executable(
         );
         let obj_path = cache_dir.join(format!("{key}.o"));
 
+        let canonical_sub_path = if repro {
+            format!("{}.py", dm.module_name.replace('.', "/"))
+        } else {
+            dm.file_path.to_string_lossy().into_owned()
+        };
         let spec = AotModuleSpec {
             module_name: dm.module_name.clone(),
-            file_path: dm.file_path.to_string_lossy().into_owned(),
+            file_path: canonical_sub_path.clone(),
             package: dm.package.clone(),
             sym_prefix: sym_prefix.clone(),
             func_id_offset,
         };
 
-        if obj_path.is_file() && !need_sub_emit {
+        if obj_path.is_file() && !need_sub_emit && !repro {
             return Ok(SubCompileResult {
                 spec,
                 obj_path,
@@ -842,7 +854,11 @@ pub fn build_project_executable(
         }
 
         let mut sub_aot = aot_options.clone();
-        sub_aot.source_path = Some(dm.file_path.clone());
+        sub_aot.source_path = Some(if repro {
+            PathBuf::from(&canonical_sub_path)
+        } else {
+            dm.file_path.clone()
+        });
         let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
         if sub_ir.functions.len() >= 4096 {
             return Err(format!(
@@ -891,10 +907,13 @@ pub fn build_project_executable(
     }
 
     // Compile `__main__` object (linking startup registration of all sub-modules, flags, and assets).
-    let main_file_str = options
-        .main_file_override
-        .clone()
-        .unwrap_or_else(|| entry_abs.to_string_lossy().into_owned());
+    let main_file_str = options.main_file_override.clone().unwrap_or_else(|| {
+        if repro {
+            repro_entry_name.clone()
+        } else {
+            entry_abs.to_string_lossy().into_owned()
+        }
+    });
     let eff_flags = RuntimeStartupFlags {
         optimize: eff_opt_level,
         isolated,
@@ -906,6 +925,10 @@ pub fn build_project_executable(
         Some("") => "\0",
         Some(p) => p,
     };
+    let mut sorted_assets = options.assets.clone();
+    if repro {
+        sorted_assets.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     let main_obj = compile_main_object_with_config(
         &main_ir,
         &main_file_str,
@@ -913,7 +936,7 @@ pub fn build_project_executable(
         &sub_specs,
         &aot_options,
         &eff_flags,
-        &options.assets,
+        &sorted_assets,
     )?;
     let main_obj_path = output_exe.with_extension("main.pyc.o");
     std::fs::write(&main_obj_path, &main_obj.object_bytes)
@@ -1128,10 +1151,10 @@ pub fn build_project_executable(
 
     let link_res = if options.bundle_static {
         let rt_archive = find_runtime_static_archive()?;
-        link_objects_with_options(&all_objs, &rt_archive, output_exe, true)
+        link_objects_ex(&all_objs, &rt_archive, output_exe, true, repro)
     } else {
         let rt_lib = find_runtime_staticlib()?;
-        link_objects(&all_objs, &rt_lib, output_exe)
+        link_objects_ex(&all_objs, &rt_lib, output_exe, false, repro)
     };
     let _ = std::fs::remove_file(&main_obj_path);
     link_res?;

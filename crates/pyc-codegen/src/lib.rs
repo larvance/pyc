@@ -75,6 +75,8 @@ pub struct AotOptions {
     pub native_stubs: std::sync::Arc<NativeStubTable>,
     /// Optional explicit LLVM target triple (`--target <triple>`).
     pub target_triple: Option<String>,
+    /// Strip build-directory paths & non-deterministic linker build-ids (`--reproducible`).
+    pub reproducible: bool,
 }
 
 impl Default for AotOptions {
@@ -93,6 +95,7 @@ impl Default for AotOptions {
             pgo_use: None,
             native_stubs: std::sync::Arc::new(NativeStubTable::default()),
             target_triple: None,
+            reproducible: false,
         }
     }
 }
@@ -445,6 +448,7 @@ fn invoke_cc_link(
     runtime_lib: &Path,
     output_exe: &Path,
     export_dynamic: bool,
+    reproducible: bool,
     fuse_ld: Option<&str>,
 ) -> Result<std::process::Output, String> {
     let host = pyc_sys::TargetSpec::host();
@@ -470,6 +474,9 @@ fn invoke_cc_link(
             cmd.arg(flag);
         }
     }
+    if reproducible && host.os == pyc_sys::TargetOs::Linux {
+        cmd.arg("-Wl,--build-id=none");
+    }
     cmd.arg("-o").arg(output_exe);
     match host.os {
         pyc_sys::TargetOs::Linux => {
@@ -484,6 +491,44 @@ fn invoke_cc_link(
         .map_err(|e| format!("failed to invoke system linker `cc`: {e}"))
 }
 
+/// Links compiled object files with optional symbol export (`export_dynamic`) and optional
+/// deterministic linking (`reproducible`: strips linker build-id variance).
+pub fn link_objects_ex(
+    object_paths: &[&Path],
+    runtime_lib: &Path,
+    output_exe: &Path,
+    export_dynamic: bool,
+    reproducible: bool,
+) -> Result<(), String> {
+    if let Some(fast_ld) = detect_fast_linker() {
+        let out = invoke_cc_link(
+            object_paths,
+            runtime_lib,
+            output_exe,
+            export_dynamic,
+            reproducible,
+            Some(fast_ld),
+        )?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // Gracefully fall back to system default linker if `-fuse-ld=<fast_ld>` is unsupported by `cc`.
+    }
+    let out = invoke_cc_link(
+        object_paths,
+        runtime_lib,
+        output_exe,
+        export_dynamic,
+        reproducible,
+        None,
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("linker failed (status {}):\n{stderr}", out.status));
+    }
+    Ok(())
+}
+
 /// Links compiled ELF `.o` files with optional `-Wl,--export-dynamic` (for static bundled executables
 /// that may still `dlopen` clean-room `pyc-capi` native extensions at runtime) and automatic
 /// fast-linker selection (`mold` -> `lld` -> `cc` fallback).
@@ -493,25 +538,7 @@ pub fn link_objects_with_options(
     output_exe: &Path,
     export_dynamic: bool,
 ) -> Result<(), String> {
-    if let Some(fast_ld) = detect_fast_linker() {
-        let out = invoke_cc_link(
-            object_paths,
-            runtime_lib,
-            output_exe,
-            export_dynamic,
-            Some(fast_ld),
-        )?;
-        if out.status.success() {
-            return Ok(());
-        }
-        // Gracefully fall back to system default linker if `-fuse-ld=<fast_ld>` is unsupported by `cc`.
-    }
-    let out = invoke_cc_link(object_paths, runtime_lib, output_exe, export_dynamic, None)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("linker failed (status {}):\n{stderr}", out.status));
-    }
-    Ok(())
+    link_objects_ex(object_paths, runtime_lib, output_exe, export_dynamic, false)
 }
 
 /// Links compiled ELF object bytes against `libpyc_runtime.{so,a}` into a standalone native executable.
@@ -533,12 +560,29 @@ pub fn build_executable_from_bytes(
     module_name: &str,
     source_bytes: &[u8],
     output_exe: &Path,
-    options: AotOptions,
+    mut options: AotOptions,
 ) -> Result<BuildReport, String> {
+    if options.reproducible
+        && let Some(ref sp) = options.source_path
+        && let Some(fname) = sp.file_name()
+    {
+        options.source_path = Some(PathBuf::from(fname));
+    }
     let ir = frontend_to_ir(module_name, source_bytes, options.clone())?;
     let compiled = compile_main_object_with_backend(&ir, "", "", &[], &options)?;
     let rt_lib = find_runtime_staticlib()?;
-    link_executable(&compiled.object_bytes, &rt_lib, output_exe)?;
+    let obj_path = output_exe.with_extension("pyc.o");
+    std::fs::write(&obj_path, &compiled.object_bytes)
+        .map_err(|e| format!("failed to write object file {}: {e}", obj_path.display()))?;
+    let res = link_objects_ex(
+        &[obj_path.as_path()],
+        &rt_lib,
+        output_exe,
+        false,
+        options.reproducible,
+    );
+    let _ = std::fs::remove_file(&obj_path);
+    res?;
     Ok(BuildReport {
         ir,
         clif_ir: compiled.clif_ir,

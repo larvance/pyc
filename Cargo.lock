@@ -987,6 +987,7 @@ dependencies = [
 name = "pyc-cli"
 version = "0.1.0"
 dependencies = [
+ "object",
  "pyc-ast",
  "pyc-bench",
  "pyc-bindgen",
@@ -996,7 +997,9 @@ dependencies = [
  "pyc-ir",
  "pyc-lexer",
  "pyc-linker",
+ "pyc-lsp",
  "pyc-parser",
+ "pyc-rt",
  "pyc-source",
  "pyc-sys",
 ]
@@ -1095,6 +1098,20 @@ dependencies = [
  "pyc-opt",
  "pyc-parser",
  "pyc-rt",
+ "pyc-sema",
+ "pyc-source",
+ "rustc-hash",
+]
+
+[[package]]
+name = "pyc-lsp"
+version = "0.1.0"
+dependencies = [
+ "pyc-ast",
+ "pyc-diagnostics",
+ "pyc-ir",
+ "pyc-opt",
+ "pyc-parser",
  "pyc-sema",
  "pyc-source",
  "rustc-hash",

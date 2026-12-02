@@ -1,0 +1,18 @@
+[package]
+name = "pyc-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pyc-ast.workspace = true
+pyc-diagnostics.workspace = true
+pyc-ir.workspace = true
+pyc-opt.workspace = true
+pyc-parser.workspace = true
+pyc-sema.workspace = true
+pyc-source.workspace = true
+rustc-hash.workspace = true

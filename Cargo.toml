@@ -22,6 +22,7 @@ members = [
     "crates/pyc-bindgen",
     "crates/pyc-cc",
     "crates/pyc-runtime",
+    "crates/pyc-lsp",
     "crates/pyc-cli",
     "crates/pyc-bench",
 ]
@@ -67,6 +68,7 @@ pyc-capi-bridge = { path = "crates/pyc-capi-bridge" }
 pyc-linker = { path = "crates/pyc-linker" }
 pyc-bindgen = { path = "crates/pyc-bindgen" }
 pyc-cc = { path = "crates/pyc-cc" }
+pyc-lsp = { path = "crates/pyc-lsp" }
 
 cranelift-codegen = { version = "0.138", features = ["x86", "arm64"] }
 cranelift-frontend = "0.138"

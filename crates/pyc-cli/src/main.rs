@@ -19,6 +19,7 @@ mod bindgen_cmd;
 mod bundle_cmd;
 mod cc_cmd;
 mod emit_cmd;
+mod profile_cmd;
 mod python_cli;
 mod wheel_cmd;
 
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         "bundle" => bundle_cmd::cmd_bundle(rest),
         "pip" => wheel_cmd::cmd_pip(rest),
         "target" => cmd_target(rest),
+        "profile" => profile_cmd::cmd_profile(rest),
         "check" => cmd_check(rest),
         "bindgen" => bindgen_cmd::cmd_bindgen(rest),
         "cc" => cc_cmd::cmd_cc(rest),
@@ -159,11 +161,12 @@ SUBCOMMANDS:
     dump-ast  [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--include-attributes] <FILE>
     dump-ir   [--version 3.14] [--no-opt] [--trace] <FILE>
     dump-llvm [--stage lowered|opt|asm] [--fn <NAME>] [--no-decls] [--all-modules] [-g] [--pgo <FILE>] [--target <TRIPLE>] [-o <OUT>] <FILE>
-    build     [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
+    build     [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [--reproducible] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
     run       [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
-    bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [--universal] [-O|-OO] [-g] <FILE>
+    bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [--universal] [--reproducible] [-O|-OO] [-g] <FILE>
     pip       <tags|venv|list|install> [OPTIONS...]
     target    [list | host | info <TRIPLE>]
+    profile   [--backend cranelift|llvm] [--runs N] [--folded <OUT>] [--perf-map <OUT>] <FILE> [ARGS...]
     check     [--version 3.14] [--type-comments] <FILE_OR_DIR>...
     bindgen   <HEADER>... -l <LIB> [-I <DIR>] [-D <MACRO>] [-o <OUTDIR>] [--module <NAME>] [--prefix <P>] [--only <a,b>] [--c++] [--follow-includes]
     cc        <FILE.pyx|FILE.c|FILE.cpp> [-o <OUTDIR>] [--module <NAME>] [-I <DIR>] [-D <MACRO>] [--no-extract] [--no-compile]
@@ -951,6 +954,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 opts.target_triple = Some(arg["--target=".len()..].to_owned());
             }
             "--fast-i64" => opts.fast_i64 = true,
+            "--reproducible" => opts.reproducible = true,
             "--backend" => {
                 i += 1;
                 let Some(b) = args.get(i) else {

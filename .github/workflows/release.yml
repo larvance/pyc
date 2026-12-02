@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build Release (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: |
+          cargo build --release -p pyc-runtime -p pyc-cli -p pyc-lsp
+      - name: Stage release bundle (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          STAGE="pyc-${{ github.ref_name }}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/lib" "${STAGE}/include" "${STAGE}/tools"
+          cp target/release/pyc-cli "${STAGE}/bin/pyc"
+          cp target/release/pyc-lsp "${STAGE}/bin/pyc-lsp"
+          cp target/release/libpyc_runtime.* "${STAGE}/lib/" || true
+          cp -r include/pyc_capi "${STAGE}/include/"
+          cp -r tools "${STAGE}/"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+      - name: Stage release bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "pyc-${{ github.ref_name }}-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/lib", "$stage/include"
+          Copy-Item target/release/pyc-cli.exe "$stage/bin/pyc.exe"
+          Copy-Item target/release/pyc-lsp.exe "$stage/bin/pyc-lsp.exe"
+          Copy-Item -Recurse include/pyc_capi "$stage/include/"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+          (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash + "  $stage.zip" | Out-File -Encoding ascii "$stage.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            pyc-*.tar.gz
+            pyc-*.tar.gz.sha256
+            pyc-*.zip
+            pyc-*.zip.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: cat dist/*.sha256 > dist/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/pyc-*.tar.gz
+            dist/pyc-*.zip
+            dist/SHA256SUMS.txt

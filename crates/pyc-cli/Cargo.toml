@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+object.workspace = true
 pyc-ast.workspace = true
 pyc-bindgen.workspace = true
 pyc-cc.workspace = true
@@ -22,3 +23,5 @@ pyc-sys.workspace = true
 
 [dev-dependencies]
 pyc-bench = { path = "../pyc-bench" }
+pyc-lsp.workspace = true
+pyc-rt.workspace = true

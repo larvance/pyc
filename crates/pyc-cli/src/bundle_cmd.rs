@@ -88,6 +88,7 @@ pub(crate) fn cmd_bundle(args: &[String]) -> ExitCode {
             "-I" => isolated = true,
             "-u" => unbuffered = true,
             "--universal" => universal = true,
+            "--reproducible" => aot.reproducible = true,
             "-g" | "--debug-info" => aot.debug_info = true,
             "-O" => aot.optimize_level = aot.optimize_level.saturating_add(1).min(2),
             "-OO" => aot.optimize_level = 2,
