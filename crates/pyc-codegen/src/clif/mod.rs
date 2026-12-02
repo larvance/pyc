@@ -235,12 +235,19 @@ pub fn compile_ir_into_module_ex<M: Module>(
     let ptr_ty = module.isa().pointer_type();
     let rt = RuntimeSymbols::declare(module, ptr_ty)?;
 
+    let liveness = ir_module
+        .clean_codegen
+        .then(|| compute_clif_fn_liveness(ir_module));
+
     let mut fn_ids: Vec<ClifFuncId> = Vec::with_capacity(ir_module.functions.len());
     let mut inner_fn_ids: FxHashMap<FuncId, ClifFuncId> = FxHashMap::default();
     let mut thunk_ids: FxHashMap<FuncId, ClifFuncId> = FxHashMap::default();
     let mut thunk_entries: Vec<(u32, ClifFuncId)> = Vec::new();
 
     for f in &ir_module.functions {
+        let is_reachable = liveness
+            .as_ref()
+            .is_none_or(|(reach, _)| reach.contains(&f.id));
         let mut sig = module.make_signature();
         for &pt in &f.param_types {
             sig.params.push(AbiParam::new(ir_to_clif_type(pt)));
@@ -249,15 +256,17 @@ pub fn compile_ir_into_module_ex<M: Module>(
             .push(AbiParam::new(ir_to_clif_type(f.return_type)));
         let (sym_name, linkage) = if f.id == ir_module.entry {
             (format!("{sym_prefix}entry"), entry_linkage)
-        } else {
+        } else if is_reachable {
             (format!("{sym_prefix}fn_{}", f.id.0), Linkage::Local)
+        } else {
+            (format!("{sym_prefix}dead_{}", f.id.0), Linkage::Import)
         };
         let fid = module
             .declare_function(&sym_name, linkage, &sig)
             .map_err(|e| format!("declare {sym_name}: {e}"))?;
         fn_ids.push(fid);
 
-        if has_deopt_inner(f, ir_module) {
+        if is_reachable && has_deopt_inner(f, ir_module) {
             let mut isig = module.make_signature();
             for &pt in &f.param_types {
                 isig.params.push(AbiParam::new(ir_to_clif_type(pt)));
@@ -272,7 +281,8 @@ pub fn compile_ir_into_module_ex<M: Module>(
             inner_fn_ids.insert(f.id, ifid);
         }
 
-        if !f.is_specialized && f.id != ir_module.entry {
+        let need_thunk = liveness.as_ref().is_none_or(|(_, ind)| ind.contains(&f.id));
+        if need_thunk && !f.is_specialized && f.id != ir_module.entry {
             let mut tsig = module.make_signature();
             tsig.params.push(AbiParam::new(ptr_ty));
             tsig.params.push(AbiParam::new(types::I32));
@@ -293,6 +303,11 @@ pub fn compile_ir_into_module_ex<M: Module>(
     let mut debug_funcs = Vec::new();
 
     for f in &ir_module.functions {
+        if let Some((ref reach, _)) = liveness
+            && !reach.contains(&f.id)
+        {
+            continue;
+        }
         if let Some(rec) = compile_ir_function(
             f,
             ir_module,
@@ -344,6 +359,73 @@ pub fn compile_ir_into_module_ex<M: Module>(
         clif_ir: clif_dump,
         debug_funcs,
     })
+}
+
+fn compute_clif_fn_liveness(
+    ir_module: &IrModule,
+) -> (rustc_hash::FxHashSet<FuncId>, rustc_hash::FxHashSet<FuncId>) {
+    let mut reachable = rustc_hash::FxHashSet::default();
+    let mut indirect = rustc_hash::FxHashSet::default();
+    let mut work = Vec::new();
+    if ir_module.entry.index() < ir_module.functions.len() {
+        reachable.insert(ir_module.entry);
+        work.push(ir_module.entry);
+    }
+    while let Some(fid) = work.pop() {
+        let Some(func) = ir_module.functions.get(fid.index()) else {
+            continue;
+        };
+        if let Some(fb) = func.deopt_fallback
+            && fb.index() < ir_module.functions.len()
+            && reachable.insert(fb)
+        {
+            work.push(fb);
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match &inst.op {
+                    pyc_ir::IrOp::CallDirect { func: target, .. } => {
+                        if target.index() < ir_module.functions.len() && reachable.insert(*target) {
+                            work.push(*target);
+                        }
+                    }
+                    pyc_ir::IrOp::MakeFunc { func: target, .. } => {
+                        if target.index() < ir_module.functions.len() {
+                            indirect.insert(*target);
+                            if reachable.insert(*target) {
+                                work.push(*target);
+                            }
+                        }
+                    }
+                    pyc_ir::IrOp::MakeGenerator { resume_func, .. } => {
+                        if resume_func.index() < ir_module.functions.len() {
+                            indirect.insert(*resume_func);
+                            if reachable.insert(*resume_func) {
+                                work.push(*resume_func);
+                            }
+                        }
+                    }
+                    pyc_ir::IrOp::PicMethodId { preload_spec, .. } if !preload_spec.is_empty() => {
+                        for entry in preload_spec.split(';') {
+                            if let Some((fid_str, _)) = entry.split_once(':')
+                                && let Ok(id) = fid_str.parse::<u32>()
+                            {
+                                let f = FuncId(id);
+                                if f.index() < ir_module.functions.len() {
+                                    indirect.insert(f);
+                                    if reachable.insert(f) {
+                                        work.push(f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (reachable, indirect)
 }
 
 /// Compiles a single standalone Python module (`__main__`) to native host ELF object bytes.

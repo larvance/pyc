@@ -63,12 +63,26 @@ pub fn emit_llvm_ir_ex(
         ctx.init_debug_info(src_path, is_windows);
     }
 
+    let liveness = ir_module
+        .clean_codegen
+        .then(|| crate::emitter::clean::compute_module_fn_liveness(ir_module));
+
     for func in &ir_module.functions {
+        if let Some((ref reachable, _)) = liveness
+            && !reachable.contains(&func.id)
+        {
+            continue;
+        }
         ctx.emit_function(func, ir_module, 0);
     }
 
     let mut thunk_entries: Vec<(u32, String)> = Vec::new();
     for func in &ir_module.functions {
+        if let Some((_, ref indirect)) = liveness
+            && !indirect.contains(&func.id)
+        {
+            continue;
+        }
         if !func.is_specialized
             && func.return_type == IrType::Dyn
             && func.param_types.iter().all(|&t| t == IrType::Dyn)
@@ -107,12 +121,26 @@ pub fn emit_sub_module_llvm_ir(
         ctx.init_debug_info(&ir_module.file_name, is_windows);
     }
 
+    let liveness = ir_module
+        .clean_codegen
+        .then(|| crate::emitter::clean::compute_module_fn_liveness(ir_module));
+
     for func in &ir_module.functions {
+        if let Some((ref reachable, _)) = liveness
+            && !reachable.contains(&func.id)
+        {
+            continue;
+        }
         ctx.emit_function(func, ir_module, func_id_offset);
     }
 
     let mut thunk_entries: Vec<(u32, String)> = Vec::new();
     for func in &ir_module.functions {
+        if let Some((_, ref indirect)) = liveness
+            && !indirect.contains(&func.id)
+        {
+            continue;
+        }
         if !func.is_specialized
             && func.return_type == IrType::Dyn
             && func.param_types.iter().all(|&t| t == IrType::Dyn)

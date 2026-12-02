@@ -1,10 +1,12 @@
 //! Core LLVM module emitter state, DWARF debug metadata, interning, thunks, and `main()` entry.
 
+pub(crate) mod clean;
 mod func;
 mod ops_buffer;
 mod ops_containers;
 mod ops_scalar;
 mod ops_vars_calls;
+mod prepass;
 mod simd;
 
 use std::fmt::Write as _;
@@ -56,6 +58,7 @@ pub(super) struct InstEmitCtx<'a> {
     pub(super) need_deopt: bool,
     pub(super) emit_tb: bool,
     pub(super) all_lines_live: bool,
+    pub(super) emit_tb_cur_line_stores: bool,
     pub(super) live_setlines: &'a FxHashSet<ValueId>,
     pub(super) nonzero_floats: &'a FxHashSet<ValueId>,
     pub(super) val_tys: &'a FxHashMap<ValueId, IrType>,

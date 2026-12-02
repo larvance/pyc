@@ -95,12 +95,35 @@ pub fn filter_llvm_ir(
                 out.push('\n');
             }
         }
-        for (sym, py_name) in &targets {
-            if !found.contains(sym) {
-                let _ = writeln!(
-                    out,
-                    "; note: '{py_name}' (@{sym}) was inlined or eliminated by LLVM -O3"
-                );
+        let mut inlined_into_main = false;
+        if is_main && (pat == "__main__" || pat == "<module>") && found.is_empty() {
+            let mut main_lines = ll_text.lines();
+            while let Some(line) = main_lines.next() {
+                if line.starts_with("define ") && extract_llvm_define_sym(line) == Some("main") {
+                    inlined_into_main = true;
+                    let _ = writeln!(out, "; pyc-fn: {pat} (inlined into @main by LLVM -O3)");
+                    out.push_str(line);
+                    out.push('\n');
+                    for body_line in main_lines.by_ref() {
+                        out.push_str(body_line);
+                        out.push('\n');
+                        if body_line.trim() == "}" {
+                            break;
+                        }
+                    }
+                    out.push('\n');
+                    break;
+                }
+            }
+        }
+        if !inlined_into_main {
+            for (sym, py_name) in &targets {
+                if !found.contains(sym) {
+                    let _ = writeln!(
+                        out,
+                        "; note: '{py_name}' (@{sym}) was inlined or eliminated by LLVM -O3"
+                    );
+                }
             }
         }
         return out;

@@ -8,251 +8,12 @@ use pyc_rt::val::PyVal;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::helpers::{
-    compute_live_setlines, compute_max_pack_len, default_llvm_val, fmt_val, format_f64_hex,
-    last_llvm_label, llvm_ty, next_tmp, op_can_observe_line, op_may_alloc_temp, reachable_rpo,
+    compute_live_setlines, compute_max_pack_len, default_llvm_val, fmt_val, last_llvm_label,
+    llvm_ty, next_tmp, op_can_observe_line, op_may_alloc_temp, reachable_rpo,
 };
 
+use super::prepass::{compute_tb_synced_in, preseed_immediates};
 use super::{InstEmitCtx, ModuleEmitter, NAN_TAG_MASK, NAN_TAG_OBJ};
-
-struct PreseededVals {
-    imm_vals: FxHashMap<ValueId, String>,
-    non_obj_vals: FxHashSet<ValueId>,
-}
-
-/// Returns `true` for side-effecting IR ops whose SSA result is always `PyVal::NONE` and does not
-/// need a materialised `add i64 0, NONE` instruction in LLVM IR.
-fn is_void_none_op(op: &IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::SetLine(_)
-            | IrOp::StoreLocal(_, _)
-            | IrOp::StoreGlobal(_, _)
-            | IrOp::DelGlobal(_)
-            | IrOp::ImportStar(_)
-            | IrOp::StoreCell(_, _)
-            | IrOp::ListAppend(_, _)
-            | IrOp::ListExtend(_, _)
-            | IrOp::SetAdd(_, _)
-            | IrOp::SetUpdate(_, _)
-            | IrOp::DictSet(_, _, _)
-            | IrOp::DictUpdate(_, _)
-            | IrOp::SetItem(_, _, _)
-            | IrOp::DelItem(_, _)
-            | IrOp::SetAttr(_, _, _)
-            | IrOp::DelAttr(_, _)
-            | IrOp::ClearExc
-            | IrOp::Raise(_)
-            | IrOp::RaiseFrom(_, _)
-            | IrOp::RaiseStatic { .. }
-            | IrOp::FastPrint(_)
-            | IrOp::PushHandledExc(_)
-            | IrOp::PopHandledExc
-            | IrOp::FrameSetLocal(_, _)
-            | IrOp::AssertFail(_)
-            | IrOp::GenSetState(_, _)
-            | IrOp::GenStoreSlot(_, _, _)
-            | IrOp::GenSuspend { .. }
-            | IrOp::SumAddI64(_, _)
-            | IrOp::SumAddDyn(_, _)
-            | IrOp::BufStoreBool(_, _, _)
-            | IrOp::BufStoreI64(_, _, _)
-            | IrOp::BufStoreF64(_, _, _)
-            | IrOp::BufStoreU8(_, _, _)
-            | IrOp::BufStoreI32(_, _, _)
-            | IrOp::BufStoreF32(_, _, _)
-            | IrOp::PgoInit(_)
-            | IrOp::PgoRecordParam { .. }
-            | IrOp::PgoRecordBranch { .. }
-            | IrOp::PgoRecordCall { .. }
-    )
-}
-
-/// Pre-seeds literal immediates, direct parameter aliases, `Copy` aliases, compile-time folded
-/// NaN-boxed constants (`BoxInt`/`BoxBool`/`BoxFloat`), and void-effect `None` results in RPO
-/// order so every downstream consumer (including back-edge `phi` operands) substitutes constants
-/// directly without emitting redundant `add i64 0, K` instructions or constant boxing diamonds.
-fn preseed_immediates(
-    ir_fn: &IrFunction,
-    rpo: &[BlockId],
-    val_tys: &FxHashMap<ValueId, IrType>,
-) -> PreseededVals {
-    let mut imm_vals: FxHashMap<ValueId, String> = FxHashMap::default();
-    let mut const_ints: FxHashMap<ValueId, i64> = FxHashMap::default();
-    let mut const_bools: FxHashMap<ValueId, bool> = FxHashMap::default();
-    let mut const_floats: FxHashMap<ValueId, f64> = FxHashMap::default();
-    let mut non_obj_vals: FxHashSet<ValueId> = FxHashSet::default();
-    let mut defined_regs: FxHashSet<ValueId> = FxHashSet::default();
-    let none_str = (PyVal::NONE.to_bits() as i64).to_string();
-
-    for &bid in rpo {
-        let bb = &ir_fn.blocks[bid.index()];
-        for &(pv, _) in &bb.params {
-            defined_regs.insert(pv);
-        }
-        for inst in &bb.insts {
-            let res = inst.result;
-            match &inst.op {
-                IrOp::ConstInt(k) => {
-                    imm_vals.insert(res, k.to_string());
-                    const_ints.insert(res, *k);
-                }
-                IrOp::ConstFloat(f) => {
-                    imm_vals.insert(res, format_f64_hex(*f));
-                    const_floats.insert(res, *f);
-                }
-                IrOp::ConstBool(b) => {
-                    imm_vals.insert(res, i8::from(*b).to_string());
-                    const_bools.insert(res, *b);
-                }
-                IrOp::ConstNone => {
-                    imm_vals.insert(res, none_str.clone());
-                    non_obj_vals.insert(res);
-                }
-                IrOp::Param(idx) => {
-                    if ir_fn.param_types.get(*idx as usize) == Some(&inst.ty) {
-                        imm_vals.insert(res, format!("%arg_{idx}"));
-                    } else {
-                        defined_regs.insert(res);
-                    }
-                }
-                IrOp::Copy(src) => {
-                    if val_tys.get(src) == Some(&inst.ty) {
-                        if let Some(imm) = imm_vals.get(src).cloned() {
-                            imm_vals.insert(res, imm);
-                        } else if defined_regs.contains(src) {
-                            imm_vals.insert(res, format!("%v{}", src.0));
-                        } else {
-                            defined_regs.insert(res);
-                        }
-                        if let Some(&k) = const_ints.get(src) {
-                            const_ints.insert(res, k);
-                        }
-                        if let Some(&b) = const_bools.get(src) {
-                            const_bools.insert(res, b);
-                        }
-                        if let Some(&f) = const_floats.get(src) {
-                            const_floats.insert(res, f);
-                        }
-                        if non_obj_vals.contains(src) {
-                            non_obj_vals.insert(res);
-                        }
-                    } else {
-                        defined_regs.insert(res);
-                    }
-                }
-                IrOp::BoxInt(a) => {
-                    if let Some(&k) = const_ints.get(a)
-                        && let Some(pv) = PyVal::try_from_inline_int(k)
-                    {
-                        imm_vals.insert(res, (pv.to_bits() as i64).to_string());
-                        non_obj_vals.insert(res);
-                    } else {
-                        defined_regs.insert(res);
-                    }
-                }
-                IrOp::BoxBool(a) => {
-                    if let Some(&b) = const_bools.get(a) {
-                        imm_vals.insert(res, (PyVal::from_bool(b).to_bits() as i64).to_string());
-                        non_obj_vals.insert(res);
-                    } else {
-                        defined_regs.insert(res);
-                        non_obj_vals.insert(res);
-                    }
-                }
-                IrOp::BoxFloat(a) => {
-                    if let Some(&f) = const_floats.get(a) {
-                        imm_vals.insert(res, (PyVal::from_float(f).to_bits() as i64).to_string());
-                        non_obj_vals.insert(res);
-                    } else {
-                        defined_regs.insert(res);
-                        non_obj_vals.insert(res);
-                    }
-                }
-                op if is_void_none_op(op) => {
-                    imm_vals.insert(res, none_str.clone());
-                    non_obj_vals.insert(res);
-                }
-                _ => {
-                    defined_regs.insert(res);
-                }
-            }
-        }
-    }
-
-    PreseededVals {
-        imm_vals,
-        non_obj_vals,
-    }
-}
-
-/// Forward must-dataflow analysis computing whether `%tb_cur_line == %tb_synced_line` is
-/// guaranteed on entry to each reachable block. Because `check_exc` splits every statement into
-/// multiple basic blocks on the same source line, propagating the must-synced state across block
-/// boundaries eliminates duplicate same-line `tb_sync` diamonds with zero semantic change.
-fn compute_tb_synced_in(
-    ir_fn: &IrFunction,
-    rpo: &[BlockId],
-    live_setlines: &FxHashSet<ValueId>,
-    nonzero_floats: &FxHashSet<ValueId>,
-) -> FxHashMap<BlockId, bool> {
-    let mut preds: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
-    let rpo_set: FxHashSet<BlockId> = rpo.iter().copied().collect();
-    for &bid in rpo {
-        ir_fn.blocks[bid.index()].terminator.for_each_succ(|succ| {
-            if rpo_set.contains(&succ) {
-                preds.entry(succ).or_default().push(bid);
-            }
-        });
-    }
-
-    // Standard optimistic must-analysis initialization: `bb_0` starts unsynced (`false`),
-    // all other reachable blocks start optimistic (`true`) and converge monotonically downward.
-    let mut synced_in: FxHashMap<BlockId, bool> = FxHashMap::default();
-    let mut synced_out: FxHashMap<BlockId, bool> = FxHashMap::default();
-    for &bid in rpo {
-        synced_in.insert(bid, bid != BlockId(0));
-        synced_out.insert(bid, true);
-    }
-
-    loop {
-        let mut changed = false;
-        for &bid in rpo {
-            let in_val = if bid == BlockId(0) {
-                false
-            } else if let Some(ps) = preds.get(&bid) {
-                !ps.is_empty()
-                    && ps
-                        .iter()
-                        .all(|p| synced_out.get(p).copied().unwrap_or(false))
-            } else {
-                false
-            };
-            if synced_in.get(&bid).copied() != Some(in_val) {
-                synced_in.insert(bid, in_val);
-                changed = true;
-            }
-            let mut cur = in_val;
-            for inst in &ir_fn.blocks[bid.index()].insts {
-                if matches!(inst.op, IrOp::SetLine(_)) {
-                    if live_setlines.contains(&inst.result) {
-                        cur = false;
-                    }
-                } else if !cur && op_can_observe_line(&inst.op, nonzero_floats) {
-                    cur = true;
-                }
-            }
-            if synced_out.get(&bid).copied() != Some(cur) {
-                synced_out.insert(bid, cur);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    synced_in
-}
 
 impl ModuleEmitter {
     pub(crate) fn emit_function(
@@ -392,6 +153,7 @@ impl ModuleEmitter {
                     })
             });
         let simd_hints = self.compute_simd_hints(ir_fn, &rpo, &rpo_pos);
+        let clean = ir_module.clean_codegen;
         let fn_can_raise = ir_fn.blocks.iter().any(|bb| {
             bb.insts.iter().any(|i| {
                 matches!(
@@ -405,11 +167,18 @@ impl ModuleEmitter {
             })
         });
         let all_lines_live = ir_module.uses_tracing || ir_module.trace_enabled;
-        let emit_tb = !ir_fn.is_specialized
-            || fn_can_raise
-            || all_lines_live
-            || ir_module.uses_frame_introspection
-            || ir_fn.frame_layout.is_some();
+        let emit_tb = if clean {
+            super::clean::fn_may_raise_clean(ir_fn, &rpo, &nonzero_floats)
+                || all_lines_live
+                || ir_module.uses_frame_introspection
+                || ir_fn.frame_layout.is_some()
+        } else {
+            !ir_fn.is_specialized
+                || fn_can_raise
+                || all_lines_live
+                || ir_module.uses_frame_introspection
+                || ir_fn.frame_layout.is_some()
+        };
         let live_setlines = if emit_tb && !all_lines_live {
             compute_live_setlines(ir_fn, &nonzero_floats)
         } else {
@@ -420,20 +189,59 @@ impl ModuleEmitter {
         } else {
             (FxHashMap::default(), FxHashMap::default())
         };
-        let backedge_may_alloc = if uses_dyn {
+        let (clean_may_alloc, clean_may_temp_in) = if clean && uses_dyn {
+            super::clean::compute_may_have_temp_in(
+                ir_fn,
+                &rpo,
+                imm_vals,
+                non_obj_vals,
+                ir_module,
+                &safe_drain_after,
+            )
+        } else {
+            (uses_dyn, FxHashMap::default())
+        };
+        let has_used_dyn_local = ir_fn
+            .locals
+            .iter()
+            .enumerate()
+            .any(|(i, l)| used_locals[i] && l.ty == IrType::Dyn);
+        let returns_maybe_obj = ir_fn.return_type == IrType::Dyn
+            && rpo.iter().any(|&bid| {
+                matches!(
+                    ir_fn.blocks[bid.index()].terminator,
+                    Terminator::Return(rv) if !non_obj_vals.contains(&rv)
+                )
+            });
+        let emit_dyn_frame = if clean {
+            uses_dyn && (clean_may_alloc || has_used_dyn_local || returns_maybe_obj)
+        } else {
+            uses_dyn
+        };
+        let backedge_may_alloc = if emit_dyn_frame {
             let block_may_alloc: Vec<bool> = ir_fn
                 .blocks
                 .iter()
                 .map(|bb| {
                     bb.insts.iter().any(|i| {
-                        op_can_observe_line(&i.op, &nonzero_floats)
-                            || matches!(
-                                i.op,
-                                IrOp::BoxInt(_)
-                                    | IrOp::CheckedIntAdd(_, _)
-                                    | IrOp::CheckedIntSub(_, _)
-                                    | IrOp::CheckedIntMul(_, _)
+                        if clean {
+                            super::clean::op_may_alloc_temp_clean(
+                                i,
+                                imm_vals,
+                                non_obj_vals,
+                                ir_fn,
+                                ir_module,
                             )
+                        } else {
+                            op_can_observe_line(&i.op, &nonzero_floats)
+                                || matches!(
+                                    i.op,
+                                    IrOp::BoxInt(_)
+                                        | IrOp::CheckedIntAdd(_, _)
+                                        | IrOp::CheckedIntSub(_, _)
+                                        | IrOp::CheckedIntMul(_, _)
+                                )
+                        }
                     })
                 })
                 .collect();
@@ -470,7 +278,7 @@ impl ModuleEmitter {
             self.body
                 .push_str("  %pic_preload = alloca [4 x i64], align 8\n");
         }
-        let max_pack = compute_max_pack_len(ir_fn);
+        let max_pack = compute_max_pack_len(ir_fn, ir_module);
         if max_pack > 0 {
             let _ = writeln!(
                 self.body,
@@ -478,14 +286,27 @@ impl ModuleEmitter {
             );
         }
 
-        let lazy_tb_line = emit_tb && !all_lines_live && !live_setlines.is_empty();
-        if lazy_tb_line {
+        let clean_line_plan = if clean && emit_tb && !all_lines_live {
+            Some(super::clean::compute_clean_line_plan(
+                ir_fn,
+                &rpo,
+                decl_line,
+                &nonzero_floats,
+            ))
+        } else {
+            None
+        };
+        let lazy_tb_line = !clean && emit_tb && !all_lines_live && !live_setlines.is_empty();
+        let emit_tb_cur_line_stores =
+            lazy_tb_line || clean_line_plan.as_ref().is_some_and(|p| p.needs_allocas);
+        if emit_tb_cur_line_stores {
+            let init_synced = if clean { decl_line } else { 0 };
             let _ = writeln!(
                 self.body,
                 "  %tb_cur_line = alloca i32, align 4\n\
                  \x20 %tb_synced_line = alloca i32, align 4\n\
                  \x20 store i32 {decl_line}, ptr %tb_cur_line\n\
-                 \x20 store i32 0, ptr %tb_synced_line"
+                 \x20 store i32 {init_synced}, ptr %tb_synced_line"
             );
         }
 
@@ -505,7 +326,7 @@ impl ModuleEmitter {
                 ir_fn.param_types.len()
             );
         }
-        if uses_dyn {
+        if emit_dyn_frame {
             self.body.push_str("  call void @pyc_rt_frame_enter()\n");
         }
 
@@ -547,6 +368,7 @@ impl ModuleEmitter {
             need_deopt,
             emit_tb,
             all_lines_live,
+            emit_tb_cur_line_stores,
             live_setlines: &live_setlines,
             nonzero_floats: &nonzero_floats,
             val_tys: &val_tys,
@@ -569,6 +391,11 @@ impl ModuleEmitter {
             self.body.clear();
             let mut block_line_synced = tb_synced_in.get(&bid).copied().unwrap_or(false);
             let mut last_was_drain = false;
+            let mut may_have_temp = if clean {
+                clean_may_temp_in.get(&bid).copied().unwrap_or(false)
+            } else {
+                true
+            };
 
             let mut inst_idx = 0usize;
             while inst_idx < bb.insts.len() {
@@ -579,6 +406,43 @@ impl ModuleEmitter {
                     }
                     if lazy_tb_line && live_setlines.contains(&inst.result) {
                         block_line_synced = false;
+                    }
+                } else if let Some(ref plan) = clean_line_plan {
+                    match plan.actions.get(&(bid, inst_idx)).copied() {
+                        Some(super::clean::LineSyncAction::Direct(line)) => {
+                            let sync_before = self.body.len();
+                            if plan.needs_allocas {
+                                let _ =
+                                    writeln!(self.body, "  store i32 {line}, ptr %tb_synced_line");
+                            }
+                            let _ =
+                                writeln!(self.body, "  call void @pyc_rt_tb_set_line(i32 {line})");
+                            if let Some(sp) = sp_md {
+                                let loc = self.dbg_loc_md(sp, cur_line);
+                                self.tag_body_with_dbg(sync_before, loc);
+                            }
+                        }
+                        Some(super::clean::LineSyncAction::Dynamic) => {
+                            let sync_before = self.body.len();
+                            let sid = next_tmp(&mut tmp_counter);
+                            let _ = writeln!(
+                                self.body,
+                                "  %tbl_cur_{sid} = load i32, ptr %tb_cur_line\n\
+                                 \x20 %tbl_syn_{sid} = load i32, ptr %tb_synced_line\n\
+                                 \x20 %tbl_ne_{sid} = icmp ne i32 %tbl_cur_{sid}, %tbl_syn_{sid}\n\
+                                 \x20 br i1 %tbl_ne_{sid}, label %tb_sync_do_{sid}, label %tb_sync_done_{sid}\n\
+                                 tb_sync_do_{sid}:\n\
+                                 \x20 store i32 %tbl_cur_{sid}, ptr %tb_synced_line\n\
+                                 \x20 call void @pyc_rt_tb_set_line(i32 %tbl_cur_{sid})\n\
+                                 \x20 br label %tb_sync_done_{sid}\n\
+                                 tb_sync_done_{sid}:"
+                            );
+                            if let Some(sp) = sp_md {
+                                let loc = self.dbg_loc_md(sp, cur_line);
+                                self.tag_body_with_dbg(sync_before, loc);
+                            }
+                        }
+                        _ => {}
                     }
                 } else if lazy_tb_line
                     && !block_line_synced
@@ -628,6 +492,7 @@ impl ModuleEmitter {
                         &mut tmp_counter,
                     );
                     last_was_drain = false;
+                    may_have_temp = true;
                     if let Some(sp) = sp_md {
                         let loc = self.dbg_loc_md(sp, cur_line);
                         self.tag_body_with_dbg(before, loc);
@@ -637,13 +502,26 @@ impl ModuleEmitter {
                 }
 
                 self.emit_inst(inst, &ctx, &mut tmp_counter);
-                if op_may_alloc_temp(&inst.op) {
+                let did_alloc = if clean {
+                    super::clean::op_may_alloc_temp_clean(
+                        inst,
+                        imm_vals,
+                        non_obj_vals,
+                        ir_fn,
+                        ir_module,
+                    )
+                } else {
+                    op_may_alloc_temp(&inst.op)
+                };
+                if did_alloc {
                     last_was_drain = false;
+                    may_have_temp = true;
                 }
 
                 // Deterministic temporary cleanup at statement boundaries where zero Dyn SSA regs are live!
-                if uses_dyn
+                if emit_dyn_frame
                     && !last_was_drain
+                    && (!clean || may_have_temp)
                     && drain_flags
                         .is_some_and(|flags| flags.get(inst_idx).copied().unwrap_or(false))
                 {
@@ -655,6 +533,7 @@ impl ModuleEmitter {
                     if is_stmt_store {
                         self.body.push_str("  call void @pyc_rt_drain_temps()\n");
                         last_was_drain = true;
+                        may_have_temp = false;
                     }
                 }
                 if let Some(sp) = sp_md {
@@ -676,8 +555,9 @@ impl ModuleEmitter {
                         .blocks
                         .get(target.index())
                         .is_some_and(|tb| tb.params.iter().any(|&(_, t)| t == IrType::Dyn));
-                    if uses_dyn
+                    if emit_dyn_frame
                         && !last_was_drain
+                        && (!clean || may_have_temp)
                         && backedge_may_alloc.contains(&(bid, *target))
                         && !edge_carries_dyn
                         && !target_has_dyn_param
@@ -823,7 +703,7 @@ impl ModuleEmitter {
                         let _ =
                             writeln!(self.body, "  call void @pyc_rt_tb_pop_ret(i64 {ret_boxed})");
                     }
-                    if uses_dyn {
+                    if emit_dyn_frame {
                         if ir_fn.return_type == IrType::Dyn && !non_obj_vals.contains(rv) {
                             let tid = next_tmp(&mut tmp_counter);
                             let _ = writeln!(
@@ -919,7 +799,7 @@ impl ModuleEmitter {
             if !use_inner {
                 self.body.push_str("  call void @pyc_rt_signal_deopt()\n");
             }
-            if uses_dyn {
+            if emit_dyn_frame {
                 for (li, decl) in ir_fn.locals.iter().enumerate() {
                     if used_locals[li] && decl.ty == IrType::Dyn {
                         let tid = next_tmp(&mut tmp_counter);

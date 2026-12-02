@@ -56,7 +56,7 @@ pub(crate) fn format_f64_hex(f: f64) -> String {
     format!("0x{:016X}", f.to_bits())
 }
 
-pub(crate) fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
+pub(crate) fn compute_max_pack_len(ir_fn: &IrFunction, ir_module: &pyc_ir::IrModule) -> usize {
     let mut m = 0usize;
     for bb in &ir_fn.blocks {
         for inst in &bb.insts {
@@ -67,7 +67,13 @@ pub(crate) fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
                 IrOp::FastPrint(v) if v.len() > 1 => v.len(),
                 IrOp::CallDyn { args, .. } | IrOp::CallMethod { args, .. } => args.len(),
                 IrOp::CallDirect { func, args } => {
-                    if *func == ir_fn.id && ir_fn.is_pure {
+                    let is_pure_self = *func == ir_fn.id && ir_fn.is_pure;
+                    let needs_epoch_fallback = !ir_module.clean_codegen
+                        || ir_module
+                            .functions
+                            .get(func.index())
+                            .is_none_or(|tf| tf.global_name.is_some());
+                    if is_pure_self || !needs_epoch_fallback {
                         0
                     } else {
                         args.len()

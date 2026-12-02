@@ -82,7 +82,10 @@ impl ModuleEmitter {
             IrOp::SetLine(ln) => {
                 if ctx.emit_tb && ctx.all_lines_live {
                     let _ = writeln!(self.body, "  call void @pyc_rt_tb_set_line(i32 {ln})");
-                } else if ctx.emit_tb && ctx.live_setlines.contains(&inst.result) {
+                } else if ctx.emit_tb
+                    && ctx.emit_tb_cur_line_stores
+                    && ctx.live_setlines.contains(&inst.result)
+                {
                     let _ = writeln!(self.body, "  store i32 {ln}, ptr %tb_cur_line");
                 }
             }
