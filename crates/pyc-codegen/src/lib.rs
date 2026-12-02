@@ -23,8 +23,8 @@ use pyc_source::PythonVersion;
 pub use lower_clif::{
     AotModuleSpec, BundledAsset, CompiledIrHandles, CompiledObject, RuntimeStartupFlags,
     compile_ir_into_module, compile_ir_into_module_ex, compile_ir_to_object,
-    compile_multi_main_object, compile_multi_main_object_ex, compile_sub_module_object,
-    compile_sub_module_object_ex,
+    compile_multi_main_object, compile_multi_main_object_ex, compile_multi_main_object_for_target,
+    compile_sub_module_object, compile_sub_module_object_ex, compile_sub_module_object_for_target,
 };
 
 /// Native code generation backend selectable via `--backend cranelift|llvm`.
@@ -203,7 +203,7 @@ pub fn compile_main_object_with_config(
         frozen: flags.frozen,
     };
     match options.backend {
-        CodegenBackend::Cranelift => compile_multi_main_object_ex(
+        CodegenBackend::Cranelift => compile_multi_main_object_for_target(
             main_ir,
             main_file,
             main_pkg,
@@ -212,6 +212,7 @@ pub fn compile_main_object_with_config(
             options.debug_info,
             &eff_flags,
             assets,
+            options.target_triple.as_deref(),
         ),
         CodegenBackend::Llvm => {
             let specs: Vec<LlvmSubModuleSpec> = sub_modules
@@ -260,12 +261,13 @@ pub fn compile_sub_module_object_with_backend(
     capture_clif: bool,
 ) -> Result<CompiledObject, String> {
     match options.backend {
-        CodegenBackend::Cranelift => compile_sub_module_object_ex(
+        CodegenBackend::Cranelift => compile_sub_module_object_for_target(
             ir_module,
             sym_prefix,
             func_id_offset,
             capture_clif,
             options.debug_info,
+            options.target_triple.as_deref(),
         ),
         CodegenBackend::Llvm => {
             let llvm_cfg = LlvmStartupConfig {
@@ -344,15 +346,23 @@ fn search_runtime_lib(names: &[&str], env_var: &str) -> Result<PathBuf, String> 
     ))
 }
 
-/// Locates `libpyc_runtime.so` (fast shared runtime) or `libpyc_runtime.a` (static archive).
+/// Locates the host shared runtime library (`libpyc_runtime.so` / `libpyc_runtime.dylib` / `pyc_runtime.dll`)
+/// or static archive (`libpyc_runtime.a` / `pyc_runtime.lib`).
 pub fn find_runtime_staticlib() -> Result<PathBuf, String> {
-    search_runtime_lib(&["libpyc_runtime.so", "libpyc_runtime.a"], "PYC_RT_LIB")
+    let host = pyc_sys::TargetSpec::host();
+    let shared = host.runtime_lib_filename(false);
+    let archive = host.runtime_lib_filename(true);
+    let names = [shared.as_str(), archive.as_str()];
+    search_runtime_lib(&names, "PYC_RT_LIB")
 }
 
-/// Strictly locates the static archive `libpyc_runtime.a` for self-contained `pyc bundle` binaries
-/// with zero `libpyc_runtime.so` dynamic library dependency.
+/// Strictly locates the host static archive (`libpyc_runtime.a` / `pyc_runtime.lib`) for self-contained
+/// `pyc bundle` binaries with zero shared runtime dependency.
 pub fn find_runtime_static_archive() -> Result<PathBuf, String> {
-    search_runtime_lib(&["libpyc_runtime.a"], "PYC_RT_STATIC_LIB")
+    let host = pyc_sys::TargetSpec::host();
+    let archive = host.runtime_lib_filename(true);
+    let names = [archive.as_str()];
+    search_runtime_lib(&names, "PYC_RT_STATIC_LIB")
 }
 
 fn find_exe_in_path(names: &[&str]) -> bool {
@@ -399,7 +409,7 @@ pub fn detected_linker_name() -> &'static str {
     detect_fast_linker().unwrap_or("default")
 }
 
-/// Links one or more compiled ELF `.o` files against `libpyc_runtime.{so,a}` into a standalone executable.
+/// Links one or more compiled native object files against the runtime library into a standalone executable.
 pub fn link_objects(
     object_paths: &[&Path],
     runtime_lib: &Path,
@@ -415,6 +425,7 @@ fn invoke_cc_link(
     export_dynamic: bool,
     fuse_ld: Option<&str>,
 ) -> Result<std::process::Output, String> {
+    let host = pyc_sys::TargetSpec::host();
     let mut cmd = Command::new("cc");
     if let Some(ld) = fuse_ld {
         cmd.arg(format!("-fuse-ld={ld}"));
@@ -425,19 +436,28 @@ fn invoke_cc_link(
     cmd.arg(runtime_lib);
     if runtime_lib
         .extension()
-        .is_some_and(|e| e == "so" || e == "dylib")
+        .is_some_and(|e| e == host.shared_lib_ext())
         && let Some(parent) = runtime_lib.parent()
     {
-        cmd.arg(format!("-Wl,-rpath,{}", parent.display()));
+        for flag in host.linker_rpath_flags(&parent.display().to_string()) {
+            cmd.arg(flag);
+        }
     }
     if export_dynamic {
-        cmd.arg("-Wl,--export-dynamic");
+        for flag in host.linker_export_dynamic_flags() {
+            cmd.arg(flag);
+        }
     }
-    cmd.arg("-o")
-        .arg(output_exe)
-        .arg("-lm")
-        .arg("-lpthread")
-        .arg("-ldl");
+    cmd.arg("-o").arg(output_exe);
+    match host.os {
+        pyc_sys::TargetOs::Linux => {
+            cmd.arg("-lm").arg("-lpthread").arg("-ldl");
+        }
+        pyc_sys::TargetOs::MacOs => {
+            cmd.arg("-lm").arg("-lpthread");
+        }
+        pyc_sys::TargetOs::Windows => {}
+    }
     cmd.output()
         .map_err(|e| format!("failed to invoke system linker `cc`: {e}"))
 }

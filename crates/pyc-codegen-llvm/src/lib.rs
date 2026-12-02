@@ -52,7 +52,7 @@ pub struct LlvmStartupConfig {
     pub frozen: bool,
     pub debug_info: bool,
     pub assets: Vec<(String, Vec<u8>)>,
-    /// Optional explicit LLVM target triple (defaults to host `x86_64-unknown-linux-gnu`).
+    /// Optional explicit LLVM target triple (defaults to `pyc_sys::TargetSpec::host()`).
     pub target_triple: Option<String>,
 }
 
@@ -76,7 +76,16 @@ pub struct LlvmFilterOptions {
     pub strip_decls: bool,
 }
 
-const DEFAULT_LLVM_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+fn resolve_llvm_triple(target_triple: Option<&str>) -> String {
+    match pyc_sys::TargetSpec::resolve(target_triple) {
+        Ok(spec) => spec.llvm_triple().to_owned(),
+        Err(_) => target_triple
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| pyc_sys::TargetSpec::host().llvm_triple().to_owned()),
+    }
+}
 
 /// Emits complete LLVM 18 textual IR (`.ll`) for `ir_module` (with `main()` entry point).
 pub fn emit_llvm_ir(
@@ -111,11 +120,8 @@ pub fn emit_llvm_ir_ex(
         };
         ctx.init_debug_info(src_path);
     }
-    let triple = config
-        .target_triple
-        .as_deref()
-        .unwrap_or(DEFAULT_LLVM_TRIPLE);
-    ctx.emit_header_decls(sub_modules, triple);
+    let triple = resolve_llvm_triple(config.target_triple.as_deref());
+    ctx.emit_header_decls(sub_modules, &triple);
 
     // Emit every IR function.
     for func in &ir_module.functions {
@@ -160,11 +166,8 @@ pub fn emit_sub_module_llvm_ir(
     if config.debug_info {
         ctx.init_debug_info(&ir_module.file_name);
     }
-    let triple = config
-        .target_triple
-        .as_deref()
-        .unwrap_or(DEFAULT_LLVM_TRIPLE);
-    ctx.emit_header_decls(&[], triple);
+    let triple = resolve_llvm_triple(config.target_triple.as_deref());
+    ctx.emit_header_decls(&[], &triple);
 
     for func in &ir_module.functions {
         ctx.emit_function(func, ir_module, func_id_offset);
@@ -248,7 +251,8 @@ pub fn emit_llvm_stage(
             if stage == LlvmEmitStage::Optimized {
                 cmd.arg("-emit-llvm");
             }
-            if let Some(ref triple) = config.target_triple {
+            if config.target_triple.is_some() {
+                let triple = resolve_llvm_triple(config.target_triple.as_deref());
                 cmd.arg(format!("--target={triple}"));
             } else {
                 cmd.arg("-march=native");
@@ -538,7 +542,8 @@ fn compile_ll_text_to_object(
     let clang = std::env::var("PYC_CLANG").unwrap_or_else(|_| "clang".to_owned());
     let mut cmd = Command::new(&clang);
     cmd.arg("-O3").arg("-c").arg("-Wno-override-module");
-    if let Some(ref triple) = config.target_triple {
+    if config.target_triple.is_some() {
+        let triple = resolve_llvm_triple(config.target_triple.as_deref());
         cmd.arg(format!("--target={triple}"));
     } else {
         cmd.arg("-march=native");

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/pyc-source",
+    "crates/pyc-sys",
     "crates/pyc-diagnostics",
     "crates/pyc-ast",
     "crates/pyc-lexer",
@@ -46,6 +47,7 @@ dbg_macro = "deny"
 
 [workspace.dependencies]
 pyc-source = { path = "crates/pyc-source" }
+pyc-sys = { path = "crates/pyc-sys" }
 pyc-diagnostics = { path = "crates/pyc-diagnostics" }
 pyc-ast = { path = "crates/pyc-ast" }
 pyc-lexer = { path = "crates/pyc-lexer" }
@@ -65,7 +67,7 @@ pyc-linker = { path = "crates/pyc-linker" }
 pyc-bindgen = { path = "crates/pyc-bindgen" }
 pyc-cc = { path = "crates/pyc-cc" }
 
-cranelift-codegen = "0.138"
+cranelift-codegen = { version = "0.138", features = ["x86", "arm64"] }
 cranelift-frontend = "0.138"
 cranelift-jit = "0.138"
 cranelift-module = "0.138"
@@ -76,7 +78,7 @@ gimli = { version = "0.33", default-features = false, features = ["write", "std"
 libc = "0.2"
 num-bigint = "0.4"
 num-traits = "0.2"
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "write", "std"] }
+object = { version = "0.40", default-features = false, features = ["read_core", "elf", "macho", "coff", "write", "std"] }
 rustc-hash = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2"

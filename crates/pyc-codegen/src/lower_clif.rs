@@ -71,7 +71,11 @@ pub struct CompiledIrHandles {
     pub debug_funcs: Vec<crate::dwarf::DebugFuncRecord>,
 }
 
-fn make_host_object_module(module_name: &str) -> Result<(ObjectModule, Type), String> {
+fn make_target_object_module(
+    module_name: &str,
+    target_triple: Option<&str>,
+) -> Result<(ObjectModule, Type), String> {
+    let spec = pyc_sys::TargetSpec::resolve(target_triple)?;
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")
@@ -79,8 +83,16 @@ fn make_host_object_module(module_name: &str) -> Result<(ObjectModule, Type), St
     flag_builder
         .set("is_pic", "true")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
-    let isa_builder =
-        cranelift_native::builder().map_err(|e| format!("unsupported host ISA: {e}"))?;
+    let isa_builder = if spec.is_host() {
+        cranelift_native::builder().map_err(|e| format!("unsupported host ISA: {e}"))?
+    } else {
+        cranelift_codegen::isa::lookup_by_name(spec.cranelift_triple()).map_err(|e| {
+            format!(
+                "unsupported Cranelift cross-target '{}': {e}",
+                spec.cranelift_triple()
+            )
+        })?
+    };
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("cranelift ISA finish error: {e}"))?;
@@ -284,7 +296,26 @@ pub fn compile_sub_module_object_ex(
     capture_clif: bool,
     debug_info: bool,
 ) -> Result<CompiledObject, String> {
-    let (mut obj_module, ptr_ty) = make_host_object_module(&ir_module.name)?;
+    compile_sub_module_object_for_target(
+        ir_module,
+        sym_prefix,
+        func_id_offset,
+        capture_clif,
+        debug_info,
+        None,
+    )
+}
+
+/// Compiles a non-main Python sub-module for an explicit target triple (defaults to host).
+pub fn compile_sub_module_object_for_target(
+    ir_module: &IrModule,
+    sym_prefix: &str,
+    func_id_offset: u32,
+    capture_clif: bool,
+    debug_info: bool,
+    target_triple: Option<&str>,
+) -> Result<CompiledObject, String> {
+    let (mut obj_module, ptr_ty) = make_target_object_module(&ir_module.name, target_triple)?;
     let handles = compile_ir_into_module_ex(
         ir_module,
         &mut obj_module,
@@ -337,7 +368,7 @@ pub fn compile_sub_module_object_ex(
     }
     let object_bytes = product
         .emit()
-        .map_err(|e| format!("ELF object emit error: {e}"))?;
+        .map_err(|e| format!("object emit error: {e}"))?;
     Ok(CompiledObject {
         object_bytes,
         clif_ir: handles.clif_ir,
@@ -352,7 +383,7 @@ pub fn compile_multi_main_object(
     sub_modules: &[AotModuleSpec],
     capture_clif: bool,
 ) -> Result<CompiledObject, String> {
-    compile_multi_main_object_ex(
+    compile_multi_main_object_for_target(
         main_ir,
         main_file,
         main_pkg,
@@ -361,6 +392,7 @@ pub fn compile_multi_main_object(
         false,
         &RuntimeStartupFlags::default(),
         &[],
+        None,
     )
 }
 
@@ -376,7 +408,33 @@ pub fn compile_multi_main_object_ex(
     flags: &RuntimeStartupFlags,
     assets: &[BundledAsset],
 ) -> Result<CompiledObject, String> {
-    let (mut obj_module, ptr_ty) = make_host_object_module(&main_ir.name)?;
+    compile_multi_main_object_for_target(
+        main_ir,
+        main_file,
+        main_pkg,
+        sub_modules,
+        capture_clif,
+        debug_info,
+        flags,
+        assets,
+        None,
+    )
+}
+
+/// Compiles `__main__` plus C `main()` startup glue for an explicit target triple (defaults to host).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_multi_main_object_for_target(
+    main_ir: &IrModule,
+    main_file: &str,
+    main_pkg: &str,
+    sub_modules: &[AotModuleSpec],
+    capture_clif: bool,
+    debug_info: bool,
+    flags: &RuntimeStartupFlags,
+    assets: &[BundledAsset],
+    target_triple: Option<&str>,
+) -> Result<CompiledObject, String> {
+    let (mut obj_module, ptr_ty) = make_target_object_module(&main_ir.name, target_triple)?;
     let handles = compile_ir_into_module_ex(
         main_ir,
         &mut obj_module,

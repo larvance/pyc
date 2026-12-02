@@ -1014,6 +1014,7 @@ dependencies = [
  "pyc-rt",
  "pyc-sema",
  "pyc-source",
+ "pyc-sys",
  "rustc-hash",
 ]
 
@@ -1023,6 +1024,7 @@ version = "0.1.0"
 dependencies = [
  "pyc-ir",
  "pyc-rt",
+ "pyc-sys",
  "rustc-hash",
 ]
 
@@ -1182,6 +1184,13 @@ dependencies = [
  "rustls-pemfile",
  "rustls-pki-types",
  "webpki-roots",
+]
+
+[[package]]
+name = "pyc-sys"
+version = "0.1.0"
+dependencies = [
+ "pyc-source",
 ]
 
 [[package]]

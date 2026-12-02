@@ -23,4 +23,5 @@ pyc-pgo.workspace = true
 pyc-rt.workspace = true
 pyc-sema.workspace = true
 pyc-source.workspace = true
+pyc-sys.workspace = true
 rustc-hash.workspace = true
