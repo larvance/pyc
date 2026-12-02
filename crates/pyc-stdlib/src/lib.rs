@@ -1,17 +1,21 @@
 //! Phase 9 Core Standard Library (`pyc-stdlib`): pure-safe Rust implementations of essential
 //! Python standard library modules plus isolated FFI shims for `zlib` (`libz`) and `ctypes` (`libffi`).
 
+mod archive_mod;
 mod asyncio_mod;
 mod codecs_mod;
 mod collections_mod;
 mod ctypes_ffi;
 mod data_mod;
+mod datetime_mod;
 mod introspect_mod;
 mod io_mod;
 mod iter_func_mod;
 mod os_mod;
+mod pickle_logging_mod;
 mod re_mod;
 mod selectors_mod;
+mod sqlite_ffi;
 mod ssl_mod;
 mod sys_net_mod;
 mod zlib_ffi;
@@ -58,6 +62,20 @@ fn stdlib_import_hook(name: &str) -> Option<PyVal> {
         "fractions" => Some(data_mod::build_fractions_module()),
         "enum" => Some(data_mod::build_enum_module()),
         "dataclasses" => Some(data_mod::build_dataclasses_module()),
+        "datetime" | "_datetime" => Some(datetime_mod::build_datetime_module(name)),
+        "zoneinfo" | "_zoneinfo" => Some(datetime_mod::build_zoneinfo_module(name)),
+        "calendar" => Some(datetime_mod::build_calendar_module()),
+        "gzip" => Some(archive_mod::build_gzip_module()),
+        "bz2" => Some(archive_mod::build_bz2_module(name)),
+        "lzma" | "_lzma" => Some(archive_mod::build_lzma_module(name)),
+        "compression" => Some(archive_mod::build_compression_pkg_module()),
+        "compression.zstd" | "zstd" => Some(archive_mod::build_zstd_module(name)),
+        "zipfile" => Some(archive_mod::build_zipfile_module()),
+        "tarfile" => Some(archive_mod::build_tarfile_module()),
+        "pickle" | "_pickle" => Some(pickle_logging_mod::build_pickle_module(name)),
+        "logging" => Some(pickle_logging_mod::build_logging_module()),
+        "decimal" => Some(pickle_logging_mod::build_decimal_module(name)),
+        "sqlite3" => Some(sqlite_ffi::build_sqlite3_module(name)),
         "re" | "_sre" => Some(re_mod::build_re_module(name)),
         "socket" | "_socket" => Some(sys_net_mod::build_socket_module(name)),
         "select" => Some(selectors_mod::build_select_module()),
@@ -316,4 +334,36 @@ where
 
 pub(crate) fn collect_seq(v: PyVal) -> Vec<PyVal> {
     ops::collect_iterable(v)
+}
+
+pub(crate) fn py_not_implemented() -> PyVal {
+    with_rt(|rt| rt.not_implemented)
+}
+
+pub(crate) fn is_stop_iteration_exc() -> bool {
+    if !ops::has_exc() {
+        return false;
+    }
+    let exc = ops::get_exc();
+    exc.as_obj()
+        .and_then(|id| {
+            pyc_rt::arena::with_obj(id, |o| match o {
+                PyObject::Exception(e) => e.type_name == "StopIteration",
+                _ => false,
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn py_type_name(v: PyVal) -> String {
+    let cls = with_rt(|rt| rt.type_of(v));
+    cls.as_obj()
+        .and_then(|id| {
+            pyc_rt::arena::with_obj(id, |o| match o {
+                PyObject::Class(c) => Some(c.name.clone()),
+                _ => None,
+            })
+            .flatten()
+        })
+        .unwrap_or_else(|| "object".to_owned())
 }

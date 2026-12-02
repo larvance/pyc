@@ -399,6 +399,21 @@ fn is_native_runtime_module(name: &str) -> bool {
             | "bz2"
             | "_sqlite3"
             | "sqlite3"
+            | "datetime"
+            | "_datetime"
+            | "zoneinfo"
+            | "_zoneinfo"
+            | "calendar"
+            | "gzip"
+            | "lzma"
+            | "_lzma"
+            | "compression"
+            | "zstd"
+            | "zipfile"
+            | "tarfile"
+            | "pickle"
+            | "_pickle"
+            | "logging"
     )
 }
 
