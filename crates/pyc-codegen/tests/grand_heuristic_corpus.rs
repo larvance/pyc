@@ -775,3 +775,127 @@ fn heuristic_corpus_80_examples_parity_and_llvm_metrics() {
         total_t2.thunks
     );
 }
+
+#[test]
+fn static_error_detection_and_zero_false_positives() {
+    use pyc_codegen::StaticErrorMode;
+
+    // 1. ZERO false positives across all 76 non-uncaught-error corpus programs at BOTH Tier 1 & Tier 2!
+    let uncaught_error_cases = [
+        "03_type_error_str_int",
+        "62_assert_false_err",
+        "77_zero_trip_loop_nameerr",
+        "79_del_global_nameerr",
+    ];
+    for tier in [OptTier::Default, OptTier::Aggressive] {
+        for case in CORPUS {
+            if uncaught_error_cases.contains(&case.name) {
+                continue;
+            }
+            let mut opt_config = OptConfig::from_tier(tier);
+            opt_config.static_errors = StaticErrorMode::Error;
+            let opts = AotOptions {
+                opt_config,
+                ..AotOptions::default()
+            };
+            let res = frontend_to_ir(case.name, case.src.as_bytes(), opts);
+            assert!(
+                res.is_ok(),
+                "FALSE POSITIVE static error on '{}' (tier {:?}): {:?}",
+                case.name,
+                tier,
+                res.err()
+            );
+        }
+    }
+
+    // 2. 100% detection of mathematically proven uncaught built-in errors at BOTH Tier 1 & Tier 2!
+    let sure_errors: &[(&str, &str, &str)] = &[
+        (
+            "str_plus_int",
+            "x = 5\ny = 'hello'\nprint(y + x)\n",
+            "E4001",
+        ),
+        ("int_div_zero", "x = 10 / 0\nprint(x)\n", "E4004"),
+        ("int_floordiv_zero", "x = 10 // 0\nprint(x)\n", "E4004"),
+        ("call_int", "x = 42\nx()\n", "E4002"),
+        ("subscript_int", "x = 42\nprint(x[0])\n", "E4002"),
+        ("iter_int", "for x in 42:\n    print(x)\n", "E4002"),
+        ("len_int", "print(len(42))\n", "E4002"),
+        (
+            "arity_mismatch",
+            "def f(a, b):\n    return a + b\nprint(f(1))\n",
+            "E4003",
+        ),
+        ("str_oob", "s = 'abc'\nprint(s[5])\n", "E4005"),
+        ("dict_missing_key", "d = {'a': 1}\nprint(d['b'])\n", "E4005"),
+        ("undef_global", "print(definitely_undefined_var)\n", "E4006"),
+        ("del_global", "x = 5\ndel x\nprint(x)\n", "E4006"),
+    ];
+    for tier in [OptTier::Default, OptTier::Aggressive] {
+        for &(name, src, expected_code) in sure_errors {
+            let mut opt_config = OptConfig::from_tier(tier);
+            opt_config.static_errors = StaticErrorMode::Error;
+            let opts = AotOptions {
+                opt_config,
+                ..AotOptions::default()
+            };
+            let err = frontend_to_ir(name, src.as_bytes(), opts).err();
+            assert!(
+                err.as_ref().is_some_and(|e| e.contains(expected_code)),
+                "expected {expected_code} on '{name}' (tier {:?}), got: {:?}",
+                tier,
+                err
+            );
+        }
+    }
+
+    // 3. Zero false positives on dead branches, unknown dynamic args, and try/except-caught errors!
+    let safe_cases: &[(&str, &str)] = &[
+        (
+            "dead_if_false",
+            "if False:\n    print('a' + 1)\nprint('ok')\n",
+        ),
+        (
+            "unknown_params",
+            "def add(x, y):\n    return x + y\nprint(add(1, 2))\n",
+        ),
+        (
+            "caught_typeerr",
+            "try:\n    print('a' + 1)\nexcept TypeError:\n    print('caught')\n",
+        ),
+        (
+            "caught_div0",
+            "try:\n    x = 1 // 0\nexcept ZeroDivisionError:\n    print('caught')\n",
+        ),
+        (
+            "user_class_dunder",
+            "class A:\n    def __add__(self, o):\n        return 99\nprint(A() + 'x')\n",
+        ),
+        (
+            "mutated_dict_safe",
+            "d = {'a': 1}\nd['b'] = 2\nprint(d['b'])\n",
+        ),
+        (
+            "mutated_list_safe",
+            "xs = [1]\nxs.append(2)\nprint(xs[1])\n",
+        ),
+    ];
+    for tier in [OptTier::Default, OptTier::Aggressive] {
+        for &(name, src) in safe_cases {
+            let mut opt_config = OptConfig::from_tier(tier);
+            opt_config.static_errors = StaticErrorMode::Error;
+            let opts = AotOptions {
+                opt_config,
+                ..AotOptions::default()
+            };
+            let res = frontend_to_ir(name, src.as_bytes(), opts);
+            assert!(
+                res.is_ok(),
+                "FALSE POSITIVE on safe case '{name}' (tier {:?}): {:?}",
+                tier,
+                res.err()
+            );
+        }
+    }
+}
