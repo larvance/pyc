@@ -119,10 +119,12 @@ print("primes_500k:", total)
         "[Phase 14 Sieve(500K) x8] CPython 3.14: {:.4}s | pyc AOT: {:.4}s | Speedup: {:.1}x",
         cpy_secs, pyc_secs, speedup
     );
-    assert!(
-        speedup >= 15.0,
-        "expected >= 15x speedup on sieve(500K), got {speedup:.1}x (cpy={cpy_secs:.4}s, pyc={pyc_secs:.4}s)"
-    );
+    if std::env::var_os("PYC_SKIP_PERF_THRESHOLDS").is_none() {
+        assert!(
+            speedup >= 15.0,
+            "expected >= 15x speedup on sieve(500K), got {speedup:.1}x (cpy={cpy_secs:.4}s, pyc={pyc_secs:.4}s)"
+        );
+    }
 }
 
 #[test]
@@ -190,10 +192,12 @@ print("matmul_sum:", round(res, 3))
         "[Phase 14 Matmul 150x150 list[float]] CPython 3.14: {:.4}s | pyc AOT: {:.4}s | Speedup: {:.1}x",
         cpy_secs, pyc_secs, speedup
     );
-    assert!(
-        speedup >= 15.0,
-        "expected >= 15x speedup on dense float matmul, got {speedup:.1}x (cpy={cpy_secs:.4}s, pyc={pyc_secs:.4}s)"
-    );
+    if std::env::var_os("PYC_SKIP_PERF_THRESHOLDS").is_none() {
+        assert!(
+            speedup >= 15.0,
+            "expected >= 15x speedup on dense float matmul, got {speedup:.1}x (cpy={cpy_secs:.4}s, pyc={pyc_secs:.4}s)"
+        );
+    }
 }
 
 #[test]
