@@ -125,6 +125,7 @@ print('DECODED_OK', len(cases))
     );
 
     let out = Command::new("/usr/bin/python3.14")
+        .arg("-B")
         .arg("-c")
         .arg(&py_check)
         .arg(&gdb_script)
