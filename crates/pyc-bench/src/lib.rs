@@ -6,6 +6,7 @@
 
 pub mod benchmarks;
 pub mod ecosystem;
+pub mod libtest_runner;
 pub mod parity;
 
 use std::fmt::Write as _;
@@ -22,6 +23,7 @@ pub use benchmarks::{MACRO_BENCHMARKS, MacroBenchmark};
 pub use ecosystem::{
     EcosystemReport, WheelCompatResult, format_ecosystem_markdown, run_ecosystem_harness,
 };
+pub use libtest_runner::{LibtestCaseResult, LibtestScorecard, LibtestStatus, run_libtest_harness};
 pub use parity::{PARITY_SUITES, ParitySuite};
 
 static WORK_SEQ: AtomicU64 = AtomicU64::new(1);

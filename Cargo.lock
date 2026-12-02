@@ -934,8 +934,13 @@ name = "pyc-bench"
 version = "0.1.0"
 dependencies = [
  "pyc-codegen",
+ "pyc-ir",
+ "pyc-lexer",
  "pyc-linker",
+ "pyc-opt",
+ "pyc-parser",
  "pyc-pgo",
+ "pyc-sema",
  "pyc-source",
 ]
 

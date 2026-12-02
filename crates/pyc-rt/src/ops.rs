@@ -3236,6 +3236,83 @@ pub fn py_getattr(obj: PyVal, name: &str) -> PyVal {
             return rt.type_of(obj);
         }
         let Some(oid) = obj.as_obj() else {
+            if let Some(f) = obj.as_float() {
+                match name {
+                    "real" => return obj,
+                    "imag" => return PyVal::from_float(0.0),
+                    "conjugate" => {
+                        return rt.alloc(PyObject::NativeFn {
+                            name: "conjugate".to_owned(),
+                            func: crate::heap::NativeFnWrapper(std::sync::Arc::new(move |_, _| {
+                                PyVal::from_float(f)
+                            })),
+                        });
+                    }
+                    "is_integer" => {
+                        return rt.alloc(PyObject::NativeFn {
+                            name: "is_integer".to_owned(),
+                            func: crate::heap::NativeFnWrapper(std::sync::Arc::new(move |_, _| {
+                                PyVal::from_bool(f.is_finite() && f.fract() == 0.0)
+                            })),
+                        });
+                    }
+                    "as_integer_ratio" => {
+                        return rt.alloc(PyObject::NativeFn {
+                            name: "as_integer_ratio".to_owned(),
+                            func: crate::heap::NativeFnWrapper(std::sync::Arc::new(move |_, _| {
+                                if f.is_nan() {
+                                    return crate::heap::raise_msg(
+                                        "ValueError",
+                                        "cannot convert NaN to integer ratio",
+                                    );
+                                }
+                                if f.is_infinite() {
+                                    return crate::heap::raise_msg(
+                                        "OverflowError",
+                                        "cannot convert Infinity to integer ratio",
+                                    );
+                                }
+                                if f == 0.0 {
+                                    return crate::heap::alloc(PyObject::Tuple(vec![
+                                        crate::heap::make_int(0),
+                                        crate::heap::make_int(1),
+                                    ]));
+                                }
+                                let bits = f.to_bits();
+                                let neg = (bits >> 63) != 0;
+                                let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+                                let raw_frac = bits & 0x000F_FFFF_FFFF_FFFF;
+                                let (mut mant, mut exp) = if raw_exp == 0 {
+                                    (raw_frac, -1074i32)
+                                } else {
+                                    (raw_frac | (1u64 << 52), raw_exp - 1075)
+                                };
+                                let tz = mant.trailing_zeros();
+                                mant >>= tz;
+                                exp += tz as i32;
+                                let (num_bi, den_bi) = if exp >= 0 {
+                                    let mut n = BigInt::from(mant) << (exp as usize);
+                                    if neg {
+                                        n = -n;
+                                    }
+                                    (n, BigInt::from(1u8))
+                                } else {
+                                    let mut n = BigInt::from(mant);
+                                    if neg {
+                                        n = -n;
+                                    }
+                                    (n, BigInt::from(1u8) << ((-exp) as usize))
+                                };
+                                crate::heap::alloc(PyObject::Tuple(vec![
+                                    crate::heap::make_bigint(num_bi),
+                                    crate::heap::make_bigint(den_bi),
+                                ]))
+                            })),
+                        });
+                    }
+                    _ => {}
+                }
+            }
             return rt.raise_msg(
                 "AttributeError",
                 format!("object has no attribute '{name}'"),

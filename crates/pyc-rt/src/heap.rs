@@ -85,6 +85,7 @@ pub enum BuiltinId {
     MathFactorial,
     MathIsNan,
     MathIsInf,
+    MathIsFinite,
     // Time module builtins
     TimePerfCounter,
     TimeTime,

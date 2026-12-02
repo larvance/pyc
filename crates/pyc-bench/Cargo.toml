@@ -12,3 +12,10 @@ pyc-codegen.workspace = true
 pyc-linker.workspace = true
 pyc-pgo.workspace = true
 pyc-source.workspace = true
+
+[dev-dependencies]
+pyc-ir.workspace = true
+pyc-lexer.workspace = true
+pyc-opt.workspace = true
+pyc-parser.workspace = true
+pyc-sema.workspace = true

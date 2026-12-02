@@ -25,6 +25,7 @@ members = [
     "crates/pyc-cli",
     "crates/pyc-bench",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

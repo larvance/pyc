@@ -656,6 +656,10 @@ pub fn try_import_core_module(name: &str) -> Option<PyVal> {
                         "isinf".to_owned(),
                         rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsInf)),
                     ),
+                    (
+                        "isfinite".to_owned(),
+                        rt.alloc(PyObject::BuiltinFn(BuiltinId::MathIsFinite)),
+                    ),
                 ];
                 rt.alloc(PyObject::Module {
                     name: "math".to_owned(),
@@ -1610,28 +1614,56 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 if is_dict {
                     ops::py_dict_update(dict, src);
                 } else {
-                    let pairs = ops::collect_iterable(src);
-                    if ops::has_exc() {
-                        return PyVal::NONE;
-                    }
-                    for p in pairs {
-                        let kv = ops::collect_iterable(p);
+                    let kf_raw = ops::py_getattr(src, "keys");
+                    let keys_fn = if ops::has_exc() {
+                        ops::clear_exc();
+                        None
+                    } else {
+                        Some(kf_raw)
+                    };
+                    if let Some(kf) = keys_fn {
+                        let ks_iter = ops::call_value(kf, &[], &[]);
                         if ops::has_exc() {
                             return PyVal::NONE;
                         }
-                        if kv.len() == 2 {
-                            ops::py_dict_set(dict, kv[0], kv[1]);
+                        let ks = ops::collect_iterable(ks_iter);
+                        if ops::has_exc() {
+                            return PyVal::NONE;
+                        }
+                        for k in ks {
+                            let v = ops::py_getitem(src, k);
                             if ops::has_exc() {
                                 return PyVal::NONE;
                             }
-                        } else {
-                            return crate::heap::raise_msg(
-                                "ValueError",
-                                format!(
-                                    "dictionary update sequence element has length {}; 2 is required",
-                                    kv.len()
-                                ),
-                            );
+                            ops::py_dict_set(dict, k, v);
+                            if ops::has_exc() {
+                                return PyVal::NONE;
+                            }
+                        }
+                    } else {
+                        let pairs = ops::collect_iterable(src);
+                        if ops::has_exc() {
+                            return PyVal::NONE;
+                        }
+                        for p in pairs {
+                            let kv = ops::collect_iterable(p);
+                            if ops::has_exc() {
+                                return PyVal::NONE;
+                            }
+                            if kv.len() == 2 {
+                                ops::py_dict_set(dict, kv[0], kv[1]);
+                                if ops::has_exc() {
+                                    return PyVal::NONE;
+                                }
+                            } else {
+                                return crate::heap::raise_msg(
+                                    "ValueError",
+                                    format!(
+                                        "dictionary update sequence element has length {}; 2 is required",
+                                        kv.len()
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -2443,6 +2475,13 @@ pub fn call_builtin(id: BuiltinId, args: &[PyVal], kw: &[(String, PyVal)]) -> Py
                 .and_then(|&v| crate::heap::as_f64(v))
                 .unwrap_or(0.0);
             PyVal::from_bool(x.is_infinite())
+        }
+        BuiltinId::MathIsFinite => {
+            let x = args
+                .first()
+                .and_then(|&v| crate::heap::as_f64(v))
+                .unwrap_or(0.0);
+            PyVal::from_bool(x.is_finite())
         }
         BuiltinId::TimePerfCounter => {
             thread_local! {

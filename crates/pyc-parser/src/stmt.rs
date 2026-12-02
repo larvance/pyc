@@ -1301,8 +1301,14 @@ impl Parser<'_> {
                     "expected 'case' block inside 'match' statement",
                     r,
                 );
+                let before = self.pos;
                 self.recover_to_stmt_end();
                 let _ = self.eat(TokenKind::Newline);
+                if self.pos == before
+                    && !matches!(self.current_kind(), TokenKind::Dedent | TokenKind::Eof)
+                {
+                    self.bump();
+                }
                 continue;
             }
             self.bump(); // 'case'

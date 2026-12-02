@@ -1,0 +1,41 @@
+[package]
+name = "pyc-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pyc-capi = { path = "../crates/pyc-capi" }
+pyc-ir = { path = "../crates/pyc-ir" }
+pyc-lexer = { path = "../crates/pyc-lexer" }
+pyc-opt = { path = "../crates/pyc-opt" }
+pyc-parser = { path = "../crates/pyc-parser" }
+pyc-rt = { path = "../crates/pyc-rt" }
+pyc-sema = { path = "../crates/pyc-sema" }
+pyc-source = { path = "../crates/pyc-source" }
+pyc-stdlib = { path = "../crates/pyc-stdlib" }
+
+[[bin]]
+name = "fuzz_frontend"
+path = "fuzz_targets/fuzz_frontend.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_runtime_eval"
+path = "fuzz_targets/fuzz_runtime_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_capi_abi"
+path = "fuzz_targets/fuzz_capi_abi.rs"
+test = false
+doc = false
+bench = false
