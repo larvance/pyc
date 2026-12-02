@@ -7,7 +7,10 @@ use pyc_ir::{CmpKind, IrInst, IrOp, IrType, MathBinaryOp, MathUnaryOp};
 
 use crate::helpers::{format_f64_hex, llvm_ty, next_tmp};
 
-use super::{InstEmitCtx, ModuleEmitter};
+use super::{
+    InstEmitCtx, ModuleEmitter, NAN_CANONICAL_NAN, NAN_PAYLOAD_MASK, NAN_QNAN_MASK, NAN_TAG_BOOL,
+    NAN_TAG_INT, NAN_TAG_MASK, NAN_VAL_FALSE, NAN_VAL_TRUE,
+};
 
 impl ModuleEmitter {
     pub(super) fn emit_inst(&mut self, inst: &IrInst, ctx: &InstEmitCtx<'_>, tmp: &mut u32) {
@@ -98,8 +101,8 @@ impl ModuleEmitter {
                      \x20 %bi_ok_{id} = icmp eq i64 %bi_sext_{id}, {x}\n\
                      \x20 br i1 %bi_ok_{id}, label %bi_fast_{id}, label %bi_slow_{id}\n\
                      bi_fast_{id}:\n\
-                     \x20 %bi_pay_{id} = and i64 {x}, 281474976710655\n\
-                     \x20 %bi_fv_{id} = or i64 %bi_pay_{id}, -1688849860263936\n\
+                     \x20 %bi_pay_{id} = and i64 {x}, {NAN_PAYLOAD_MASK}\n\
+                     \x20 %bi_fv_{id} = or i64 %bi_pay_{id}, {NAN_TAG_INT}\n\
                      \x20 br label %bi_done_{id}\n\
                      bi_slow_{id}:\n\
                      \x20 %bi_sv_{id} = call i64 @pyc_rt_box_int(i64 {x})\n\
@@ -113,8 +116,8 @@ impl ModuleEmitter {
                 let id = next_tmp(tmp);
                 let _ = writeln!(
                     self.body,
-                    "  %ui_m_{id} = and i64 {x}, -281474976710656\n\
-                     \x20 %ui_ok_{id} = icmp eq i64 %ui_m_{id}, -1688849860263936\n\
+                    "  %ui_m_{id} = and i64 {x}, {NAN_TAG_MASK}\n\
+                     \x20 %ui_ok_{id} = icmp eq i64 %ui_m_{id}, {NAN_TAG_INT}\n\
                      \x20 br i1 %ui_ok_{id}, label %ui_fast_{id}, label %ui_slow_{id}\n\
                      ui_fast_{id}:\n\
                      \x20 %ui_shl_{id} = shl i64 {x}, 16\n\
@@ -137,7 +140,7 @@ impl ModuleEmitter {
                     self.body,
                     "  %bf_bits_{id} = bitcast double {x} to i64\n\
                      \x20 %bf_nan_{id} = fcmp uno double {x}, {x}\n\
-                     \x20 {r} = select i1 %bf_nan_{id}, i64 9221120237041090560, i64 %bf_bits_{id}"
+                     \x20 {r} = select i1 %bf_nan_{id}, i64 {NAN_CANONICAL_NAN}, i64 %bf_bits_{id}"
                 );
             }
             IrOp::UnboxFloat(a) => {
@@ -145,8 +148,8 @@ impl ModuleEmitter {
                 let id = next_tmp(tmp);
                 let _ = writeln!(
                     self.body,
-                    "  %uf_m_{id} = and i64 {x}, -2251799813685248\n\
-                     \x20 %uf_ok_{id} = icmp ne i64 %uf_m_{id}, -2251799813685248\n\
+                    "  %uf_m_{id} = and i64 {x}, {NAN_QNAN_MASK}\n\
+                     \x20 %uf_ok_{id} = icmp ne i64 %uf_m_{id}, {NAN_QNAN_MASK}\n\
                      \x20 br i1 %uf_ok_{id}, label %uf_fast_{id}, label %uf_slow_{id}\n\
                      uf_fast_{id}:\n\
                      \x20 %uf_fv_{id} = bitcast i64 {x} to double\n\
@@ -167,7 +170,7 @@ impl ModuleEmitter {
                 let _ = writeln!(
                     self.body,
                     "  %bb_nz_{id} = icmp ne i8 {x}, 0\n\
-                     \x20 {r} = select i1 %bb_nz_{id}, i64 -1970324836974591, i64 -1970324836974592"
+                     \x20 {r} = select i1 %bb_nz_{id}, i64 {NAN_VAL_TRUE}, i64 {NAN_VAL_FALSE}"
                 );
             }
             IrOp::UnboxBool(a) => {
@@ -175,8 +178,8 @@ impl ModuleEmitter {
                 let id = next_tmp(tmp);
                 let _ = writeln!(
                     self.body,
-                    "  %ub_m_{id} = and i64 {x}, -281474976710656\n\
-                     \x20 %ub_ok_{id} = icmp eq i64 %ub_m_{id}, -1970324836974592\n\
+                    "  %ub_m_{id} = and i64 {x}, {NAN_TAG_MASK}\n\
+                     \x20 %ub_ok_{id} = icmp eq i64 %ub_m_{id}, {NAN_TAG_BOOL}\n\
                      \x20 br i1 %ub_ok_{id}, label %ub_fast_{id}, label %ub_slow_{id}\n\
                      ub_fast_{id}:\n\
                      \x20 %ub_b_{id} = and i64 {x}, 1\n\
@@ -463,8 +466,8 @@ impl ModuleEmitter {
                      \x20 %ci_fit_{id} = icmp eq i64 %ci_sext_{id}, %ci_v_{id}\n\
                      \x20 br i1 %ci_fit_{id}, label %ci_inl_{id}, label %ci_box_{id}\n\
                      ci_inl_{id}:\n\
-                     \x20 %ci_pay_{id} = and i64 %ci_v_{id}, 281474976710655\n\
-                     \x20 %ci_iv_{id} = or i64 %ci_pay_{id}, -1688849860263936\n\
+                     \x20 %ci_pay_{id} = and i64 %ci_v_{id}, {NAN_PAYLOAD_MASK}\n\
+                     \x20 %ci_iv_{id} = or i64 %ci_pay_{id}, {NAN_TAG_INT}\n\
                      \x20 br label %ci_done_{id}\n\
                      ci_box_{id}:\n\
                      \x20 %ci_bv_{id} = call i64 @pyc_rt_box_int(i64 %ci_v_{id})\n\

@@ -12,12 +12,16 @@
 //!   - `TAG_SENTINEL` (4): internal `STOP_ITER` sentinel
 
 /// Negative quiet-NaN prefix (`sign=1`, `exp=0x7FF`, `quiet=1`).
-const QNAN_MASK: u64 = 0xFFF8_0000_0000_0000;
+pub const QNAN_MASK: u64 = 0xFFF8_0000_0000_0000;
 /// Positive quiet-NaN canonical float NaN (never collides with `QNAN_MASK`).
-const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
-const TAG_SHIFT: u32 = 48;
+pub const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
+/// Bit shift of the 3-bit NaN-boxing tag inside bits `48..=50`.
+pub const TAG_SHIFT: u32 = 48;
 const TAG_MASK: u64 = 0x7;
-const PAYLOAD_MASK: u64 = (1u64 << 48) - 1;
+/// Mask covering the 48-bit inline NaN-boxing payload (`0x0000_FFFF_FFFF_FFFF`).
+pub const PAYLOAD_MASK: u64 = (1u64 << 48) - 1;
+/// Mask isolating the upper 16 NaN-boxing tag bits (`0xFFFF_0000_0000_0000`).
+pub const TAG_MASK_BITS: u64 = 0xFFFF_0000_0000_0000;
 
 const TAG_NONE: u64 = 0;
 const TAG_BOOL: u64 = 1;
@@ -26,6 +30,13 @@ const TAG_OBJ: u64 = 3;
 const TAG_SENTINEL: u64 = 4;
 #[allow(dead_code)]
 const TAG_FOREIGN: u64 = 5;
+
+/// Upper-16-bit tag prefix for NaN-boxed `bool` (`0xFFF9_0000_0000_0000`).
+pub const TAG_BOOL_PREFIX: u64 = QNAN_MASK | (TAG_BOOL << TAG_SHIFT);
+/// Upper-16-bit tag prefix for NaN-boxed inline `int` (`0xFFFA_0000_0000_0000`).
+pub const TAG_INT_PREFIX: u64 = QNAN_MASK | (TAG_INT << TAG_SHIFT);
+/// Upper-16-bit tag prefix for NaN-boxed heap `ObjId` (`0xFFFB_0000_0000_0000`).
+pub const TAG_OBJ_PREFIX: u64 = QNAN_MASK | (TAG_OBJ << TAG_SHIFT);
 
 /// Minimum inline 48-bit signed integer (`-2^47`).
 pub const INLINE_INT_MIN: i64 = -(1i64 << 47);

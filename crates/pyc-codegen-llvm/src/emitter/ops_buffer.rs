@@ -7,7 +7,9 @@ use pyc_rt::val::PyVal;
 
 use crate::helpers::{format_f64_hex, next_tmp};
 
-use super::{InstEmitCtx, ModuleEmitter};
+use super::{
+    InstEmitCtx, ModuleEmitter, NAN_QNAN_MASK, NAN_TAG_BOOL, NAN_TAG_INT, NAN_TAG_MASK, NAN_TAG_OBJ,
+};
 
 impl ModuleEmitter {
     pub(super) fn emit_op_buffer(
@@ -317,8 +319,8 @@ impl ModuleEmitter {
                 let id = next_tmp(tmp);
                 let _ = writeln!(
                     self.body,
-                    "  %ii_m_{id} = and i64 {x}, -281474976710656\n\
-                     \x20 %ii_c_{id} = icmp eq i64 %ii_m_{id}, -1688849860263936\n\
+                    "  %ii_m_{id} = and i64 {x}, {NAN_TAG_MASK}\n\
+                     \x20 %ii_c_{id} = icmp eq i64 %ii_m_{id}, {NAN_TAG_INT}\n\
                      \x20 {r} = zext i1 %ii_c_{id} to i8"
                 );
             }
@@ -327,8 +329,8 @@ impl ModuleEmitter {
                 let id = next_tmp(tmp);
                 let _ = writeln!(
                     self.body,
-                    "  %if_m_{id} = and i64 {x}, -2251799813685248\n\
-                     \x20 %if_c_{id} = icmp ne i64 %if_m_{id}, -2251799813685248\n\
+                    "  %if_m_{id} = and i64 {x}, {NAN_QNAN_MASK}\n\
+                     \x20 %if_c_{id} = icmp ne i64 %if_m_{id}, {NAN_QNAN_MASK}\n\
                      \x20 {r} = zext i1 %if_c_{id} to i8"
                 );
             }
@@ -337,8 +339,8 @@ impl ModuleEmitter {
                 let id = next_tmp(tmp);
                 let _ = writeln!(
                     self.body,
-                    "  %ib_m_{id} = and i64 {x}, -281474976710656\n\
-                     \x20 %ib_c_{id} = icmp eq i64 %ib_m_{id}, -1970324836974592\n\
+                    "  %ib_m_{id} = and i64 {x}, {NAN_TAG_MASK}\n\
+                     \x20 %ib_c_{id} = icmp eq i64 %ib_m_{id}, {NAN_TAG_BOOL}\n\
                      \x20 {r} = zext i1 %ib_c_{id} to i8"
                 );
             }
@@ -432,8 +434,8 @@ impl ModuleEmitter {
                     self.body,
                     "  br label %fb_chk_{id}\n\
                      fb_chk_{id}:\n\
-                     \x20 %fb_m_{id} = and i64 {va}, -281474976710656\n\
-                     \x20 %fb_o_{id} = icmp eq i64 %fb_m_{id}, -1407374883553280\n\
+                     \x20 %fb_m_{id} = and i64 {va}, {NAN_TAG_MASK}\n\
+                     \x20 %fb_o_{id} = icmp eq i64 %fb_m_{id}, {NAN_TAG_OBJ}\n\
                      \x20 br i1 %fb_o_{id}, label %fb_call_{id}, label %fb_done_{id}\n\
                      fb_call_{id}:\n\
                      \x20 %fb_v_{id} = call i64 @pyc_rt_fused_buf_eval(i8 {op_tag}, i64 {va}, i64 {vb}, i64 {vc}, double {hs0}, double {hs1}, double {hs2}, double {hbias})\n\
@@ -450,8 +452,8 @@ impl ModuleEmitter {
                     self.body,
                     "  br label %fr_chk_{id}\n\
                      fr_chk_{id}:\n\
-                     \x20 %fr_m_{id} = and i64 {va}, -281474976710656\n\
-                     \x20 %fr_o_{id} = icmp eq i64 %fr_m_{id}, -1407374883553280\n\
+                     \x20 %fr_m_{id} = and i64 {va}, {NAN_TAG_MASK}\n\
+                     \x20 %fr_o_{id} = icmp eq i64 %fr_m_{id}, {NAN_TAG_OBJ}\n\
                      \x20 br i1 %fr_o_{id}, label %fr_call_{id}, label %fr_done_{id}\n\
                      fr_call_{id}:\n\
                      \x20 %fr_v_{id} = call i64 @pyc_rt_fused_buf_reduce(i8 {op_tag}, i64 {va}, i64 {vb})\n\
@@ -483,8 +485,8 @@ impl ModuleEmitter {
                     self.body,
                     "  br label %fw_chk_{id}\n\
                      fw_chk_{id}:\n\
-                     \x20 %fw_m_{id} = and i64 {va}, -281474976710656\n\
-                     \x20 %fw_o_{id} = icmp eq i64 %fw_m_{id}, -1407374883553280\n\
+                     \x20 %fw_m_{id} = and i64 {va}, {NAN_TAG_MASK}\n\
+                     \x20 %fw_o_{id} = icmp eq i64 %fw_m_{id}, {NAN_TAG_OBJ}\n\
                      \x20 br i1 %fw_o_{id}, label %fw_call_{id}, label %fw_done_{id}\n\
                      fw_call_{id}:\n\
                      \x20 %fw_v_{id} = call i64 @pyc_rt_fused_buf_where(i8 {cmp_tag}, i64 {va}, i64 {vb}, i64 {vx}, i64 {vy}, double {hth}, i64 {vlim})\n\

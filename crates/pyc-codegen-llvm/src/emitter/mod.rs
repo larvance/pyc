@@ -20,6 +20,16 @@ use crate::helpers::fmt_val;
 pub(super) static NEXT_LLVM_IC_SLOT: AtomicU32 = AtomicU32::new(8_192);
 pub(super) static NEXT_LLVM_SET_IC_SLOT: AtomicU32 = AtomicU32::new(24_576);
 
+pub(super) const NAN_QNAN_MASK: i64 = pyc_rt::val::QNAN_MASK as i64;
+pub(super) const NAN_CANONICAL_NAN: i64 = pyc_rt::val::CANONICAL_NAN_BITS as i64;
+pub(super) const NAN_PAYLOAD_MASK: i64 = pyc_rt::val::PAYLOAD_MASK as i64;
+pub(super) const NAN_TAG_MASK: i64 = pyc_rt::val::TAG_MASK_BITS as i64;
+pub(super) const NAN_TAG_BOOL: i64 = pyc_rt::val::TAG_BOOL_PREFIX as i64;
+pub(super) const NAN_TAG_INT: i64 = pyc_rt::val::TAG_INT_PREFIX as i64;
+pub(super) const NAN_TAG_OBJ: i64 = pyc_rt::val::TAG_OBJ_PREFIX as i64;
+pub(super) const NAN_VAL_TRUE: i64 = pyc_rt::PyVal::TRUE.to_bits() as i64;
+pub(super) const NAN_VAL_FALSE: i64 = pyc_rt::PyVal::FALSE.to_bits() as i64;
+
 pub(super) struct DebugUnitIds {
     pub(super) cu: usize,
     pub(super) file: usize,

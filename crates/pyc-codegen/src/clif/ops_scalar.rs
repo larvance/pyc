@@ -10,7 +10,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use pyc_ir::{
     CmpKind, FuncId, IrFunction, IrModule, IrOp, IrType, MathBinaryOp, MathUnaryOp, ValueId,
 };
-use pyc_rt::PyVal;
+use pyc_rt::val::{
+    CANONICAL_NAN_BITS, PAYLOAD_MASK, PyVal, QNAN_MASK, TAG_INT_PREFIX, TAG_MASK_BITS,
+};
 
 use super::driver::default_clif_val;
 use super::ops_buffer::emit_op_buffer;
@@ -101,11 +103,9 @@ pub(super) fn emit_inst<M: Module>(
             builder.ins().brif(fits, fast_bb, &[], slow_bb, &[]);
 
             builder.switch_to_block(fast_bb);
-            let payload_mask = builder.ins().iconst(types::I64, 0x0000_FFFF_FFFF_FFFF_i64);
+            let payload_mask = builder.ins().iconst(types::I64, PAYLOAD_MASK as i64);
             let payload = builder.ins().band(a, payload_mask);
-            let tag = builder
-                .ins()
-                .iconst(types::I64, (0xFFFA_0000_0000_0000_u64) as i64);
+            let tag = builder.ins().iconst(types::I64, TAG_INT_PREFIX as i64);
             let boxed = builder.ins().bor(payload, tag);
             builder.ins().jump(merge_bb, &[boxed.into()]);
 
@@ -118,13 +118,9 @@ pub(super) fn emit_inst<M: Module>(
         }
         IrOp::UnboxInt(v) => {
             let a = get(*v, builder);
-            let mask = builder
-                .ins()
-                .iconst(types::I64, (0xFFFF_0000_0000_0000_u64) as i64);
+            let mask = builder.ins().iconst(types::I64, TAG_MASK_BITS as i64);
             let masked = builder.ins().band(a, mask);
-            let int_tag = builder
-                .ins()
-                .iconst(types::I64, (0xFFFA_0000_0000_0000_u64) as i64);
+            let int_tag = builder.ins().iconst(types::I64, TAG_INT_PREFIX as i64);
             let is_inline = builder.ins().icmp(IntCC::Equal, masked, int_tag);
             let fast_bb = builder.create_block();
             let slow_bb = builder.create_block();
@@ -148,14 +144,12 @@ pub(super) fn emit_inst<M: Module>(
             let a = get(*v, builder);
             let is_nan = builder.ins().fcmp(FloatCC::Unordered, a, a);
             let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), a);
-            let canon_nan = builder.ins().iconst(types::I64, 0x7FF8_0000_0000_0000_i64);
+            let canon_nan = builder.ins().iconst(types::I64, CANONICAL_NAN_BITS as i64);
             builder.ins().select(is_nan, canon_nan, bits)
         }
         IrOp::UnboxFloat(v) => {
             let a = get(*v, builder);
-            let qnan = builder
-                .ins()
-                .iconst(types::I64, (0xFFF8_0000_0000_0000_u64) as i64);
+            let qnan = builder.ins().iconst(types::I64, QNAN_MASK as i64);
             let masked = builder.ins().band(a, qnan);
             let is_f = builder.ins().icmp(IntCC::NotEqual, masked, qnan);
             let fast_bb = builder.create_block();
@@ -187,9 +181,7 @@ pub(super) fn emit_inst<M: Module>(
         }
         IrOp::UnboxBool(v) => {
             let a = get(*v, builder);
-            let mask = builder
-                .ins()
-                .iconst(types::I64, (0xFFFF_FFFF_FFFF_FFFE_u64) as i64);
+            let mask = builder.ins().iconst(types::I64, (!1u64) as i64);
             let masked = builder.ins().band(a, mask);
             let false_bits = builder
                 .ins()
@@ -479,11 +471,9 @@ pub(super) fn emit_inst<M: Module>(
             builder.ins().brif(fits48, box_fast, &[], box_slow, &[]);
 
             builder.switch_to_block(box_fast);
-            let payload_mask = builder.ins().iconst(types::I64, 0x0000_FFFF_FFFF_FFFF_i64);
+            let payload_mask = builder.ins().iconst(types::I64, PAYLOAD_MASK as i64);
             let payload = builder.ins().band(res, payload_mask);
-            let tag = builder
-                .ins()
-                .iconst(types::I64, (0xFFFA_0000_0000_0000_u64) as i64);
+            let tag = builder.ins().iconst(types::I64, TAG_INT_PREFIX as i64);
             let boxed_inline = builder.ins().bor(payload, tag);
             builder.ins().jump(merge_bb, &[boxed_inline.into()]);
 

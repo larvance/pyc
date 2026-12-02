@@ -9,7 +9,7 @@ use cranelift_module::{FuncId as ClifFuncId, Module};
 use rustc_hash::FxHashMap;
 
 use pyc_ir::{IrOp, IrType, ValueId};
-use pyc_rt::PyVal;
+use pyc_rt::val::{PyVal, QNAN_MASK, TAG_BOOL_PREFIX, TAG_INT_PREFIX, TAG_MASK_BITS};
 
 use super::runtime_sigs::RuntimeSymbols;
 use super::{DataPool, clif_bytes_ptr_len, clif_call_rt, clif_get};
@@ -181,31 +181,21 @@ pub(super) fn emit_op_buffer<M: Module>(
         }
         IrOp::IsInt(val) => {
             let bits = get(*val, builder);
-            let tag_mask = builder
-                .ins()
-                .iconst(types::I64, 0xFFFF_0000_0000_0000u64 as i64);
-            let int_tag = builder
-                .ins()
-                .iconst(types::I64, 0xFFFA_0000_0000_0000u64 as i64);
+            let tag_mask = builder.ins().iconst(types::I64, TAG_MASK_BITS as i64);
+            let int_tag = builder.ins().iconst(types::I64, TAG_INT_PREFIX as i64);
             let masked = builder.ins().band(bits, tag_mask);
             builder.ins().icmp(IntCC::Equal, masked, int_tag)
         }
         IrOp::IsFloat(val) => {
             let bits = get(*val, builder);
-            let qnan = builder
-                .ins()
-                .iconst(types::I64, 0xFFF8_0000_0000_0000u64 as i64);
+            let qnan = builder.ins().iconst(types::I64, QNAN_MASK as i64);
             let masked = builder.ins().band(bits, qnan);
             builder.ins().icmp(IntCC::NotEqual, masked, qnan)
         }
         IrOp::IsBool(val) => {
             let bits = get(*val, builder);
-            let tag_mask = builder
-                .ins()
-                .iconst(types::I64, 0xFFFF_0000_0000_0000u64 as i64);
-            let bool_tag = builder
-                .ins()
-                .iconst(types::I64, 0xFFF9_0000_0000_0000u64 as i64);
+            let tag_mask = builder.ins().iconst(types::I64, TAG_MASK_BITS as i64);
+            let bool_tag = builder.ins().iconst(types::I64, TAG_BOOL_PREFIX as i64);
             let masked = builder.ins().band(bits, tag_mask);
             builder.ins().icmp(IntCC::Equal, masked, bool_tag)
         }

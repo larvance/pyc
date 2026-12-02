@@ -12,7 +12,7 @@ use crate::helpers::{
     last_llvm_label, llvm_ty, next_tmp, op_can_observe_line, op_may_alloc_temp, reachable_rpo,
 };
 
-use super::{InstEmitCtx, ModuleEmitter};
+use super::{InstEmitCtx, ModuleEmitter, NAN_TAG_MASK, NAN_TAG_OBJ};
 
 struct PreseededVals {
     imm_vals: FxHashMap<ValueId, String>,
@@ -822,8 +822,8 @@ impl ModuleEmitter {
                             let tid = next_tmp(&mut tmp_counter);
                             let _ = writeln!(
                                 self.body,
-                                "  %ri_m_{tid} = and i64 {v}, -281474976710656\n\
-                                 \x20 %ri_o_{tid} = icmp eq i64 %ri_m_{tid}, -1407374883553280\n\
+                                "  %ri_m_{tid} = and i64 {v}, {NAN_TAG_MASK}\n\
+                                 \x20 %ri_o_{tid} = icmp eq i64 %ri_m_{tid}, {NAN_TAG_OBJ}\n\
                                  \x20 br i1 %ri_o_{tid}, label %ri_do_{tid}, label %ri_ok_{tid}\n\
                                  ri_do_{tid}:\n\
                                  \x20 call void @pyc_rt_inc_ref(i64 {v})\n\
@@ -837,8 +837,8 @@ impl ModuleEmitter {
                                 let _ = writeln!(
                                     self.body,
                                     "  %rl_{tid} = load i64, ptr %loc_{li}, align 8\n\
-                                     \x20 %rd_m_{tid} = and i64 %rl_{tid}, -281474976710656\n\
-                                     \x20 %rd_o_{tid} = icmp eq i64 %rd_m_{tid}, -1407374883553280\n\
+                                     \x20 %rd_m_{tid} = and i64 %rl_{tid}, {NAN_TAG_MASK}\n\
+                                     \x20 %rd_o_{tid} = icmp eq i64 %rd_m_{tid}, {NAN_TAG_OBJ}\n\
                                      \x20 br i1 %rd_o_{tid}, label %rd_do_{tid}, label %rd_ok_{tid}\n\
                                      rd_do_{tid}:\n\
                                      \x20 call void @pyc_rt_dec_ref(i64 %rl_{tid})\n\

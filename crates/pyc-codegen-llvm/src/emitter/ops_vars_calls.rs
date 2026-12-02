@@ -8,7 +8,7 @@ use pyc_rt::val::PyVal;
 
 use crate::helpers::{encode_binop, encode_cmp, encode_unaryop, llvm_ty, next_tmp};
 
-use super::{InstEmitCtx, ModuleEmitter, NEXT_LLVM_IC_SLOT};
+use super::{InstEmitCtx, ModuleEmitter, NAN_TAG_MASK, NAN_TAG_OBJ, NEXT_LLVM_IC_SLOT};
 
 impl ModuleEmitter {
     pub(super) fn emit_op_vars_calls(
@@ -73,8 +73,8 @@ impl ModuleEmitter {
                         let _ = writeln!(
                             self.body,
                             "  %old_{id} = load i64, ptr %loc_{}, align 8\n\
-                             \x20 %rc_om_{id} = and i64 %old_{id}, -281474976710656\n\
-                             \x20 %rc_oo_{id} = icmp eq i64 %rc_om_{id}, -1407374883553280\n\
+                             \x20 %rc_om_{id} = and i64 %old_{id}, {NAN_TAG_MASK}\n\
+                             \x20 %rc_oo_{id} = icmp eq i64 %rc_om_{id}, {NAN_TAG_OBJ}\n\
                              \x20 br i1 %rc_oo_{id}, label %rc_slow_{id}, label %rc_done_{id}\n\
                              rc_slow_{id}:\n\
                              \x20 call void @pyc_rt_store_local_rc(i64 %old_{id}, i64 {val})\n\
@@ -86,10 +86,10 @@ impl ModuleEmitter {
                         let _ = writeln!(
                             self.body,
                             "  %old_{id} = load i64, ptr %loc_{}, align 8\n\
-                             \x20 %rc_om_{id} = and i64 %old_{id}, -281474976710656\n\
-                             \x20 %rc_oo_{id} = icmp eq i64 %rc_om_{id}, -1407374883553280\n\
-                             \x20 %rc_nm_{id} = and i64 {val}, -281474976710656\n\
-                             \x20 %rc_no_{id} = icmp eq i64 %rc_nm_{id}, -1407374883553280\n\
+                             \x20 %rc_om_{id} = and i64 %old_{id}, {NAN_TAG_MASK}\n\
+                             \x20 %rc_oo_{id} = icmp eq i64 %rc_om_{id}, {NAN_TAG_OBJ}\n\
+                             \x20 %rc_nm_{id} = and i64 {val}, {NAN_TAG_MASK}\n\
+                             \x20 %rc_no_{id} = icmp eq i64 %rc_nm_{id}, {NAN_TAG_OBJ}\n\
                              \x20 %rc_need_{id} = or i1 %rc_oo_{id}, %rc_no_{id}\n\
                              \x20 br i1 %rc_need_{id}, label %rc_slow_{id}, label %rc_done_{id}\n\
                              rc_slow_{id}:\n\
