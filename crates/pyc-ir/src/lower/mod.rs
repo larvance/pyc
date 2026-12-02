@@ -505,6 +505,8 @@ impl<'a> ModuleLowerer<'a> {
             uses_tracing: self.uses_tracing,
             uses_frame_introspection: self.uses_frame_introspection,
             trace_enabled: self.trace_enabled,
+            is_sub_module: false,
+            clean_codegen: false,
             functions: self.functions,
             entry: FuncId(0),
         }

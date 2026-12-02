@@ -26,6 +26,17 @@ pub(crate) fn cmd_dump_llvm(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        match crate::opt_flags::try_parse_opt_flag(&mut aot, args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Ok(false) => {}
+        }
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_dump_llvm_usage();
@@ -79,11 +90,9 @@ pub(crate) fn cmd_dump_llvm(args: &[String]) -> ExitCode {
             }
             "--no-decls" => filter.strip_decls = true,
             "--all-modules" => all_modules = true,
-            "--no-opt" => aot.optimize = false,
             "-O" => aot.optimize_level = aot.optimize_level.saturating_add(1).min(2),
             "-OO" => aot.optimize_level = 2,
             "-g" | "--debug-info" => aot.debug_info = true,
-            "--fast-i64" => aot.fast_i64 = true,
             "-I" => isolated = true,
             "--pgo" => {
                 i += 1;
@@ -338,6 +347,10 @@ OPTIONS:
     --fn <NAME>              Slice output to matching Python function(s) (includes specialized clones)
     --no-decls               Omit runtime extern declarations from LLVM IR output
     --all-modules            Emit all reachable project modules (writes per-module files with -o <DIR>)
+    --opt-tier=0|1|2|3       Optimization tier: 0=none, 1=default, 2=aggressive heuristics, 3=max
+    --opt-heuristics         Alias for --opt-tier=2
+    --f<pass> / --fno-<pass> Toggle global-opt, const-eval, container-sroa, fast-builtins, clean-codegen
+    --static-errors=off|warn|error  Zero-false-positive compile-time error detection (--warn-type-errors, --strict-types)
     --no-opt                 Disable pyc-opt specialization/unboxing before LLVM lowering
     -O / -OO                 Enable Python optimization level 1 or 2
     -g / --debug-info        Include LLVM DWARF debug metadata (!DICompileUnit / !DILocation)

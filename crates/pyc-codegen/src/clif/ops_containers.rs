@@ -297,6 +297,27 @@ pub(super) fn emit_op_containers<M: Module>(
             let (e, c) = (get(*exc, builder), get(*cause, builder));
             call_rt(rt.raise_from, &[e, c], obj_module, func_refs, builder)
         }
+        IrOp::RaiseStatic { exc_type, msg } => {
+            let (ep, el) = get_bytes_ptr_len(exc_type.as_bytes(), data_pool, obj_module, builder)?;
+            let (mp, ml) = get_bytes_ptr_len(msg.as_bytes(), data_pool, obj_module, builder)?;
+            call_rt(
+                rt.raise_static,
+                &[ep, el, mp, ml],
+                obj_module,
+                func_refs,
+                builder,
+            )
+        }
+        IrOp::FastPrint(args) => {
+            if args.len() == 1 {
+                let v = get(args[0], builder);
+                call_rt(rt.print_one, &[v], obj_module, func_refs, builder)
+            } else {
+                let vals: Vec<Value> = args.iter().map(|&v| get(v, builder)).collect();
+                let (p, l) = pack_u64_stack(&vals, builder);
+                call_rt(rt.print_many, &[p, l], obj_module, func_refs, builder)
+            }
+        }
         IrOp::PushHandledExc(exc) => {
             let e = get(*exc, builder);
             call_rt(rt.push_handled_exc, &[e], obj_module, func_refs, builder)

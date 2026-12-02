@@ -719,6 +719,12 @@ fn verify_function(func: &IrFunction, module: &IrModule, errors: &mut Vec<String
                     check_val(*i, Some(IrType::Int64), "BufStoreF64 idx", errors);
                     check_val(*v, Some(IrType::Float64), "BufStoreF64 val", errors);
                 }
+                IrOp::FastPrint(args) => {
+                    for &a in args {
+                        check_val(a, Some(IrType::Dyn), "FastPrint arg", errors);
+                    }
+                }
+                IrOp::RaiseStatic { .. } => {}
             }
         }
 

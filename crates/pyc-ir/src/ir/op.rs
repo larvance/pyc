@@ -334,6 +334,13 @@ pub enum IrOp {
         thresh: f64,
         limit: ValueId,
     },
+    /// Unshadowed positional `print(...)` fast path (no kwargs; honors `sys.stdout` redirection).
+    FastPrint(Vec<ValueId>),
+    /// Guaranteed compile-time built-in exception raise (`exc_type`, `msg`).
+    RaiseStatic {
+        exc_type: String,
+        msg: String,
+    },
 }
 
 impl IrOp {
@@ -364,7 +371,8 @@ impl IrOp {
             | Self::CheckGlobalEpoch
             | Self::CheckTypeEpoch
             | Self::PicPreload(_)
-            | Self::PgoInit(_) => {}
+            | Self::PgoInit(_)
+            | Self::RaiseStatic { .. } => {}
 
             Self::Copy(a)
             | Self::BoxInt(a)
@@ -522,6 +530,7 @@ impl IrOp {
             | Self::MakeTuple(vs)
             | Self::MakeSet(vs)
             | Self::StrConcat(vs)
+            | Self::FastPrint(vs)
             | Self::CallDirect { args: vs, .. }
             | Self::CallNative { args: vs, .. }
             | Self::MakeGenerator { init_args: vs, .. } => {

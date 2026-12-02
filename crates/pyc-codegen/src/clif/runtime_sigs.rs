@@ -145,6 +145,9 @@ pub(super) struct RuntimeSymbols {
     pub(super) native_arg_f64: ClifFuncId,
     pub(super) native_arg_ptr: ClifFuncId,
     pub(super) native_ret_cstr: ClifFuncId,
+    pub(super) print_one: ClifFuncId,
+    pub(super) print_many: ClifFuncId,
+    pub(super) raise_static: ClifFuncId,
 }
 
 impl RuntimeSymbols {
@@ -345,6 +348,9 @@ impl RuntimeSymbols {
             native_arg_f64: decl("pyc_rt_native_arg_f64", &[i64t], Some(f64t))?,
             native_arg_ptr: decl("pyc_rt_native_arg_ptr", &[i64t, i32t], Some(i64t))?,
             native_ret_cstr: decl("pyc_rt_native_ret_cstr", &[i64t], Some(i64t))?,
+            print_one: decl("pyc_rt_print_one", &[i64t], None)?,
+            print_many: decl("pyc_rt_print", &[ptr, i32t], None)?,
+            raise_static: decl("pyc_rt_raise_static", &[ptr, ptr, ptr, ptr], None)?,
         })
     }
 }

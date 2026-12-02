@@ -686,3 +686,52 @@ fn format_signed_int(
     };
     apply_sign(neg, sign, &format!("{prefix}{digits}"))
 }
+
+/// Returns the Python type name (`"int"`, `"str"`, `"NoneType"`, etc.) for `val`.
+pub fn py_type_name(val: PyVal) -> String {
+    if val.is_none() {
+        return "NoneType".to_owned();
+    }
+    if val.as_bool().is_some() {
+        return "bool".to_owned();
+    }
+    if val.as_inline_int().is_some() {
+        return "int".to_owned();
+    }
+    if val.is_float() {
+        return "float".to_owned();
+    }
+    let Some(id) = val.as_obj() else {
+        return "object".to_owned();
+    };
+    crate::arena::with_obj(id, |o| match o {
+        PyObject::BigInt(_) => "int".to_owned(),
+        PyObject::Str(_) => "str".to_owned(),
+        PyObject::Bytes(_) => "bytes".to_owned(),
+        PyObject::Complex(_, _) => "complex".to_owned(),
+        PyObject::List(_) => "list".to_owned(),
+        PyObject::Tuple(_) => "tuple".to_owned(),
+        PyObject::Dict(_) => "dict".to_owned(),
+        PyObject::Set(_) => "set".to_owned(),
+        PyObject::Range { .. } => "range".to_owned(),
+        PyObject::Slice { .. } => "slice".to_owned(),
+        PyObject::Func(_) | PyObject::BuiltinFn(_) | PyObject::NativeFn { .. } => {
+            "function".to_owned()
+        }
+        PyObject::Class(_) => "type".to_owned(),
+        PyObject::Module { .. } => "module".to_owned(),
+        PyObject::NativeObj { type_name, .. } => type_name.clone(),
+        PyObject::Instance(inst) => inst
+            .class
+            .as_obj()
+            .and_then(|cid| {
+                crate::arena::with_obj(cid, |co| match co {
+                    PyObject::Class(c) => c.name.clone(),
+                    _ => "object".to_owned(),
+                })
+            })
+            .unwrap_or_else(|| "object".to_owned()),
+        _ => "object".to_owned(),
+    })
+    .unwrap_or_else(|| "object".to_owned())
+}

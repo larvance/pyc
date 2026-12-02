@@ -307,6 +307,24 @@ impl ModuleEmitter {
                     "  call void @pyc_rt_raise_from(i64 {e}, i64 {c})"
                 );
             }
+            IrOp::RaiseStatic { exc_type, msg } => {
+                let (ep, el) = self.intern_bytes(exc_type.as_bytes());
+                let (mp, ml) = self.intern_bytes(msg.as_bytes());
+                let _ = writeln!(
+                    self.body,
+                    "  call void @pyc_rt_raise_static(ptr {ep}, i64 {el}, ptr {mp}, i64 {ml})"
+                );
+            }
+            IrOp::FastPrint(args) => {
+                if args.len() == 1 {
+                    let v = ctx.get(args[0], IrType::Dyn);
+                    let _ = writeln!(self.body, "  call void @pyc_rt_print_one(i64 {v})");
+                } else {
+                    let vals: Vec<String> = args.iter().map(|&v| ctx.get(v, IrType::Dyn)).collect();
+                    let (ptr, len) = self.emit_pack_u64(&vals, tmp);
+                    let _ = writeln!(self.body, "  call void @pyc_rt_print(ptr {ptr}, i32 {len})");
+                }
+            }
             IrOp::PushHandledExc(exc) => {
                 let e = ctx.get(*exc, IrType::Dyn);
                 let _ = writeln!(self.body, "  call void @pyc_rt_push_handled_exc(i64 {e})");

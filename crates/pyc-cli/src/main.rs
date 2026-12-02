@@ -27,6 +27,7 @@ mod bindgen_cmd;
 mod bundle_cmd;
 mod cc_cmd;
 mod emit_cmd;
+mod opt_flags;
 mod profile_cmd;
 mod python_cli;
 mod wheel_cmd;
@@ -167,18 +168,31 @@ SUBCOMMANDS:
     lex       [--version 3.14] [--type-comments] <FILE>
     parse     [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--strict] <FILE>
     dump-ast  [--version 3.14] [--mode exec|eval|single|func_type] [--type-comments] [--include-attributes] <FILE>
-    dump-ir   [--version 3.14] [--no-opt] [--trace] <FILE>
-    dump-llvm [--stage lowered|opt|asm] [--fn <NAME>] [--no-decls] [--all-modules] [-g] [--pgo <FILE>] [--target <TRIPLE>] [-o <OUT>] <FILE>
-    build     [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [--reproducible] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
-    run       [--version 3.14] [--no-opt] [--trace] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
-    bundle    [-o <OUTPUT>] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [--universal] [--reproducible] [-O|-OO] [-g] <FILE>
+    dump-ir   [--version 3.14] [--opt-tier=0..3] [--f*] [--static-errors=off|warn|error] [--no-opt] [--trace] <FILE>
+    dump-llvm [--stage lowered|opt|asm] [--opt-tier=0..3] [--f*] [--static-errors=off|warn|error] [--fn <NAME>] [--no-decls] [--all-modules] [-g] [--pgo <FILE>] [--target <TRIPLE>] [-o <OUT>] <FILE>
+    build     [--version 3.14] [--opt-tier=0..3] [--f*] [--static-errors=off|warn|error] [--no-opt] [--trace] [--backend cranelift|llvm] [--reproducible] [--emit ir,clif,llvm,llvm-opt,asm] [--emit-llvm] [--emit-clif] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] [-o <OUTPUT>] <FILE>
+    run       [--version 3.14] [--opt-tier=0..3] [--f*] [--static-errors=off|warn|error] [--no-opt] [--trace] [--backend cranelift|llvm] [-O|-OO] [-g] [-u] [-I] [--venv <DIR>] <FILE> [ARGS...]
+    bundle    [-o <OUTPUT>] [--opt-tier=0..3] [--f*] [--static-errors=off|warn|error] [--asset <SRC[:DEST]>]... [--include-module <MOD>]... [--venv <DIR>] [--backend cranelift|llvm] [--universal] [--reproducible] [-O|-OO] [-g] <FILE>
     pip       <tags|venv|list|install> [OPTIONS...]
     target    [list | host | info <TRIPLE>]
     profile   [--backend cranelift|llvm] [--runs N] [--folded <OUT>] [--perf-map <OUT>] <FILE> [ARGS...]
-    check     [--version 3.14] [--type-comments] <FILE_OR_DIR>...
+    check     [--version 3.14] [--type-comments] [--static-errors=off|warn|error] [--warn-type-errors] [--strict-types] <FILE_OR_DIR>...
     bindgen   <HEADER>... -l <LIB> [-I <DIR>] [-D <MACRO>] [-o <OUTDIR>] [--module <NAME>] [--prefix <P>] [--only <a,b>] [--c++] [--follow-includes]
     cc        <FILE.pyx|FILE.c|FILE.cpp> [-o <OUTDIR>] [--module <NAME>] [-I <DIR>] [-D <MACRO>] [--no-extract] [--no-compile]
-    diff-test --python <PY> --version <VER> --dir <DIR> [--include-attributes] [--type-comments] [--max-mismatches 20]"
+    diff-test --python <PY> --version <VER> --dir <DIR> [--include-attributes] [--type-comments] [--max-mismatches 20]
+
+OPTIMIZATION & STATIC CHECK FLAGS (build, run, dump-ir, dump-llvm, bundle, check):
+    --opt-tier=0|1|2|3       Optimization tier: 0=none, 1=default, 2=aggressive heuristics, 3=max
+    --opt=none|default|aggressive|max, --opt-heuristics (=tier 2)
+    --fglobal-opt            Whole-module global forwarding, lambda devirt, epoch folding (--fno-global-opt)
+    --fconst-eval            Compile-time constant & f-string folding + guaranteed error lowering (--fno-const-eval)
+    --fcontainer-sroa        Tuple/list/module-class/closure scalar replacement (--fno-container-sroa)
+    --ffast-builtins         Guarded fast print/min/max/conversion intrinsics (--fno-fast-builtins)
+    --fclean-codegen         Static line-sync lattice, precise temp-frame elision, dead thunk pruning (--fno-clean-codegen)
+    --fast-i64               Unchecked wrapping 64-bit integer arithmetic (--fno-fast-i64)
+    --static-errors=off|warn|error  Zero-false-positive compile-time sure error detection (default: off)
+    --warn-type-errors       Alias for --static-errors=warn
+    --strict-types           Alias for --static-errors=error (also --deny-type-errors)"
     );
 }
 

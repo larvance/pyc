@@ -9,6 +9,17 @@ pub(super) fn cmd_dump_ir(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        match crate::opt_flags::try_parse_opt_flag(&mut opts, args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Ok(false) => {}
+        }
         match args[i].as_str() {
             "--version" => {
                 i += 1;
@@ -24,7 +35,6 @@ pub(super) fn cmd_dump_ir(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            "--no-opt" => opts.optimize = false,
             "--trace" => opts.trace = true,
             path => file = Some(path),
         }
@@ -42,6 +52,7 @@ pub(super) fn cmd_dump_ir(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    opts.source_path = Some(PathBuf::from(path));
     let mod_name = Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -71,6 +82,17 @@ pub(super) fn cmd_build(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        match crate::opt_flags::try_parse_opt_flag(&mut opts, args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Ok(false) => {}
+        }
         match args[i].as_str() {
             "--version" => {
                 i += 1;
@@ -86,7 +108,6 @@ pub(super) fn cmd_build(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            "--no-opt" => opts.optimize = false,
             "--trace" => opts.trace = true,
             "-O" => opts.optimize_level = opts.optimize_level.saturating_add(1).min(2),
             "-OO" => opts.optimize_level = 2,
@@ -157,7 +178,6 @@ pub(super) fn cmd_build(args: &[String]) -> ExitCode {
             arg if arg.starts_with("--target=") => {
                 opts.target_triple = Some(arg["--target=".len()..].to_owned());
             }
-            "--fast-i64" => opts.fast_i64 = true,
             "--reproducible" => opts.reproducible = true,
             "--backend" => {
                 i += 1;
@@ -276,6 +296,17 @@ pub(super) fn cmd_run(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        match crate::opt_flags::try_parse_opt_flag(&mut opts, args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Ok(false) => {}
+        }
         match args[i].as_str() {
             "--version" => {
                 i += 1;
@@ -291,7 +322,6 @@ pub(super) fn cmd_run(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            "--no-opt" => opts.optimize = false,
             "--trace" => opts.trace = true,
             "-O" => opts.optimize_level = opts.optimize_level.saturating_add(1).min(2),
             "-OO" => opts.optimize_level = 2,
@@ -309,7 +339,6 @@ pub(super) fn cmd_run(args: &[String]) -> ExitCode {
             arg if arg.starts_with("--venv=") => {
                 venv_dir = Some(PathBuf::from(&arg["--venv=".len()..]));
             }
-            "--fast-i64" => opts.fast_i64 = true,
             "--backend" => {
                 i += 1;
                 let Some(b) = args.get(i) else {

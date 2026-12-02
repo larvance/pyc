@@ -413,3 +413,37 @@ pub unsafe extern "C" fn pyc_rt_list_iter_next(list_val: u64, idx: i64) -> u64 {
     };
     val.to_bits()
 }
+
+/// Fast-path single-argument unshadowed `print(val)` (zero stack-buffer packing overhead).
+/// Delegates directly to [`BuiltinId::Print`] so `sys.stdout` redirection and custom `__str__`
+/// preserve 100% CPython semantics.
+#[unsafe(no_mangle)]
+pub extern "C" fn pyc_rt_print_one(val: u64) {
+    let _ =
+        crate::builtins::call_builtin(crate::heap::BuiltinId::Print, &[PyVal::from_bits(val)], &[]);
+}
+
+/// Fast-path positional multi-argument unshadowed `print(a, b, ...)` bypassing `LoadGlobal` + `CallDyn`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyc_rt_print(args_ptr: *const u64, argc: i32) {
+    let args: Vec<PyVal> = if args_ptr.is_null() || argc <= 0 {
+        Vec::new()
+    } else {
+        let raw = unsafe { slice::from_raw_parts(args_ptr, argc as usize) };
+        raw.iter().map(|&b| PyVal::from_bits(b)).collect()
+    };
+    let _ = crate::builtins::call_builtin(crate::heap::BuiltinId::Print, &args, &[]);
+}
+
+/// Raises a statically proven built-in exception `(exc_type, msg)` directly.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyc_rt_raise_static(
+    exc_ptr: *const u8,
+    exc_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+) {
+    let exc_type = unsafe { read_str(exc_ptr, exc_len) };
+    let msg = unsafe { read_str(msg_ptr, msg_len) };
+    let _ = crate::heap::raise_msg(exc_type, msg);
+}

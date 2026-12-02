@@ -246,10 +246,22 @@ pub(super) fn cmd_dump_ast(args: &[String]) -> ExitCode {
 
 pub(super) fn cmd_check(args: &[String]) -> ExitCode {
     let mut opts = ParseOptions::default().with_validation(ValidationLevel::CompileStrict);
+    let mut aot_opts = AotOptions::default();
     let mut targets: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
+        match crate::opt_flags::try_parse_opt_flag(&mut aot_opts, args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Ok(false) => {}
+        }
         match args[i].as_str() {
             "--version" => {
                 i += 1;
@@ -258,7 +270,10 @@ pub(super) fn cmd_check(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 match parse_version_arg(v) {
-                    Ok(ver) => opts.version = ver,
+                    Ok(ver) => {
+                        opts.version = ver;
+                        aot_opts.version = ver;
+                    }
                     Err(e) => {
                         eprintln!("error: {e}");
                         return ExitCode::from(2);
@@ -284,6 +299,7 @@ pub(super) fn cmd_check(args: &[String]) -> ExitCode {
     let t0 = Instant::now();
     let mut total_bytes = 0usize;
     let mut error_files = 0usize;
+    let run_static_check = aot_opts.opt_config.static_errors != pyc_codegen::StaticErrorMode::Off;
     for path in &files {
         let Ok(bytes) = fs::read(path) else {
             eprintln!("error: cannot read '{}'", path.display());
@@ -300,16 +316,29 @@ pub(super) fn cmd_check(args: &[String]) -> ExitCode {
             }
         };
         let parsed = pyc_parser::parse_source(&src, opts);
+        let path_str = path.to_string_lossy();
         if parsed.has_errors() {
             error_files += 1;
+            for diag in &parsed.diagnostics {
+                if diag.is_error() {
+                    eprint!(
+                        "{}",
+                        render_diagnostic(diag, &path_str, src.as_str(), src.line_index())
+                    );
+                }
+            }
+            continue;
         }
-        let path_str = path.to_string_lossy();
-        for diag in &parsed.diagnostics {
-            if diag.is_error() {
-                eprint!(
-                    "{}",
-                    render_diagnostic(diag, &path_str, src.as_str(), src.line_index())
-                );
+        if run_static_check {
+            let mut file_aot = aot_opts.clone();
+            file_aot.source_path = Some(path.clone());
+            let mod_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("module");
+            if let Err(err) = frontend_to_ir(mod_name, &bytes, file_aot) {
+                eprintln!("{err}");
+                error_files += 1;
             }
         }
     }

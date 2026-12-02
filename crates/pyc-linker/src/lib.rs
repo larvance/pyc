@@ -596,6 +596,7 @@ pub fn lower_project_ir(
 
         let mut sub_aot = aot_options.clone();
         sub_aot.source_path = Some(dm.file_path.clone());
+        sub_aot.is_sub_module = true;
         let sub_ir = frontend_to_ir(&dm.module_name, &dm.source_bytes, sub_aot)?;
         Ok(CompiledSubModuleIr {
             spec: AotModuleSpec {
@@ -764,6 +765,7 @@ fn hash_module_cache_key(
     optimize: bool,
     optimize_level: u8,
     debug_info: bool,
+    opt_config: &pyc_codegen::OptConfig,
     backend_tag: &str,
     target_tag: &str,
     source_bytes: &[u8],
@@ -784,7 +786,20 @@ fn hash_module_cache_key(
     feed(sym_prefix.as_bytes());
     feed(b"|");
     feed(&func_id_offset.to_le_bytes());
-    feed(&[u8::from(optimize), optimize_level, u8::from(debug_info)]);
+    feed(&[
+        u8::from(optimize),
+        optimize_level,
+        u8::from(debug_info),
+        opt_config.tier as u8,
+        u8::from(opt_config.global_opt),
+        u8::from(opt_config.const_eval),
+        u8::from(opt_config.container_sroa),
+        u8::from(opt_config.fast_builtins),
+        u8::from(opt_config.clean_codegen),
+        u8::from(opt_config.aggressive_inline),
+        u8::from(opt_config.fast_i64),
+        opt_config.static_errors as u8,
+    ]);
     feed(b"|");
     feed(backend_tag.as_bytes());
     feed(b"|");

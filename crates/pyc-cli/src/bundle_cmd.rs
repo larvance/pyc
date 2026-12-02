@@ -27,6 +27,17 @@ pub(crate) fn cmd_bundle(args: &[String]) -> ExitCode {
 
     let mut i = 0usize;
     while i < args.len() {
+        match crate::opt_flags::try_parse_opt_flag(&mut aot, args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Ok(false) => {}
+        }
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_bundle_usage();
@@ -92,8 +103,6 @@ pub(crate) fn cmd_bundle(args: &[String]) -> ExitCode {
             "-g" | "--debug-info" => aot.debug_info = true,
             "-O" => aot.optimize_level = aot.optimize_level.saturating_add(1).min(2),
             "-OO" => aot.optimize_level = 2,
-            "--no-opt" => aot.optimize = false,
-            "--fast-i64" => aot.fast_i64 = true,
             "--search-path" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
@@ -336,6 +345,8 @@ OPTIONS:
     --venv <DIR>               Discover site-packages from a PEP 405 virtual environment
     --search-path <DIR>        Add an extra module search path
     --backend cranelift|llvm   Native codegen backend (default: cranelift)
+    --opt-tier=0|1|2|3         Optimization tier: 0=none, 1=default, 2=aggressive, 3=max
+    --static-errors=off|warn|error  Compile-time sure error detection
     --universal                Emit Apple Universal Mach-O fat binary (arm64 + x86_64)
     -O / -OO                   Strip asserts / docstrings (`__debug__ = False`)
     -g, --debug-info           Emit DWARF v4 `.debug_line` / `.debug_info` sections

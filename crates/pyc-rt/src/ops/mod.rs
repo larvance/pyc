@@ -967,6 +967,13 @@ pub fn py_binop(op: u8, lhs: PyVal, rhs: PyVal) -> PyVal {
                 // Handled below using O(N) hash operations without holding `RUNTIME` borrow!
                 PyVal::STOP_ITER
             }
+            (BINOP_ADD, Some(PyObject::Str(_)), _) => crate::heap::raise_msg(
+                "TypeError",
+                format!(
+                    "can only concatenate str (not \"{}\") to str",
+                    fmt::py_type_name(rhs)
+                ),
+            ),
             _ => crate::heap::raise_msg(
                 "TypeError",
                 "unsupported operand type(s) for binary operator",

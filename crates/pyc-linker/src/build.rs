@@ -200,6 +200,7 @@ pub fn build_project_executable(
             aot_options.optimize,
             eff_opt_level,
             aot_options.debug_info,
+            &aot_options.opt_config,
             backend_tag,
             target_tag,
             &dm.source_bytes,
@@ -220,7 +221,9 @@ pub fn build_project_executable(
             func_id_offset,
         };
 
-        if obj_path.is_file() && !need_sub_emit && !repro {
+        let static_checks_active =
+            aot_options.opt_config.static_errors != pyc_codegen::StaticErrorMode::Off;
+        if obj_path.is_file() && !need_sub_emit && !repro && !static_checks_active {
             return Ok(SubCompileResult {
                 spec,
                 obj_path,
@@ -230,6 +233,7 @@ pub fn build_project_executable(
         }
 
         let mut sub_aot = aot_options.clone();
+        sub_aot.is_sub_module = true;
         sub_aot.source_path = Some(if repro {
             PathBuf::from(&canonical_sub_path)
         } else {

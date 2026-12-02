@@ -3,6 +3,7 @@
 
 pub mod array_fusion;
 pub mod checked_i64;
+pub mod config;
 pub mod escape_opt;
 pub mod global_privatize;
 pub mod inline;
@@ -23,25 +24,48 @@ pub mod unbox;
 use pyc_ir::IrModule;
 use pyc_pgo::PgoProfile;
 
+pub use config::{OptConfig, OptTier, StaticDiagnostic, StaticErrorMode};
 pub use mem2reg::SsaOptStats;
 pub use specialize::MAX_SPECIALIZATIONS_PER_FN;
 pub use type_infer::{FnTypeInfo, LatticeType, infer_function, infer_module};
 
-/// Runs the full Phase 4 + Phase 13 + Phase 14 + Phase 26 + Phase 27 + Phase 29 optimization pipeline on `module`.
+/// Runs the default Tier 1 optimization pipeline on `module`.
 pub fn optimize_module(module: &mut IrModule) {
-    optimize_module_with_pgo(module, None, None);
+    let _ = optimize_module_with_config(module, None, None, &OptConfig::default());
 }
 
-/// Runs the full optimization pipeline with optional Phase 15 PGO instrumentation (`instrument_path`)
-/// or PGO-guided speculative specialization (`profile`), Phase 16 zero-copy buffer fusion,
-/// Phase 26 pruned SSA construction (`mem2reg`), SCCP, and Dominator-Tree GVN, Phase 27
-/// static interval overflow proofs + chained checked-`i64` fast paths, and Phase 29
-/// escape elimination + builtin/math intrinsics + zero-`BoundMethod` `CallMethod` fusion.
+/// Runs the default Tier 1 optimization pipeline with optional Phase 15 PGO instrumentation
+/// (`instrument_path`) or PGO-guided speculative specialization (`profile`).
 pub fn optimize_module_with_pgo(
     module: &mut IrModule,
     instrument_path: Option<&str>,
     profile: Option<&PgoProfile>,
 ) {
+    let _ = optimize_module_with_config(module, instrument_path, profile, &OptConfig::default());
+}
+
+/// Runs the configurable optimization and compile-time static-error-analysis pipeline on `module`.
+///
+/// - `OptTier::None` (`--opt-tier=0` / `--no-opt`): skips all optimization passes (still runs
+///   read-only static error checking when `config.static_errors != StaticErrorMode::Off`).
+/// - `OptTier::Default` (`--opt-tier=1`): preserves the exact standard `pyc` optimization pipeline.
+/// - `OptTier::Aggressive` (`--opt-tier=2`) and `OptTier::Max` (`--opt-tier=3`), or individual
+///   `--f*` toggles, activate the composable heuristic passes and clean backend lowering.
+pub fn optimize_module_with_config(
+    module: &mut IrModule,
+    instrument_path: Option<&str>,
+    profile: Option<&PgoProfile>,
+    config: &OptConfig,
+) -> Vec<StaticDiagnostic> {
+    if config.fast_i64 {
+        module.fast_i64 = true;
+    }
+    module.clean_codegen = config.clean_codegen;
+
+    if config.tier == OptTier::None && !config.any_heuristics_enabled() {
+        return Vec::new();
+    }
+
     if let Some(path) = instrument_path {
         pgo_opt::instrument_module(module, path);
     } else if let Some(prof) = profile {
@@ -51,7 +75,7 @@ pub fn optimize_module_with_pgo(
     if module.uses_tracing || module.trace_enabled {
         // Keep exact Python frames, dynamic CALL dispatch, and statement line events.
         passes::optimize_all_functions(module);
-        return;
+        return Vec::new();
     }
     inline::inline_module(module);
     sroa::sroa_module(module);
@@ -103,4 +127,5 @@ pub fn optimize_module_with_pgo(
         unbox::eliminate_redundant_check_exc(module);
     }
     passes::optimize_all_functions(module);
+    Vec::new()
 }

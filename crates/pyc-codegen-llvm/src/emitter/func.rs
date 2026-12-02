@@ -43,6 +43,8 @@ fn is_void_none_op(op: &IrOp) -> bool {
             | IrOp::ClearExc
             | IrOp::Raise(_)
             | IrOp::RaiseFrom(_, _)
+            | IrOp::RaiseStatic { .. }
+            | IrOp::FastPrint(_)
             | IrOp::PushHandledExc(_)
             | IrOp::PopHandledExc
             | IrOp::FrameSetLocal(_, _)
@@ -394,7 +396,11 @@ impl ModuleEmitter {
             bb.insts.iter().any(|i| {
                 matches!(
                     i.op,
-                    IrOp::Raise(_) | IrOp::RaiseFrom(_, _) | IrOp::AssertFail(_) | IrOp::CheckExc
+                    IrOp::Raise(_)
+                        | IrOp::RaiseFrom(_, _)
+                        | IrOp::RaiseStatic { .. }
+                        | IrOp::AssertFail(_)
+                        | IrOp::CheckExc
                 )
             })
         });

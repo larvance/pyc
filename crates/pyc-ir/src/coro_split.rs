@@ -704,5 +704,11 @@ fn rewrite_op_vals(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) {
                 f(kv);
             }
         }
+        IrOp::FastPrint(args) => {
+            for a in args {
+                f(a);
+            }
+        }
+        IrOp::RaiseStatic { .. } => {}
     }
 }

@@ -282,6 +282,8 @@ fn op_may_raise(
         | IrOp::SumAddDyn(_, _)
         | IrOp::Raise(_)
         | IrOp::RaiseFrom(_, _)
+        | IrOp::RaiseStatic { .. }
+        | IrOp::FastPrint(_)
         | IrOp::AssertFail(_) => true,
     }
 }

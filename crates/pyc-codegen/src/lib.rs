@@ -22,7 +22,8 @@ pub use pyc_codegen_llvm::{
     emit_sub_module_llvm_ir,
 };
 use pyc_ir::{IrModule, NativeStubTable, lower_module_with_trace, verify_module};
-use pyc_opt::{optimize_module, optimize_module_with_pgo};
+use pyc_opt::optimize_module_with_config;
+pub use pyc_opt::{OptConfig, OptTier, StaticDiagnostic, StaticErrorMode};
 use pyc_parser::{ParseOptions, parse_bytes};
 use pyc_pgo::PgoProfile;
 use pyc_sema::analyze;
@@ -59,6 +60,10 @@ pub struct AotOptions {
     pub optimize: bool,
     /// CPython optimization level (`0` = default, `1` = `-O` strip asserts/`__debug__=False`, `2` = `-OO` also strip docstrings).
     pub optimize_level: u8,
+    /// Composable compiler optimization tier, per-heuristic flags, and static error policy.
+    pub opt_config: OptConfig,
+    /// True when compiling an imported sub-module or JIT snippet (preserves all module global exports).
+    pub is_sub_module: bool,
     /// Emit DWARF v4 `.debug_line` / `.debug_info` sections (`-g`).
     pub debug_info: bool,
     /// Force full line/frame tracing & `FrameLayout` emission across all functions (`--trace`).
@@ -90,6 +95,8 @@ impl Default for AotOptions {
             version: PythonVersion::Py314,
             optimize: true,
             optimize_level: 0,
+            opt_config: OptConfig::default(),
+            is_sub_module: false,
             debug_info: false,
             trace: false,
             source_path: None,
@@ -151,7 +158,7 @@ pub fn frontend_to_ir(
     let src_text = String::from_utf8_lossy(source_bytes);
     let mut ir = lower_module_with_trace(
         module_name,
-        file_name,
+        file_name.clone(),
         &src_text,
         &parsed.module,
         &parsed.interner,
@@ -160,20 +167,53 @@ pub fn frontend_to_ir(
         options.optimize_level,
         options.trace,
     );
-    ir.fast_i64 = options.fast_i64;
+    ir.fast_i64 = options.fast_i64 || options.opt_config.fast_i64;
+    ir.is_sub_module = options.is_sub_module;
     verify_module(&ir).map_err(|e| format!("pre-opt IR verify error: {}", e.join("; ")))?;
 
-    if options.optimize {
-        if let Some(ref prof_path) = options.pgo_use {
+    let mut eff_cfg = options.opt_config.clone();
+    if !options.optimize {
+        eff_cfg.apply_tier(OptTier::None);
+    }
+    if options.fast_i64 {
+        eff_cfg.fast_i64 = true;
+    }
+
+    let diagnostics: Vec<StaticDiagnostic> = if eff_cfg.tier != OptTier::None
+        || eff_cfg.any_heuristics_enabled()
+        || eff_cfg.static_errors != StaticErrorMode::Off
+    {
+        let diags = if let Some(ref prof_path) = options.pgo_use {
             let prof = PgoProfile::load_file(prof_path)?;
-            optimize_module_with_pgo(&mut ir, None, Some(&prof));
+            optimize_module_with_config(&mut ir, None, Some(&prof), &eff_cfg)
         } else if let Some(ref inst_path) = options.pgo_instrument {
             let inst_str = inst_path.to_string_lossy();
-            optimize_module_with_pgo(&mut ir, Some(&inst_str), None);
+            optimize_module_with_config(&mut ir, Some(&inst_str), None, &eff_cfg)
         } else {
-            optimize_module(&mut ir);
-        }
+            optimize_module_with_config(&mut ir, None, None, &eff_cfg)
+        };
         verify_module(&ir).map_err(|e| format!("post-opt IR verify error: {}", e.join("; ")))?;
+        diags
+    } else {
+        Vec::new()
+    };
+
+    match eff_cfg.static_errors {
+        StaticErrorMode::Off => {}
+        StaticErrorMode::Warn => {
+            for d in &diagnostics {
+                eprintln!("{}", d.format_with_file(&file_name, false));
+            }
+        }
+        StaticErrorMode::Error => {
+            if !diagnostics.is_empty() {
+                let formatted: Vec<String> = diagnostics
+                    .iter()
+                    .map(|d| d.format_with_file(&file_name, true))
+                    .collect();
+                return Err(formatted.join("\n"));
+            }
+        }
     }
 
     Ok(ir)

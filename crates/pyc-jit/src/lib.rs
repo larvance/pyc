@@ -341,6 +341,9 @@ fn build_jit_module() -> Result<JITModule, String> {
             "pyc_rt_fused_buf_where",
             ffi::pyc_rt_fused_buf_where as *const u8,
         ),
+        ("pyc_rt_print_one", ffi::pyc_rt_print_one as *const u8),
+        ("pyc_rt_print", ffi::pyc_rt_print as *const u8),
+        ("pyc_rt_raise_static", ffi::pyc_rt_raise_static as *const u8),
     ];
     for &(name, ptr) in syms {
         builder.symbol(name, ptr);
@@ -355,7 +358,11 @@ pub fn compile_python_jit(
     module_name: &str,
     source_bytes: &[u8],
 ) -> Result<extern "C" fn() -> u64, String> {
-    let ir = frontend_to_ir(module_name, source_bytes, AotOptions::default())?;
+    let opts = AotOptions {
+        is_sub_module: true,
+        ..AotOptions::default()
+    };
+    let ir = frontend_to_ir(module_name, source_bytes, opts)?;
     let fn_count = u32::try_from(ir.functions.len().saturating_add(4)).unwrap_or(64);
     let func_id_offset = alloc_jit_func_id_block(fn_count);
     let sym_prefix = format!("jit_{func_id_offset}_");

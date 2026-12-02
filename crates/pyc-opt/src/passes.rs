@@ -857,7 +857,8 @@ pub(crate) fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) 
         | IrOp::MakeList(args)
         | IrOp::MakeTuple(args)
         | IrOp::MakeSet(args)
-        | IrOp::StrConcat(args) => {
+        | IrOp::StrConcat(args)
+        | IrOp::FastPrint(args) => {
             for v in args {
                 f(v);
             }
@@ -1007,7 +1008,7 @@ pub(crate) fn visit_op_uses_mut(op: &mut IrOp, mut f: impl FnMut(&mut ValueId)) 
             f(y);
             f(limit);
         }
-        IrOp::PicPreload(_) => {}
+        IrOp::PicPreload(_) | IrOp::RaiseStatic { .. } => {}
     }
 }
 

@@ -64,6 +64,7 @@ pub(crate) fn compute_max_pack_len(ir_fn: &IrFunction) -> usize {
                 IrOp::MakeList(v) | IrOp::MakeTuple(v) | IrOp::MakeSet(v) | IrOp::StrConcat(v) => {
                     v.len()
                 }
+                IrOp::FastPrint(v) if v.len() > 1 => v.len(),
                 IrOp::CallDyn { args, .. } | IrOp::CallMethod { args, .. } => args.len(),
                 IrOp::CallDirect { func, args } => {
                     if *func == ir_fn.id && ir_fn.is_pure {

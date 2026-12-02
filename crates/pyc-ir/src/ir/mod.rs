@@ -608,6 +608,10 @@ pub struct IrModule {
     pub uses_frame_introspection: bool,
     /// True when compiled explicitly with `--trace` or `-g`.
     pub trace_enabled: bool,
+    /// True when this module is an imported sub-module or JIT exec/import snippet (preserves all module global exports).
+    pub is_sub_module: bool,
+    /// Enables Tier 2+ clean backend lowering (3-state static line lattice, precise temp-frame/drain elision, dead function/thunk pruning).
+    pub clean_codegen: bool,
     pub functions: Vec<IrFunction>,
     /// Entry function (`__main__` module initializer, always `FuncId(0)`).
     pub entry: FuncId,

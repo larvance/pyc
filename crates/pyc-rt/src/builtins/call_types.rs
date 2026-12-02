@@ -33,7 +33,34 @@ pub(super) fn call_builtin_types(id: BuiltinId, args: &[PyVal], kw: &[(String, P
             }
             out.push_str(&end);
             let unbuf = with_rt(|rt| rt.unbuffered);
-            if let Some(fobj) = file_obj {
+            let target_file = file_obj.or_else(|| {
+                let sys_mod = with_rt(|rt| rt.modules.get("sys").copied())?;
+                let sys_id = sys_mod.as_obj()?;
+                let stdout_val = crate::arena::with_obj(sys_id, |o| match o {
+                    PyObject::Module { attrs, .. } => attrs.get("stdout"),
+                    _ => None,
+                })
+                .flatten()?;
+                // Fast-path default `sys.stdout` (NativeObj "TextIOWrapper" with unit payload)
+                // directly to `std::io::stdout()` without extra Python call overhead.
+                let is_default_stdout = stdout_val
+                    .as_obj()
+                    .and_then(|oid| {
+                        crate::arena::with_obj(oid, |o| match o {
+                            PyObject::NativeObj {
+                                type_name, payload, ..
+                            } => type_name == "TextIOWrapper" && payload.0.is::<()>(),
+                            _ => false,
+                        })
+                    })
+                    .unwrap_or(false);
+                if is_default_stdout {
+                    None
+                } else {
+                    Some(stdout_val)
+                }
+            });
+            if let Some(fobj) = target_file {
                 let write_fn = ops::py_getattr(fobj, "write");
                 if !ops::has_exc() {
                     let s_val = crate::heap::make_str(out);

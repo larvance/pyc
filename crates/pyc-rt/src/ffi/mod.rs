@@ -45,7 +45,8 @@ pub use self::fast_paths::{
     pyc_rt_libm_sin, pyc_rt_libm_tan, pyc_rt_list_iter_next, pyc_rt_native_arg_f64,
     pyc_rt_native_arg_i64, pyc_rt_native_arg_ptr, pyc_rt_native_resolve, pyc_rt_native_ret_cstr,
     pyc_rt_pgo_record_branch, pyc_rt_pgo_record_call, pyc_rt_pic_method_attrs,
-    pyc_rt_pic_method_func_id, pyc_rt_try_list_append,
+    pyc_rt_pic_method_func_id, pyc_rt_print, pyc_rt_print_one, pyc_rt_raise_static,
+    pyc_rt_try_list_append,
 };
 #[allow(unused_imports)]
 use self::objects::{extract_bases_and_kw, intern_tb_name_fast, sum_acc_add_i64_inner};

@@ -594,6 +594,18 @@ const RUNTIME_DECLS: &[(&str, &str)] = &[
         "pyc_rt_native_ret_cstr",
         "declare i64 @pyc_rt_native_ret_cstr(i64) nounwind",
     ),
+    (
+        "pyc_rt_print_one",
+        "declare void @pyc_rt_print_one(i64) nounwind",
+    ),
+    (
+        "pyc_rt_print",
+        "declare void @pyc_rt_print(ptr, i32) nounwind",
+    ),
+    (
+        "pyc_rt_raise_static",
+        "declare void @pyc_rt_raise_static(ptr, i64, ptr, i64) cold nounwind",
+    ),
 ];
 
 /// Scans `body` for `@<symbol>` identifiers and returns the set of referenced runtime/intrinsic names.
