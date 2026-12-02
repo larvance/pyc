@@ -1,0 +1,714 @@
+//! C++17/20 AST extraction (classes, namespaces, enums, templates).
+
+#[allow(unused_imports)]
+use super::*;
+
+// =========================================================================
+// Phase 37: Full C++17/20 AST Extraction (Classes, Namespaces, Enums, Templates)
+// =========================================================================
+
+/// A C++ method or constructor extracted from libclang.
+#[derive(Debug, Clone)]
+pub(crate) struct RawCppMethod {
+    pub(crate) name: String,
+    pub(crate) ret: RawType,
+    pub(crate) params: Vec<(String, RawType)>,
+    pub(crate) is_static: bool,
+    pub(crate) is_const: bool,
+    pub(crate) variadic: bool,
+    pub(crate) doc: String,
+}
+
+/// A public data field of a C++ class or struct.
+#[derive(Debug, Clone)]
+pub(crate) struct RawCppField {
+    pub(crate) name: String,
+    pub(crate) ty: RawType,
+    pub(crate) is_const: bool,
+}
+
+/// A C++ class, struct, or explicitly instantiated class template.
+#[derive(Debug, Clone)]
+pub(crate) struct RawCppClass {
+    pub(crate) namespace: Vec<String>,
+    pub(crate) name: String,
+    /// Full C++ type spelling usable in `static_cast<T*>` / `new T(...)` (e.g. `geom::RingBuf<double>`).
+    pub(crate) cpp_qualified: String,
+    pub(crate) is_struct: bool,
+    pub(crate) is_abstract: bool,
+    /// Public base class qualified names (in declaration order).
+    pub(crate) bases: Vec<String>,
+    pub(crate) constructors: Vec<RawCppMethod>,
+    pub(crate) has_user_ctor: bool,
+    pub(crate) has_public_dtor: bool,
+    pub(crate) methods: Vec<RawCppMethod>,
+    pub(crate) fields: Vec<RawCppField>,
+    pub(crate) doc: String,
+}
+
+/// A C++ `enum` or `enum class`.
+#[derive(Debug, Clone)]
+pub(crate) struct RawCppEnum {
+    pub(crate) namespace: Vec<String>,
+    pub(crate) name: String,
+    pub(crate) is_scoped: bool,
+    pub(crate) variants: Vec<(String, i64)>,
+}
+
+/// A C++ free or namespaced function (or instantiated function template).
+#[derive(Debug, Clone)]
+pub(crate) struct RawCppFunction {
+    pub(crate) namespace: Vec<String>,
+    pub(crate) name: String,
+    /// Full C++ callable expression (e.g. `math::clamp_val<double>` or `geom::area`).
+    pub(crate) cpp_qualified: String,
+    pub(crate) ret: RawType,
+    pub(crate) params: Vec<(String, RawType)>,
+    pub(crate) variadic: bool,
+    pub(crate) doc: String,
+}
+
+/// Complete C++17/20 declarations extracted from one or more headers.
+#[derive(Debug, Default)]
+pub(crate) struct RawCppHeader {
+    pub(crate) classes: Vec<RawCppClass>,
+    pub(crate) enums: Vec<RawCppEnum>,
+    pub(crate) functions: Vec<RawCppFunction>,
+    pub(crate) errors: Vec<String>,
+}
+
+/// Auto-discovers libstdc++ STL include directories (`/usr/include/c++/<ver>` + arch dir).
+pub(crate) fn cpp_stl_include_dirs() -> Vec<PathBuf> {
+    let mut best: Option<(u32, PathBuf, Option<PathBuf>)> = None;
+    let Ok(entries) = fs::read_dir("/usr/include/c++") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let ver_str = entry.file_name().to_string_lossy().into_owned();
+        let major = ver_str
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if major == 0 {
+            continue;
+        }
+        let main_inc = entry.path();
+        if !main_inc.join("vector").is_file() {
+            continue;
+        }
+        let arch_inc = PathBuf::from(format!("/usr/include/x86_64-linux-gnu/c++/{ver_str}"));
+        let arch_opt = arch_inc.is_dir().then_some(arch_inc);
+        if best.as_ref().is_none_or(|(m, _, _)| major > *m) {
+            best = Some((major, main_inc, arch_opt));
+        }
+    }
+    let mut dirs = Vec::new();
+    if let Some((_, main_inc, arch_opt)) = best {
+        dirs.push(main_inc);
+        if let Some(a) = arch_opt {
+            dirs.push(a);
+        }
+    }
+    dirs
+}
+
+impl Api {
+    pub(super) fn cursor_file_path(&self, cursor: CxCursor) -> Option<PathBuf> {
+        // SAFETY: all out-pointers are live stack locals.
+        unsafe {
+            let loc = (self.cursor_location)(cursor);
+            let mut file: *mut c_void = std::ptr::null_mut();
+            let (mut line, mut col, mut off) = (0 as c_uint, 0 as c_uint, 0 as c_uint);
+            (self.file_location)(loc, &mut file, &mut line, &mut col, &mut off);
+            if file.is_null() {
+                return None;
+            }
+            let name = self.string((self.file_name)(file));
+            if name.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(name))
+            }
+        }
+    }
+
+    pub(super) fn extract_callable_params(&self, cursor: CxCursor) -> Vec<(String, RawType)> {
+        let mut params = Vec::new();
+        // SAFETY: `cursor` belongs to a live translation unit.
+        unsafe {
+            let count = (self.num_arguments)(cursor);
+            if count >= 0 {
+                for i in 0..(count as c_uint) {
+                    let arg = (self.get_argument)(cursor, i);
+                    let pname = self.string((self.cursor_spelling)(arg));
+                    params.push((pname, self.describe_type((self.cursor_type)(arg))));
+                }
+            } else {
+                // Fallback via canonical function prototype type (e.g., template instantiations).
+                let fty = (self.canonical_type)((self.cursor_type)(cursor));
+                let n = (self.get_num_arg_types)(fty).max(0) as c_uint;
+                for i in 0..n {
+                    let aty = (self.get_arg_type)(fty, i);
+                    params.push((format!("arg{i}"), self.describe_type(aty)));
+                }
+            }
+        }
+        params
+    }
+
+    pub(super) fn extract_class(
+        &self,
+        cursor: CxCursor,
+        namespace: &[String],
+        override_name: Option<(String, String)>,
+        subst: Option<&std::collections::BTreeMap<String, RawType>>,
+    ) -> Option<RawCppClass> {
+        // SAFETY: `cursor` is a valid ClassDecl/StructDecl/ClassTemplate definition.
+        unsafe {
+            let kind = (self.cursor_kind)(cursor);
+            let is_tmpl = kind == CURSOR_CLASS_TEMPLATE;
+            if (!is_tmpl && (self.is_definition)(cursor) == 0) || (self.is_anonymous)(cursor) != 0 {
+                return None;
+            }
+            let is_struct = kind == CURSOR_STRUCT_DECL;
+            let raw_name = self.string((self.cursor_spelling)(cursor));
+            let (name, cpp_qualified) = if let Some((n, q)) = override_name {
+                (n, q)
+            } else {
+                if raw_name.is_empty() {
+                    return None;
+                }
+                let q = if namespace.is_empty() {
+                    raw_name.clone()
+                } else {
+                    format!("{}::{raw_name}", namespace.join("::"))
+                };
+                (raw_name, q)
+            };
+            let is_abstract = !is_tmpl && (self.cxx_record_is_abstract)(cursor) != 0;
+            let doc = self.string((self.brief_comment)(cursor));
+
+            let mut kids: Vec<CxCursor> = Vec::new();
+            (self.visit_children)(
+                cursor,
+                collect_children,
+                &mut kids as *mut Vec<CxCursor> as *mut c_void,
+            );
+
+            let apply_subst = |ty: RawType| -> RawType {
+                match subst {
+                    Some(map) if !map.is_empty() => substitute_template_type(ty, map),
+                    _ => ty,
+                }
+            };
+
+            let mut bases = Vec::new();
+            let mut constructors = Vec::new();
+            let mut has_user_ctor = false;
+            let mut has_public_dtor = true;
+            let mut methods = Vec::new();
+            let mut fields = Vec::new();
+
+            for k in kids {
+                let kk = (self.cursor_kind)(k);
+                let acc = (self.cxx_access)(k);
+                let is_public =
+                    acc == CXX_ACCESS_PUBLIC || (acc == CXX_ACCESS_INVALID && is_struct);
+
+                match kk {
+                    CURSOR_CXX_BASE_SPECIFIER => {
+                        if is_public {
+                            let bty = (self.canonical_type)((self.cursor_type)(k));
+                            let bdecl = (self.type_decl)(bty);
+                            let bqual = self.qualified_cursor_name(bdecl);
+                            if !bqual.is_empty() {
+                                bases.push(bqual);
+                            }
+                        }
+                    }
+                    CURSOR_DESTRUCTOR => {
+                        if !is_public || (self.cxx_is_deleted)(k) != 0 {
+                            has_public_dtor = false;
+                        }
+                    }
+                    CURSOR_CONSTRUCTOR => {
+                        let is_copy = (self.cxx_ctor_is_copy)(k) != 0;
+                        let is_move = (self.cxx_ctor_is_move)(k) != 0;
+                        if !is_copy && !is_move {
+                            has_user_ctor = true;
+                        }
+                        if !is_public || (self.cxx_is_deleted)(k) != 0 || is_move {
+                            continue;
+                        }
+                        let fty = (self.canonical_type)((self.cursor_type)(k));
+                        let variadic = (self.is_variadic)(fty) != 0;
+                        let params: Vec<(String, RawType)> = self
+                            .extract_callable_params(k)
+                            .into_iter()
+                            .map(|(pn, pt)| (pn, apply_subst(pt)))
+                            .collect();
+                        if is_copy {
+                            continue;
+                        }
+                        constructors.push(RawCppMethod {
+                            name: "__init__".to_owned(),
+                            ret: apply_subst(self.describe_type((self.cursor_result_type)(k))),
+                            params,
+                            is_static: false,
+                            is_const: false,
+                            variadic,
+                            doc: self.string((self.brief_comment)(k)),
+                        });
+                    }
+                    CURSOR_CXX_METHOD => {
+                        if !is_public || (self.cxx_is_deleted)(k) != 0 {
+                            continue;
+                        }
+                        let mname = self.string((self.cursor_spelling)(k));
+                        if mname.is_empty() || mname.starts_with("operator") {
+                            continue;
+                        }
+                        let fty = (self.canonical_type)((self.cursor_type)(k));
+                        let variadic = (self.is_variadic)(fty) != 0;
+                        let ret_ty = {
+                            let rt = (self.cursor_result_type)(k);
+                            if rt.kind == 0 {
+                                (self.get_result_type)(fty)
+                            } else {
+                                rt
+                            }
+                        };
+                        let params: Vec<(String, RawType)> = self
+                            .extract_callable_params(k)
+                            .into_iter()
+                            .map(|(pn, pt)| (pn, apply_subst(pt)))
+                            .collect();
+                        methods.push(RawCppMethod {
+                            name: mname,
+                            ret: apply_subst(self.describe_type(ret_ty)),
+                            params,
+                            is_static: (self.cxx_is_static)(k) != 0,
+                            is_const: (self.cxx_is_const)(k) != 0,
+                            variadic,
+                            doc: self.string((self.brief_comment)(k)),
+                        });
+                    }
+                    CURSOR_FIELD_DECL => {
+                        if !is_public {
+                            continue;
+                        }
+                        let fname = self.string((self.cursor_spelling)(k));
+                        if fname.is_empty() {
+                            continue;
+                        }
+                        let fty = apply_subst(self.describe_type((self.cursor_type)(k)));
+                        let is_const = fty.is_const;
+                        fields.push(RawCppField {
+                            name: fname,
+                            ty: fty,
+                            is_const,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            Some(RawCppClass {
+                namespace: namespace.to_vec(),
+                name,
+                cpp_qualified,
+                is_struct,
+                is_abstract,
+                bases,
+                constructors,
+                has_user_ctor,
+                has_public_dtor,
+                methods,
+                fields,
+                doc,
+            })
+        }
+    }
+
+    pub(super) fn extract_enum(
+        &self,
+        cursor: CxCursor,
+        namespace: &[String],
+    ) -> Option<RawCppEnum> {
+        // SAFETY: `cursor` is a valid EnumDecl cursor.
+        unsafe {
+            if (self.is_definition)(cursor) == 0 {
+                return None;
+            }
+            let name = self.string((self.cursor_spelling)(cursor));
+            let is_scoped = (self.enum_is_scoped)(cursor) != 0;
+            let mut kids: Vec<CxCursor> = Vec::new();
+            (self.visit_children)(
+                cursor,
+                collect_children,
+                &mut kids as *mut Vec<CxCursor> as *mut c_void,
+            );
+            let mut variants = Vec::new();
+            for k in kids {
+                if (self.cursor_kind)(k) == CURSOR_ENUM_CONSTANT_DECL {
+                    let vname = self.string((self.cursor_spelling)(k));
+                    let vval = (self.enum_const_val)(k);
+                    if !vname.is_empty() {
+                        variants.push((vname, vval));
+                    }
+                }
+            }
+            if variants.is_empty() {
+                return None;
+            }
+            Some(RawCppEnum {
+                namespace: namespace.to_vec(),
+                name,
+                is_scoped,
+                variants,
+            })
+        }
+    }
+
+    pub(super) fn walk_cpp_scope(
+        &self,
+        parent: CxCursor,
+        namespace: &mut Vec<String>,
+        allowed_files: &[PathBuf],
+        follow_includes: bool,
+        out: &mut RawCppHeader,
+    ) {
+        let mut kids: Vec<CxCursor> = Vec::new();
+        // SAFETY: `parent` belongs to a live translation unit.
+        unsafe {
+            (self.visit_children)(
+                parent,
+                collect_children,
+                &mut kids as *mut Vec<CxCursor> as *mut c_void,
+            );
+        }
+        for k in kids {
+            if !follow_includes {
+                let in_allowed = self.cursor_file_path(k).is_some_and(|fp| {
+                    let canon = fs::canonicalize(&fp).unwrap_or(fp);
+                    allowed_files.iter().any(|af| af == &canon)
+                });
+                if !in_allowed {
+                    continue;
+                }
+            }
+            let kk = unsafe { (self.cursor_kind)(k) };
+            match kk {
+                CURSOR_NAMESPACE => {
+                    let ns = self.string(unsafe { (self.cursor_spelling)(k) });
+                    if !ns.is_empty() {
+                        namespace.push(ns);
+                        self.walk_cpp_scope(k, namespace, allowed_files, follow_includes, out);
+                        namespace.pop();
+                    }
+                }
+                CURSOR_LINKAGE_SPEC => {
+                    self.walk_cpp_scope(k, namespace, allowed_files, follow_includes, out);
+                }
+                CURSOR_CLASS_DECL | CURSOR_STRUCT_DECL => {
+                    if let Some(cls) = self.extract_class(k, namespace, None, None)
+                        && !out
+                            .classes
+                            .iter()
+                            .any(|c| c.cpp_qualified == cls.cpp_qualified)
+                    {
+                        out.classes.push(cls);
+                    }
+                }
+                CURSOR_ENUM_DECL => {
+                    if let Some(en) = self.extract_enum(k, namespace) {
+                        out.enums.push(en);
+                    }
+                }
+                CURSOR_FUNCTION_DECL => {
+                    let name = self.string(unsafe { (self.cursor_spelling)(k) });
+                    if name.is_empty() || name.starts_with("operator") {
+                        continue;
+                    }
+                    if name.starts_with("__pyc_") && !name.starts_with("__pyc_fn_inst_") {
+                        continue;
+                    }
+                    let fty = unsafe { (self.canonical_type)((self.cursor_type)(k)) };
+                    let variadic = unsafe { (self.is_variadic)(fty) } != 0;
+                    let ret = self.describe_type(unsafe { (self.cursor_result_type)(k) });
+                    let params = self.extract_callable_params(k);
+                    let doc = self.string(unsafe { (self.brief_comment)(k) });
+                    let cpp_qualified = if namespace.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}::{name}", namespace.join("::"))
+                    };
+                    out.functions.push(RawCppFunction {
+                        namespace: namespace.clone(),
+                        name,
+                        cpp_qualified,
+                        ret,
+                        params,
+                        variadic,
+                        doc,
+                    });
+                }
+                CURSOR_TYPE_ALIAS_DECL | CURSOR_TYPEDEF_DECL => {
+                    let alias_name = self.string(unsafe { (self.cursor_spelling)(k) });
+                    if alias_name.starts_with("__pyc_inst_") {
+                        let under = unsafe { (self.typedef_underlying)(k) };
+                        let canon = unsafe { (self.canonical_type)(under) };
+                        let spelling = self.string(unsafe { (self.type_spelling)(under) });
+                        let decl = unsafe { (self.type_decl)(canon) };
+                        let dkind = unsafe { (self.cursor_kind)(decl) };
+                        if matches!(dkind, CURSOR_CLASS_DECL | CURSOR_STRUCT_DECL) {
+                            let (ns_vec, clean_name) = split_cpp_template_name(&spelling);
+                            // libclang skips instantiated children on ClassTemplateSpecializationDecl;
+                            // resolve the primary ClassTemplate and substitute concrete template args!
+                            let tmpl = unsafe { (self.specialized_template)(decl) };
+                            let tkind = unsafe { (self.cursor_kind)(tmpl) };
+                            let extracted = if tkind == CURSOR_CLASS_TEMPLATE {
+                                let raw_canon = self.describe_type(canon);
+                                let mut tmpl_kids: Vec<CxCursor> = Vec::new();
+                                unsafe {
+                                    (self.visit_children)(
+                                        tmpl,
+                                        collect_children,
+                                        &mut tmpl_kids as *mut Vec<CxCursor> as *mut c_void,
+                                    );
+                                }
+                                let mut subst = std::collections::BTreeMap::new();
+                                let mut param_idx = 0usize;
+                                for tk in tmpl_kids {
+                                    if unsafe { (self.cursor_kind)(tk) }
+                                        == CURSOR_TEMPLATE_TYPE_PARAMETER
+                                    {
+                                        let pname =
+                                            self.string(unsafe { (self.cursor_spelling)(tk) });
+                                        if let Some(arg_ty) = raw_canon.template_args.get(param_idx)
+                                        {
+                                            subst.insert(pname, arg_ty.clone());
+                                        }
+                                        param_idx += 1;
+                                    }
+                                }
+                                self.extract_class(
+                                    tmpl,
+                                    &ns_vec,
+                                    Some((clean_name, spelling.clone())),
+                                    Some(&subst),
+                                )
+                            } else {
+                                self.extract_class(
+                                    decl,
+                                    &ns_vec,
+                                    Some((clean_name, spelling.clone())),
+                                    None,
+                                )
+                            };
+                            if let Some(cls) = extracted
+                                && !out
+                                    .classes
+                                    .iter()
+                                    .any(|c| c.cpp_qualified == cls.cpp_qualified)
+                            {
+                                out.classes.push(cls);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn substitute_template_type(
+    mut ty: RawType,
+    subst: &std::collections::BTreeMap<String, RawType>,
+) -> RawType {
+    let bare = ty
+        .spelling
+        .trim()
+        .trim_start_matches("const ")
+        .trim_end_matches(" const")
+        .trim();
+    if let Some(rep) = subst.get(bare) {
+        let mut out = rep.clone();
+        out.is_const |= ty.is_const;
+        return out;
+    }
+    if let Some(inner) = ty.ref_inner.take() {
+        ty.ref_inner = Some(Box::new(substitute_template_type(*inner, subst)));
+    }
+    if let Some(pt) = ty.pointee.take() {
+        ty.pointee = Some(Box::new(substitute_template_type(*pt, subst)));
+    }
+    if !ty.template_args.is_empty() {
+        ty.template_args = ty
+            .template_args
+            .into_iter()
+            .map(|a| substitute_template_type(a, subst))
+            .collect();
+    }
+    ty
+}
+
+pub(super) fn split_cpp_template_name(spec: &str) -> (Vec<String>, String) {
+    let trimmed = spec.trim();
+    // Split namespace before any `<` template arguments.
+    let head_end = trimmed.find('<').unwrap_or(trimmed.len());
+    let head = &trimmed[..head_end];
+    let tail = &trimmed[head_end..];
+    let mut parts: Vec<&str> = head.split("::").filter(|s| !s.is_empty()).collect();
+    let base = parts.pop().unwrap_or(trimmed);
+    let ns: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+    let py_suffix: String = tail
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let py_suffix = py_suffix.trim_matches('_').replace("__", "_");
+    let clean = if py_suffix.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}_{py_suffix}")
+    };
+    (ns, clean)
+}
+
+/// Parses one or more C++17/20 headers (plus optional explicit template instantiations)
+/// using libclang and returns all public classes, structs, enums, and functions.
+pub(crate) fn parse_cpp_headers(
+    headers: &[PathBuf],
+    args: &[String],
+    follow_includes: bool,
+    instantiations: &[String],
+) -> Result<RawCppHeader, String> {
+    let api = Api::load()?;
+
+    // Create a temporary wrapper `.hpp` that includes all headers and forces explicit template instantiations.
+    static WRAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WRAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let wrap_path =
+        std::env::temp_dir().join(format!("pyc_bindgen_cpp_{}_{seq}.hpp", std::process::id()));
+
+    let mut allowed_files: Vec<PathBuf> = Vec::new();
+    let mut wrap_src = String::new();
+    for h in headers {
+        let canon = fs::canonicalize(h).unwrap_or_else(|_| h.clone());
+        wrap_src.push_str(&format!("#include \"{}\"\n", canon.display()));
+        allowed_files.push(canon);
+    }
+
+    let mut fn_inst_specs: Vec<(String, String)> = Vec::new();
+    for (idx, raw_spec) in instantiations.iter().enumerate() {
+        let spec = raw_spec.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        if let Some(paren_pos) = spec.find('(') {
+            // Explicit function template instantiation: e.g. `double math::clamp_val<double>(double, double, double)`
+            let before_paren = spec[..paren_pos].trim();
+            let args_part = &spec[paren_pos..];
+            // Split return type from qualified function template name (handles `const T& ns::fn<U>`).
+            if let Some(ws_pos) = before_paren.rfind(|c: char| c.is_whitespace()) {
+                let ret_part = before_paren[..ws_pos].trim();
+                let qual = before_paren[ws_pos..].trim().to_owned();
+                let tag = format!("__pyc_fn_inst_{idx}");
+                wrap_src.push_str(&format!(
+                    "static inline {ret_part} (*__pyc_fn_chk_{idx}){args_part} = &{qual};\n{ret_part} {tag}{args_part};\n"
+                ));
+                fn_inst_specs.push((tag, qual));
+            }
+        } else {
+            // Explicit class template instantiation alias resolved via `clang_getSpecializedCursorTemplate`.
+            wrap_src.push_str(&format!("using __pyc_inst_{idx} = {spec};\n"));
+        }
+    }
+
+    fs::write(&wrap_path, &wrap_src)
+        .map_err(|e| format!("failed to write temporary C++ wrapper: {e}"))?;
+    let canon_wrap = fs::canonicalize(&wrap_path).unwrap_or_else(|_| wrap_path.clone());
+    allowed_files.push(canon_wrap);
+
+    let path_c = CString::new(wrap_path.to_string_lossy().as_bytes())
+        .map_err(|e| format!("invalid wrapper path: {e}"))?;
+
+    let mut all_args: Vec<String> = Vec::new();
+    all_args.extend(args.iter().cloned());
+    for stl_dir in cpp_stl_include_dirs() {
+        all_args.push("-isystem".into());
+        all_args.push(stl_dir.to_string_lossy().into_owned());
+    }
+    if let Some(dir) = builtin_include_dir() {
+        all_args.push("-isystem".into());
+        all_args.push(dir.to_string_lossy().into_owned());
+    }
+
+    let c_args: Vec<CString> = all_args
+        .iter()
+        .map(|a| CString::new(a.as_bytes()).map_err(|e| format!("invalid argument {a}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let arg_ptrs: Vec<*const c_char> = c_args.iter().map(|c| c.as_ptr()).collect();
+
+    // SAFETY: all pointers passed to libclang outlive the calls; TU and index are disposed cleanly.
+    let res = unsafe {
+        let index = (api.create_index)(0, 0);
+        if index.is_null() {
+            let _ = fs::remove_file(&wrap_path);
+            return Err("clang_createIndex failed".into());
+        }
+        let tu = (api.parse)(
+            index,
+            path_c.as_ptr(),
+            arg_ptrs.as_ptr(),
+            arg_ptrs.len() as c_int,
+            std::ptr::null_mut(),
+            0,
+            0,
+        );
+        if tu.is_null() {
+            (api.dispose_index)(index);
+            let _ = fs::remove_file(&wrap_path);
+            return Err("libclang failed to parse C++ headers".into());
+        }
+        let mut out = RawCppHeader::default();
+        for i in 0..(api.num_diagnostics)(tu) {
+            let diag = (api.get_diagnostic)(tu, i);
+            if diag.is_null() {
+                continue;
+            }
+            if (api.diagnostic_severity)(diag) >= DIAG_ERROR {
+                out.errors
+                    .push(api.string((api.format_diagnostic)(diag, 0)));
+            }
+            (api.dispose_diagnostic)(diag);
+        }
+        let mut ns = Vec::new();
+        api.walk_cpp_scope(
+            (api.tu_cursor)(tu),
+            &mut ns,
+            &allowed_files,
+            follow_includes,
+            &mut out,
+        );
+        // Rewrite synthetic `__pyc_fn_inst_N` declarations to their concrete `ns::fn<T>` names.
+        for (tag, qual) in &fn_inst_specs {
+            let (ns_vec, clean_name) = split_cpp_template_name(qual);
+            for f in &mut out.functions {
+                if f.name == *tag {
+                    f.namespace = ns_vec.clone();
+                    f.name = clean_name.clone();
+                    f.cpp_qualified = qual.clone();
+                    break;
+                }
+            }
+        }
+        (api.dispose_tu)(tu);
+        (api.dispose_index)(index);
+        Ok(out)
+    };
+    let _ = fs::remove_file(&wrap_path);
+    res
+}
