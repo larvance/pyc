@@ -33,4 +33,4 @@ Initial public release of `pyc` â€” a pure-Rust ahead-of-time (AOT) Python 3.0â€
 
 ### Platform Notes
 - **Tier 1 (Verified):** `x86_64-unknown-linux-gnu`.
-- **Preview:** `aarch64-apple-darwin` and `x86_64-pc-windows-msvc` (built and smoke-tested via GitHub Actions).
+- **Preview:** `aarch64-apple-darwin` and `x86_64-pc-windows-msvc` (cross-emission and toolchain plans verified; native builds supported from source).

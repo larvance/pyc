@@ -67,7 +67,7 @@ fn staged_release_archive_works_standalone_and_via_symlink() {
         }
     }
 
-    // Stage `bin/pyc` and `lib/libpyc_runtime.*` matching `.github/workflows/release.yml`.
+    // Stage `bin/pyc` and `lib/libpyc_runtime.*` matching the standalone release archive layout.
     let staged_pyc = bin_dir.join(format!("pyc{}", host.exe_ext()));
     if let Err(e) = std::fs::copy(env!("CARGO_BIN_EXE_pyc"), &staged_pyc) {
         panic!("failed to copy pyc binary: {e}");

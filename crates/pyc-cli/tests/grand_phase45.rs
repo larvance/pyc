@@ -336,8 +336,7 @@ fn phase45_deterministic_reproducible_builds_sha256_identity() -> Result<(), Str
 }
 
 #[test]
-fn phase45_pyc_profile_flamegraph_perf_map_and_ci_workflows() -> Result<(), String> {
-    let root = ws_root()?;
+fn phase45_pyc_profile_flamegraph_and_perf_map() -> Result<(), String> {
     let dir = make_temp_dir("profile")?;
     let script = dir.join("workload.py");
     let folded = dir.join("workload.folded");
@@ -390,35 +389,8 @@ fn phase45_pyc_profile_flamegraph_perf_map_and_ci_workflows() -> Result<(), Stri
         "perf map missing main/pyc_main_fn_ symbols:\n{map_txt}"
     );
 
-    // Validate multi-OS CI & SemVer release workflows exist and cover all required gates.
-    let ci_yml = std::fs::read_to_string(root.join(".github/workflows/ci.yml"))
-        .map_err(|e| format!("failed reading .github/workflows/ci.yml: {e}"))?;
-    for req in [
-        "ubuntu-latest",
-        "macos-14",
-        "windows-latest",
-        "cargo fmt --all -- --check",
-        "cargo clippy --workspace --all-targets -- -D warnings",
-        "grand_phase44",
-        "grand_phase45",
-    ] {
-        assert!(ci_yml.contains(req), "ci.yml missing '{req}'");
-    }
-
-    let rel_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .map_err(|e| format!("failed reading .github/workflows/release.yml: {e}"))?;
-    for req in [
-        "v*.*.*",
-        "x86_64-unknown-linux-gnu",
-        "aarch64-apple-darwin",
-        "x86_64-pc-windows-msvc",
-        "SHA256SUMS.txt",
-    ] {
-        assert!(rel_yml.contains(req), "release.yml missing '{req}'");
-    }
-
     eprintln!(
-        "[phase45] pyc profile + folded stacks ({} lines) + perf map ({} symbols) + CI/release workflows PASSED",
+        "[phase45] pyc profile + folded stacks ({} lines) + perf map ({} symbols) PASSED",
         folded_txt.lines().count(),
         map_txt.lines().count()
     );

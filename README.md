@@ -9,8 +9,8 @@
 | Target | Status | Notes |
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | **Tier 1 (Verified)** | Full test suite, 18/18 parity gauntlet, 20/20 `Lib/test`, ASan/UBSan, 10K fuzz, benchmarks |
-| `aarch64-apple-darwin` | **Preview** | Native Mach-O + `__DWARF` + Universal Fat (`0xCAFEBABE`) + `kqueue` + ad-hoc `codesign`; validated in CI |
-| `x86_64-pc-windows-msvc` | **Preview** | Native COFF + LLVM CodeView `.debug$S` + MSVC `link.exe`/`lld-link` + `ntpath`; validated in CI |
+| `aarch64-apple-darwin` | **Preview** | Native Mach-O + `__DWARF` + Universal Fat (`0xCAFEBABE`) + `kqueue` + ad-hoc `codesign` |
+| `x86_64-pc-windows-msvc` | **Preview** | Native COFF + LLVM CodeView `.debug$S` + MSVC `link.exe`/`lld-link` + `ntpath` |
 | Cross-compilation targets (`aarch64-linux`, `x86_64-darwin`, `aarch64-windows`, `musl`) | **Supported** | Object/assembly emission & `--sysroot` link planning (`pyc target list`) |
 
 ## Installation
